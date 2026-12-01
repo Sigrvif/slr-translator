@@ -2,13 +2,19 @@
 /*
  * crypt.js — RPG Maker MV/MZ image encryption (pure Buffer functions).
  *
- * MV (.rpgmvp) and MZ (.png_) encrypt images identically: a 16-byte fake
- * header (RPGMV\0\0\0 + version + remain) is prepended and the first 16
- * payload bytes are XORed with the game's 16-byte key (System.json ->
- * encryptionKey, hex). Payloads are PNGs, so the key can also be derived
- * from any encrypted image. Mirrors the reference decrypter and rmmv.js's
- * RMMVDecrypter, but synchronous on Buffers for SEP's staging/export
- * pipelines. Runs in NW.js and plain Node.
+ * MV (.rpgmvp) and MZ (.png_, likewise .jpg_/.webp_) encrypt images
+ * identically: a 16-byte fake header (RPGMV\0\0\0 + version + remain) is
+ * prepended and the first 16 payload bytes are XORed with the game's 16-byte
+ * key (System.json -> encryptionKey, hex). The scheme is format-agnostic —
+ * the editor encrypts .png as well as .jpg, and games in the wild also ship
+ * WebP payloads (renamed to .png before encryption) — the runtimes feed the
+ * decrypted bytes to the browser as a MIME-less blob, which sniffs the
+ * format itself. decrypt() therefore verifies the payload against the known
+ * image magics instead of demanding a PNG, and returns which one it is (the
+ * key can only be derived from an image when its payload is a PNG, whose
+ * first 16 bytes are constant). Mirrors the reference decrypter and
+ * rmmv.js's RMMVDecrypter, but synchronous on Buffers for SEP's
+ * staging/export pipelines. Runs in NW.js and plain Node.
  *
  * Encrypted videos (.rwebm) use a different, third-party scheme: the first
  * min(len, 1024) bytes of an otherwise plain WebM file are XORed with a
@@ -45,6 +51,24 @@ function isEncrypted(buf) {
     return Boolean(buf) && buf.length >= 32 && buf.slice(0, 16).equals(RPG_HEADER);
 }
 
+// Which image format these bytes are, as the runtimes' own loader sees it:
+// "png", "jpeg" or "webp" — or null for anything else. WebP is recognized
+// by its container ("RIFF" size "WEBP") without the codec chunk, which sits
+// behind the variable-sized size field.
+function sniffImage(buf) {
+    if (!buf || buf.length < 12) return null;
+    if (buf.slice(0, 8).equals(PNG_SIG)) return "png";
+    if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return "jpeg";
+    if (buf.slice(0, 4).equals(Buffer.from("RIFF", "ascii")) &&
+        buf.slice(8, 12).equals(Buffer.from("WEBP", "ascii"))) return "webp";
+    return null;
+}
+
+// The staged-file extension for a payload format.
+function extFor(format) {
+    return format === "jpeg" ? ".jpg" : "." + format;
+}
+
 function decrypt(buf, keyHex) {
     if (!buf || buf.length < 32)
         throw new Error("Encrypted image is too short (< 32 bytes)");
@@ -53,9 +77,10 @@ function decrypt(buf, keyHex) {
     var key = parseKey(keyHex);
     var out = Buffer.from(buf.slice(16));
     for (var i = 0; i < 16; i++) out[i] = out[i] ^ key[i];
-    if (!out.slice(0, 16).equals(PNG_HEADER))
-        throw new Error("Decryption failed (wrong key or non-PNG payload)");
-    return out;
+    var format = sniffImage(out);
+    if (!format)
+        throw new Error("Decryption failed (wrong key or unsupported image payload)");
+    return { data: out, format: format };
 }
 
 function encrypt(pngBuf, keyHex) {
@@ -67,6 +92,10 @@ function encrypt(pngBuf, keyHex) {
     return Buffer.concat([RPG_HEADER, out]);
 }
 
+// Recovers the key from one encrypted image, assuming a PNG payload (whose
+// first 16 bytes are constant). A JPEG/WebP payload produces a key that only
+// undoes that one file's first 16 bytes — the caller must cross-check it
+// against another image before trusting it (see game.js resolveKey).
 function deriveKey(encBuf) {
     if (!encBuf || encBuf.length < 32)
         throw new Error("Encrypted image is too short (< 32 bytes)");
@@ -112,6 +141,8 @@ module.exports = {
     EBML_MAGIC: EBML_MAGIC,
     VIDEO_XOR_KEYS: VIDEO_XOR_KEYS,
     isEncrypted: isEncrypted,
+    sniffImage: sniffImage,
+    extFor: extFor,
     decrypt: decrypt,
     encrypt: encrypt,
     deriveKey: deriveKey,

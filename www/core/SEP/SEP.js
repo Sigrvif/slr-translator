@@ -624,11 +624,15 @@ SEPParser.prototype.runOCR = async function (tmpPath) {
         const jsonPath = nwPath.join(tmpPath, pngRel.slice(0, -4) + ".json");
         var data = { [pngRel]: boxes };
         if (srcMeta) data.srcMeta = srcMeta;
-        var encEntry = (manifest && manifest.files) ? manifest.files[pngRel] : null;
+        // Encrypted images are staged under their payload's extension
+        // (.png_ holding a JPEG becomes .jpg), so the manifest record sits
+        // under the staged name; everything else keeps its own name. The
+        // project's canonical key stays the normalized .png path.
+        var encEntry = (manifest && manifest.files) ? (manifest.files[pngRel] || manifest.files[relPath]) : null;
         if (manifest && !encEntry && (manifest.engine === "mv" || manifest.engine === "mz")) missingEnc++;
         if (encEntry && encEntry.encrypted && manifest.encryptionKey) {
             data.srcMeta = Object.assign({}, data.srcMeta, {
-                encInfo: { keyHex: manifest.encryptionKey, encExt: encEntry.encExt, origPath: encEntry.origPath },
+                encInfo: { keyHex: manifest.encryptionKey, encExt: encEntry.encExt, origPath: encEntry.origPath, origFormat: encEntry.origFormat || "png" },
             });
         }
         await common.filePutContents(jsonPath, JSON.stringify(data, null, 4), "utf8", false);
@@ -782,6 +786,11 @@ async function renderExport(cacheDataDir, targetDir, transData, options, asZip) 
         var boxData = {};
         for (var jk in jsonData) { if (jk !== "srcMeta") boxData[jk] = jsonData[jk]; }
 
+        // The staged file carries the source's real format (a collected
+        // encrypted image keeps its payload's format — PNG, JPEG or WebP),
+        // so the rendered image is re-encoded into it before anything is
+        // written back to the game.
+        var srcFormat = (srcMeta && srcMeta.format) || "png";
         // Determine output format + filename based on source metadata.
         var renderOpts = {
             fontPath: fontPath,
@@ -810,23 +819,28 @@ async function renderExport(cacheDataDir, targetDir, transData, options, asZip) 
         var outRel = pngRel;
         if (srcMeta && srcMeta.encInfo) {
             outRel = srcMeta.encInfo.origPath; // e.g. "img/system/Window.rpgmvp"
-        } else if (srcMeta && srcMeta.format === "jpeg") {
-            renderOpts.outputFormat = "jpeg";
-            renderOpts.jpegQuality = srcMeta.estimatedQuality || 92;
-            if (srcMeta.exifB64) renderOpts.exifBuffer = Buffer.from(srcMeta.exifB64, "base64");
+        } else if (srcFormat === "jpeg") {
             var jpegExt = srcMeta.originalExt === "jpeg" ? ".jpeg" : ".jpg";
             outRel = pngRel.slice(0, -4) + jpegExt;
         } else if (srcMeta) {
-            renderOpts.outputFormat = srcMeta.format;
             outRel = pngRel.slice(0, -4) + "." + srcMeta.originalExt;
+        }
+        if (srcFormat === "jpeg") {
+            renderOpts.outputFormat = "jpeg";
+            renderOpts.jpegQuality = srcMeta.estimatedQuality || 92;
+            if (srcMeta.exifB64) renderOpts.exifBuffer = Buffer.from(srcMeta.exifB64, "base64");
+        } else if (srcFormat !== "png") {
+            renderOpts.outputFormat = srcFormat;
         }
 
         var outBuf = await getRender().applyToImage(pngFullPath, boxData, renderOpts);
         if (srcMeta && srcMeta.encInfo) {
             // Encrypted game image: besides the re-encrypted original, write a
-            // viewable PNG copy under decrypted/ (mirroring the original
-            // structure) so the rendered result can be checked without a game.
-            var decRel = "decrypted/" + srcMeta.encInfo.origPath.replace(/\.[^./]+$/, "") + ".png";
+            // viewable copy under decrypted/ (mirroring the original
+            // structure, in the source's format) so the rendered result can
+            // be checked without a game.
+            var copyExt = srcFormat === "jpeg" ? ".jpg" : "." + srcFormat;
+            var decRel = "decrypted/" + srcMeta.encInfo.origPath.replace(/\.[^./]+$/, "") + copyExt;
             var decAbs = nwPath.join(tmpPath, decRel);
             await fse.ensureDir(nwPath.dirname(decAbs));
             await fse.writeFile(decAbs, outBuf);

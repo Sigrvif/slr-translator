@@ -6,8 +6,13 @@
  * pre-collected SEP staging folders. collect() copies/decrypts every
  * supported image of a game into a staging folder that mirrors the game's
  * folder structure, recording what it did in sep_manifest.json so export
- * can re-encrypt back into the original files. Encrypted videos (.rwebm,
- * third-party plugin encryption) are collected alongside the images —
+ * can re-encrypt back into the original files. An encrypted image's payload
+ * keeps its own format (PNG/JPEG/WebP): it is staged under that extension
+ * and the manifest records it (origFormat) for the re-encode on export.
+ * A System.json key that does not match the files (some games ship a stale
+ * one) is worked around by deriving the key from the images themselves.
+ * Encrypted videos (.rwebm, third-party plugin encryption) are collected
+ * alongside the images —
  * decrypted to .webm for manual editing and re-encrypted by
  * encryptStaging(); they are never OCR'd. Self-contained: depends only on
  * Node built-ins + fs-extra; UI feedback is injected via
@@ -22,7 +27,11 @@ var spawn = require("child_process").spawn;
 var crypt = require(gPath.join(__dirname, "crypt.js"));
 
 var PLAIN_EXTS = [".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tga", ".pcx"];
-var ENC_EXTS = [".rpgmvp", ".png_"];
+// MZ encrypts every image extension by appending "_" (the runtime fetches
+// url + "_"), so .png_/.jpg_/.webp_ all occur; MV maps png and jpg alike
+// onto .rpgmvp. The payload inside can be PNG, JPEG or WebP (games ship
+// WebP renamed to .png before encryption) — crypt.decrypt sniffs it.
+var ENC_EXTS = [".rpgmvp", ".png_", ".jpg_", ".jpeg_", ".webp_"];
 var PLAIN_VIDEO_EXTS = [".webm"];
 var ENC_VIDEO_EXTS = [".rwebm"];
 var VIDEO_EXTS = PLAIN_VIDEO_EXTS.concat(ENC_VIDEO_EXTS);
@@ -153,12 +162,33 @@ async function extractRgssArchives(gameRoot, archives, tempDir, opts) {
     return extractRoot;
 }
 
-// Resolve the decryption key: System.json key if it decrypts one of the
-// first encrypted images, else derive it from the first image. Note a
-// derived key always "decrypts" its own source image by construction (the
-// derivation XORs the first 16 payload bytes back to the PNG header), so it
-// is cross-checked against the next image when one exists; with a single
-// encrypted image the per-file skip during collection is the safety net.
+// How much a candidate key is worth on one other encrypted image:
+//   2 — the payload head only the game's real key can produce. A PNG payload
+//       must come out as the exact 16-byte PNG header: any candidate derived
+//       from some other image turns it into that image's head instead, which
+//       looks valid to a magic check but is not the PNG header. A WebP
+//       payload's RIFF size field must match the file's own length.
+//   1 — decrypts to a known image format at all (a JPEG head carries no
+//       length to verify, so this alone cannot exclude a derived candidate).
+//   0 — no match.
+function candidateStrength(buf, keyHex) {
+    var dec;
+    try { dec = crypt.decrypt(buf, keyHex); } catch (e) { return 0; }
+    if (dec.format === "png") return dec.data.slice(0, 16).equals(crypt.PNG_HEADER) ? 2 : 0;
+    if (dec.format === "webp") return dec.data.readUInt32LE(4) === dec.data.length - 8 ? 2 : 0;
+    return 1;
+}
+
+// Resolve the decryption key: the System.json key if it decrypts one of the
+// first encrypted images, else a key derived from the images themselves
+// (some games ship a System.json key that no longer matches their files).
+// Note a derived key always "decrypts" its own source image by construction
+// (the derivation XORs the first 16 payload bytes back to the PNG header),
+// and for a JPEG/WebP payload it only fits that one file — so several images
+// are tried in turn and a candidate is only trusted once another image
+// confirms it strongly. Files that no candidate unlocks end up in the
+// last-resort branch, and the per-file skip during collection stays the
+// safety net.
 async function resolveKey(gameInfo, encryptedAbs, logger) {
     if (encryptedAbs.length === 0) return null;
     if (gameInfo && gameInfo.encryptionKey) {
@@ -173,15 +203,31 @@ async function resolveKey(gameInfo, encryptedAbs, logger) {
         }
         if (logger) logger("System.json key does not match the encrypted images — deriving key from image");
     }
-    var derived = crypt.deriveKey(await fse.readFile(encryptedAbs[0]));
-    if (encryptedAbs.length > 1) {
-        try {
-            crypt.decrypt(await fse.readFile(encryptedAbs[1]), derived);
-        } catch (e) {
-            if (logger) logger("Derived key does not match other encrypted images — using it anyway; corrupt files will be skipped");
+    var maxTry = Math.min(encryptedAbs.length, 8);
+    var weak = null; // first candidate another image accepts without confirming
+    for (var d = 0; d < maxTry; d++) {
+        var dbuf;
+        try { dbuf = await fse.readFile(encryptedAbs[d]); } catch (e) { continue; }
+        var derived;
+        try { derived = crypt.deriveKey(dbuf); } catch (e) { continue; }
+        var best = 0;
+        for (var j = 0; j < maxTry && best < 2; j++) {
+            if (j === d) continue;
+            var vbuf;
+            try { vbuf = await fse.readFile(encryptedAbs[j]); } catch (e) { continue; }
+            var s = candidateStrength(vbuf, derived);
+            if (s > best) best = s;
         }
+        if (best === 2) return derived;
+        if (best === 1 && weak === null) weak = derived;
+        // A single encrypted image has nothing to check against; the per-file
+        // skip during collection is the safety net, as before.
+        if (encryptedAbs.length === 1) return derived;
     }
-    return derived;
+    if (weak) return weak;
+    var fallback = crypt.deriveKey(await fse.readFile(encryptedAbs[0]));
+    if (logger) logger("Derived key does not match other encrypted images — using it anyway; corrupt files will be skipped");
+    return fallback;
 }
 
 // Resolve the XOR key used by encrypted videos (.rwebm). Unlike images,
@@ -283,12 +329,16 @@ async function collect(gameRoot, stagingDir, opts) {
             progress(Math.round((i + 1) / Math.max(all.length, 1) * 100), item.rel);
             try {
                 if (item.enc && !item.video) {
-                    var png = crypt.decrypt(await fse.readFile(srcAbs), keyHex);
-                    var outRel = item.rel.replace(/\.[^./]+$/, "") + ".png";
+                    // The payload keeps its own format (PNG/JPEG/WebP — the
+                    // encryption is format-agnostic), so it is staged under
+                    // that extension; the manifest remembers where the
+                    // re-encrypted file belongs on export.
+                    var dec = crypt.decrypt(await fse.readFile(srcAbs), keyHex);
+                    var outRel = item.rel.replace(/\.[^./]+$/, "") + crypt.extFor(dec.format);
                     var dst = gPath.join(stagingDir, outRel);
                     await fse.ensureDir(gPath.dirname(dst));
-                    await fse.writeFile(dst, png);
-                    manifest.files[outRel] = { encrypted: true, encExt: extLower(srcAbs), origPath: item.rel };
+                    await fse.writeFile(dst, dec.data);
+                    manifest.files[outRel] = { encrypted: true, encExt: extLower(srcAbs), origPath: item.rel, origFormat: dec.format };
                     counts.encrypted++;
                 } else if (item.video && item.enc) {
                     var webm = crypt.decryptVideo(await fse.readFile(srcAbs), videoKey);
@@ -365,8 +415,10 @@ async function encryptStaging(stagingDir, targetDir, opts) {
                 await fse.writeFile(dstV, crypt.encryptVideo(buf, manifest.videoEncryptionKey));
                 counts.videos++;
             } else {
-                if (!buf.slice(0, 8).equals(crypt.PNG_SIG))
-                    throw new Error("not a PNG file (saved in another format during editing?)");
+                // The staged file keeps the payload's format; the encryption
+                // itself is format-agnostic.
+                if (!crypt.sniffImage(buf))
+                    throw new Error("not a PNG/JPEG/WebP file (saved in another format during editing?)");
                 var dst = gPath.join(targetDir, entry.origPath);
                 await fse.ensureDir(gPath.dirname(dst));
                 await fse.writeFile(dst, crypt.encrypt(buf, manifest.encryptionKey));

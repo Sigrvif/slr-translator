@@ -25,7 +25,7 @@
 	</tr>
 	<tr>
 		<td>RPG Maker game folder (XP/VX/VX Ace, MV, MZ)</td>
-		<td>The folder is scanned recursively. Encrypted MV/MZ images are decrypted automatically. <code>Start project</code> collects every image into a staging folder next to the game (<code>&lt;game&gt;_sep</code>) and runs OCR on all of them — the dialog itself warns this can take ages on large games.</td>
+		<td>The folder is scanned recursively. Encrypted MV/MZ images are decrypted automatically — whatever their payload format (games ship PNG, JPEG and WebP inside <code>.rpgmvp</code>/<code>.png_</code> alike; the staged file keeps the payload's extension), and a <code>System.json</code> key that no longer matches the files (a few games ship a stale one) is recovered from the images themselves. <code>Start project</code> collects every image into a staging folder next to the game (<code>&lt;game&gt;_sep</code>) and runs OCR on all of them — the dialog itself warns this can take ages on large games.</td>
 	</tr>
 	<tr>
 		<td>Packed RGSS archive (<code>Game.rgss3a</code> etc.)</td>
@@ -75,7 +75,7 @@
 	<li>The translation is drawn with a bundled condensed Unicode font by default; any TrueType font placed in the SEP module folder can be selected as <code>Render font</code>. Font size is auto-fitted per box (grouped so a text block shares one size) with a configurable <code>Minimum font size</code> floor.</li>
 	<li><code>Match original text color</code> detects the dominant color of the original text and reuses it; an automatic outline is added when the text would otherwise be hard to read against the new background (always on transparent images).</li>
 	<li>JPEGs are re-encoded at the estimated original quality with EXIF data preserved; BMP, TGA, PCX and WebP files are written back in their original format.</li>
-	<li>Encrypted game images are re-encrypted into their original files (e.g. <code>img/system/Window.rpgmvp</code>), and a viewable PNG copy is written under <code>decrypted/</code> mirroring the game's structure so you can check the result without launching the game.</li>
+	<li>Encrypted game images are re-encrypted into their original files (e.g. <code>img/system/Window.rpgmvp</code>), re-encoded into their payload's format first (a <code>.png_</code> that holds a JPEG keeps holding JPEG data after the translation), and a viewable copy in the same format is written under <code>decrypted/</code> mirroring the game's structure so you can check the result without launching the game.</li>
 </ul>
 
 <h2 id="per-row-overrides">Per-row overrides</h2>

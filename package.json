@@ -3,7 +3,7 @@
     "description": "SLR, RPGM translation tool.",
     "main": "main.js",
     "homepage": "",
-    "version": "3.084",
+    "version": "3.085",
     "author": "Shisaye",
     "license": "GPL-3.0-or-later",
     "chromium-args": "--mixed-context --enable-spell-checking --disable-web-security --disable-features=nw2 --memory-pressure-off --force-dark-mode --user-data-dir=./data/profile",
@@ -81,7 +81,7 @@
         "defaultDocsUrl": ""
     },
     "scripts": {
-        "test": "node --test www/core/SLRtrans/lib/TranslationEngine/tests/*.test.js www/core/SLRtrans/lib/TranslationEngine/review/tests/*.test.js www/core/SLRbatch/tests/*.test.js www/js/tests/*.test.js www/core/llmRuntime/tests/*.test.js www/core/docsChat/tests/*.test.js",
+        "test": "node --test www/core/SLRtrans/lib/TranslationEngine/tests/*.test.js www/core/SLRtrans/lib/TranslationEngine/review/tests/*.test.js www/core/SLRbatch/tests/*.test.js www/js/tests/*.test.js www/core/llmRuntime/tests/*.test.js www/core/docsChat/tests/*.test.js www/core/SEP/tests/*.test.js",
         "build-doc": "jsdoc -c jsdoc.json"
     }
 }

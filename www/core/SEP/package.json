@@ -2,7 +2,7 @@
   "builtin": true,
   "name": "SEP",
   "title": "SEP",
-  "version": "3.073 (Last Related Change)",
+  "version": "3.085 (Last Related Change)",
   "description": "Start a translation project by extracting text from image files with on-device OCR (PP-OCRv6 via ONNX Runtime), now with vertical-text (tategaki) recognition support. Automatically draws the translation on the pictures during export. Fully self-contained and offline — no Python.",
   "main": "SEP.js",
   "icon": "icon.png",
