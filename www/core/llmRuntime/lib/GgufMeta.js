@@ -9,6 +9,12 @@
 // found, so a multi-gigabyte model costs a few milliseconds: the huge tokenizer arrays sit
 // after the keys this app asks for. Nothing here throws; a file that cannot be read or is not
 // GGUF simply yields no keys.
+//
+// One question needs more than metadata: which tensors a file holds. llama.cpp decides a few
+// things by the presence of a tensor rather than by a key - whether a DFlash draft carries the
+// Markov head that makes it a DSpark draft, for one - so readTensorNames reads the file's
+// tensor directory the way the engine does. That directory sits behind the whole metadata
+// table, so reading it walks past the tokenizer arrays first.
 "use strict";
 
 const GGUF_MAGIC = "GGUF";
@@ -164,6 +170,12 @@ function readStringArray(reader, count, lenSize) {
     return out;
 }
 
+// Advance past one string without decoding it.
+function skipString(reader, lenSize) {
+    const len = lenSize === 4 ? reader.u32() : reader.u64();
+    return len !== null && reader.skip(len);
+}
+
 // Skip an array value once its element type and count have been read. Fixed-size element types
 // are skipped in one go; string arrays have to be walked, which is exactly why the caller stops
 // as soon as its keys are found.
@@ -172,12 +184,76 @@ function skipArrayElements(reader, elementType, count, lenSize) {
     if (size !== undefined) return reader.skip(size * count);
     if (elementType === T_STRING) {
         for (let i = 0; i < count; i++) {
-            if (reader.string(lenSize) === null) return false;
+            if (!skipString(reader, lenSize)) return false;
         }
         return true;
     }
     if (elementType === T_ARRAY) throw new Error("Nested GGUF arrays are not supported");
     throw new Error("Unknown GGUF array element type " + elementType);
+}
+
+// Skip one metadata value of a type that has already been read. False when the file ends early.
+function skipValue(reader, type, lenSize) {
+    const size = SCALAR_SIZE[type];
+    if (size !== undefined) return reader.skip(size);
+    if (type === T_STRING) return skipString(reader, lenSize);
+    if (type === T_ARRAY) {
+        const elementType = reader.u32();
+        const count = reader.u64();
+        if (elementType === null || count === null) return false;
+        return skipArrayElements(reader, elementType, count, lenSize);
+    }
+    throw new Error("Unknown GGUF metadata type " + type);
+}
+
+// Which of the `wanted` tensor names a GGUF file holds. Returns an object with a true entry for
+// each wanted name that exists - empty when the file holds none of them. Null when the tensor
+// directory could not be reached: not a GGUF file, truncated, or further into the file than
+// `maxBytes` allows. The directory itself is small (a name and three or four numbers per
+// tensor); the cost is walking the metadata in front of it, about 12 MiB for a 200k-token model.
+function readTensorNames({ filePath, fs, wanted, maxBytes }) {
+    const found = {};
+    if (!filePath || !wanted || !wanted.length) return found;
+    let fd = null;
+    try {
+        fd = fs.openSync(filePath, "r");
+        const reader = createReader(fd, fs, maxBytes || DEFAULT_MAX_BYTES);
+        const magic = reader.bytes(4);
+        if (!magic || magic.toString("ascii") !== GGUF_MAGIC) return null;
+        const version = reader.u32();
+        if (version === null || version < 1 || version > 3) return null;
+        const lenSize = version === 1 ? 4 : 8;
+        const field = version === 1 ? 4 : 8;       // dimensions, type and offset of a tensor
+        const tensorCount = version === 1 ? reader.u32() : reader.u64();
+        const kvCount = version === 1 ? reader.u32() : reader.u64();
+        if (tensorCount === null || kvCount === null) return null;
+        for (let i = 0; i < kvCount; i++) {
+            if (reader.string(lenSize) === null) return null;       // the key
+            const type = reader.u32();
+            if (type === null || !skipValue(reader, type, lenSize)) return null;
+        }
+        // The directory follows the last metadata value directly; the file's alignment pads the
+        // tensor data behind it, not this.
+        const lookFor = {};
+        let left = 0;
+        for (const name of wanted) {
+            if (!lookFor[name]) { lookFor[name] = true; left++; }
+        }
+        for (let i = 0; i < tensorCount && left > 0; i++) {
+            const name = reader.string(lenSize);
+            const nDims = reader.u32();
+            if (name === null || nDims === null || nDims < 1 || nDims > 8) return null;
+            if (!reader.skip(field * nDims + 4 + field)) return null;
+            if (lookFor[name]) { found[name] = true; left--; }
+        }
+        return found;
+    } catch (err) {
+        return null;
+    } finally {
+        if (fd !== null) {
+            try { fs.closeSync(fd); } catch (err) { /* already closed */ }
+        }
+    }
 }
 
 // Read the named metadata keys from a GGUF file. Returns an object holding only the keys that
@@ -285,5 +361,6 @@ module.exports = {
     GGUF_MAGIC,
     readMetadata,
     readModelInfo,
+    readTensorNames,
     expertUsedCountKey
 };

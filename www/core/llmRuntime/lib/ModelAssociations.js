@@ -36,7 +36,14 @@ function scoreDraftTarget(draft, target) {
     const layers = draft.targetLayers;
     if (Array.isArray(layers) && layers.length && target.blockCount) {
         for (let i = 1; i < layers.length; i++) if (layers[i] <= layers[i - 1]) return null;
-        if (layers[0] < 0 || layers[layers.length - 1] > target.blockCount - 1) return null;
+        // The anchor indices index the target's layer sequence. A looped target (its GGUF
+        // declares loop keys, e.g. inkling2_loop) unrolls to more slots than its block count -
+        // upstream's n_layer_all = n_phys + (passes-1)*(end-start) - and a release draft for
+        // such a target anchors against those slots (Inkling 2 Mini DSpark: [5, 23, 41, 48]
+        // against 24 blocks unrolling to 48 slots, whose last index legitimately passes the
+        // plain-arch bound). The plain-arch bound is unchanged.
+        const bound = target.loopDepth > target.blockCount ? target.loopDepth : target.blockCount - 1;
+        if (layers[0] < 0 || layers[layers.length - 1] > bound) return null;
         const exact = layers[0] === 2 && layers[layers.length - 1] === target.blockCount - 2;
         return (exact ? 900 : 500) + nameScore(draft.name, target.name);
     }

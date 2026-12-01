@@ -1,0 +1,43 @@
+SLR Translator - ROCm runtime pack (Unsloth build, Windows x64) - THIRD-PARTY NOTICES
+
+This pack adds the ROCm (HIP) backend to the llama.cpp runtime bundled with SLR Translator.
+The libraries are redistributed unmodified from the Unsloth llama.cpp prebuilt release named
+in INSTALL.txt. The license text of each component is reproduced verbatim in this folder, as
+its license requires.
+
+FILES IN THIS PACK             WHAT IT IS                              LICENSE TEXT IN THIS FOLDER
+------------------------------  --------------------------------------  -----------------------------
+ggml-hip.dll                   ggml (llama.cpp) HIP backend.           llama.cpp-LICENSE.txt
+                               MIT.
+amdhip64_7.dll                 AMD HIP runtime (ROCm clr). MIT.        AMD-HIP-runtime-clr-LICENSE.md
+amd_comgr.dll                  AMD Comgr code object manager.          AMD-comgr-LICENSE.txt
+                               Apache License 2.0 with LLVM Exceptions
+                               (the file also carries Comgr's earlier
+                               NCSA license).
+hipblas.dll                    AMD hipBLAS. MIT.                       AMD-hipBLAS-LICENSE.md
+libhipblaslt.dll               AMD hipBLASLt. MIT.                     AMD-hipBLASLt-LICENSE.md
+rocblas.dll                    AMD rocBLAS. MIT. The license file      AMD-rocBLAS-LICENSE.md
+                               also reproduces rocBLAS's third-party
+                               attributions.
+rocm_kpack.dll                 AMD ROCm kernel pack loader. MIT.       AMD-rocm-kpack-LICENSE.txt
+rocsolver.dll                  AMD rocSOLVER. BSD 3-Clause.            AMD-rocSOLVER-LICENSE.md
+libtensilelite-host.dll        AMD TensileLite host library.           see the note below
+origami.dll                    AMD ROCm Origami 1.0.                   see the note below
+                               Copyright (C) 2026 Advanced Micro Devices, Inc.
+
+SOURCES - verbatim copies, unmodified (repository, path, last commit touching the file)
+  llama.cpp-LICENSE.txt              github.com/ggml-org/llama.cpp LICENSE @7a4ca3cbd9
+                                     (github.com/unslothai/llama.cpp carries the identical file)
+  AMD-HIP-runtime-clr-LICENSE.md     github.com/ROCm/clr LICENSE.md @(2026-02-02)
+  AMD-comgr-LICENSE.txt              github.com/ROCm/llvm-project amd/comgr/LICENSE.txt @6835144bc3
+  AMD-hipBLAS-LICENSE.md             github.com/ROCm/hipBLAS LICENSE.md @(2025-09-10)
+  AMD-hipBLASLt-LICENSE.md           github.com/ROCm/hipBLASLt LICENSE.md @b7d104727c
+  AMD-rocBLAS-LICENSE.md             github.com/ROCm/rocBLAS LICENSE.md @(2025-04-14)
+  AMD-rocm-kpack-LICENSE.txt         github.com/ROCm/rocm-systems shared/kpack/LICENSE @(2025-01-06)
+  AMD-rocSOLVER-LICENSE.md           github.com/ROCm/rocSOLVER LICENSE.md @d20dbeb763
+
+NOTE ON TENSILELITE AND ORIGAMI
+  Both are AMD libraries that ship inside AMD's ROCm binaries. No license text for either
+  could be found in AMD's public source repositories when this pack was prepared, so none is
+  reproduced here. Their terms are part of the ROCm distribution they come from; see AMD's
+  ROCm licensing overview: https://rocm.docs.amd.com/en/latest/about/license.html

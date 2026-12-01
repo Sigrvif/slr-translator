@@ -81,3 +81,22 @@ test("no devices at all falls back to cpu", () => {
         "cpu"
     );
 });
+
+test("exclude removes backends from the automatic order, and leaves an explicit preference strict", () => {
+    const devices = Backend.parseDeviceList(SAMPLE);
+    // A caller retrying after cuda proved unusable on this card (no kernels for it) asks for
+    // the next backend instead of the same one again.
+    const skipped = Backend.selectBackend({ installedBackends: ["cpu", "vulkan", "cuda"], devices, exclude: ["cuda"] });
+    assert.strictEqual(skipped.backend, "vulkan");
+    assert.strictEqual(skipped.device, "Vulkan0");
+    // Several can be left out, and the last resort is still there below them.
+    assert.strictEqual(Backend.selectBackend({
+        installedBackends: ["cpu", "vulkan", "cuda"], devices, exclude: ["cuda", "rocm"]
+    }).backend, "vulkan");
+    assert.strictEqual(Backend.selectBackend({
+        installedBackends: ["cpu", "vulkan"], devices, exclude: ["vulkan"]
+    }).backend, "cpu");
+    // An explicit preference is the user's: exclude does not second-guess it.
+    const strict = Backend.selectBackend({ installedBackends: ["cpu", "vulkan", "cuda"], devices, preference: "cuda", exclude: ["cuda"] });
+    assert.strictEqual(strict.backend, "cuda");
+});

@@ -20,17 +20,36 @@ function u32Array(values) {
     return Buffer.concat(parts);
 }
 
-function writeDflashGguf(filePath) {
+function strArray(values) {
+    return Buffer.concat([u32(8), u64(values.length)].concat(values.map(str)));
+}
+// One entry of the GGUF tensor directory: name, number of dimensions, the dimensions, the
+// element type, the offset of the data.
+function tensorInfo(name, offset) {
+    return Buffer.concat([str(name), u32(2), u64(4), u64(8), u32(0), u64(offset)]);
+}
+
+// A DFlash draft file. `tensors` names the tensors it holds, `tokenizer` puts a string array in
+// front of the tensor directory the way a real tokenizer does, and the other options write the
+// metadata keys the flavour rules look at (a null leaves the key out).
+function writeDflashGguf(filePath, options) {
+    options = options || {};
     const kvs = [
         [str("general.architecture"), u32(8), str("dflash")],
-        [str("general.name"), u32(8), str("MiniCPM5 2B DSpark")],
+        [str("general.name"), u32(8), str(options.name === undefined ? "MiniCPM5 2B DSpark" : options.name)],
         [str("dflash.block_count"), u32(4), u32(5)],
-        [str("dflash.embedding_length"), u32(4), u32(2048)],
-        [str("dflash.sample_from_anchor"), u32(7), bool(true)],
-        [str("dflash.target_layers"), u32(9), u32Array([2, 4])]
+        [str("dflash.embedding_length"), u32(4), u32(2048)]
     ];
-    const parts = [Buffer.from("GGUF", "ascii"), u32(3), u64(0), u64(kvs.length)];
+    if (options.anchor !== null) kvs.push([str("dflash.sample_from_anchor"), u32(7), bool(options.anchor !== false)]);
+    if (options.confidence !== null) kvs.push([str("dflash.has_confidence_head"), u32(7), bool(options.confidence === true)]);
+    if (options.markovRank != null) kvs.push([str("dflash.dspark.markov_rank"), u32(4), u32(options.markovRank)]);
+    if (options.markovContext != null) kvs.push([str("dflash.has_markov_context"), u32(7), bool(options.markovContext)]);
+    kvs.push([str("dflash.target_layers"), u32(9), u32Array([2, 4])]);
+    if (options.tokenizer) kvs.push([str("tokenizer.ggml.tokens"), u32(9), strArray(options.tokenizer)]);
+    const tensors = (options.tensors || []).map((name, i) => tensorInfo(name, i * 64));
+    const parts = [Buffer.from("GGUF", "ascii"), u32(3), u64(tensors.length), u64(kvs.length)];
     for (const kv of kvs) parts.push(kv[0], kv[1], kv[2]);
+    for (const t of tensors) parts.push(t);
     fs.writeFileSync(filePath, Buffer.concat(parts));
     return filePath;
 }
@@ -90,6 +109,15 @@ const DFLASH = {
     "general.basename": "Qwen3.5", "dflash.block_count": 6, "dflash.embedding_length": 2560,
     "dflash.target_layers": [2, 6, 10, 14, 18, 22, 26, 30]
 };
+// The Inkling 2 generation of DSpark drafters: the markov head key is present while the
+// legacy anchor/confidence bools are FALSE (they mean something else there), so only the
+// markov key - which mirrors llama.cpp's own tensor-based variant detection - flavors it.
+const INKLING_DSPARK = {
+    "general.architecture": "dflash", "general.type": "model", "general.name": "Inkling-2-Mini",
+    "dflash.block_count": 3, "dflash.embedding_length": 2304,
+    "dflash.sample_from_anchor": false, "dflash.has_confidence_head": false,
+    "dflash.dspark.markov_rank": 256, "dflash.target_layers": [5, 23, 41, 48]
+};
 const MTP_HEAD = {
     "general.architecture": "qwen35moe", "general.type": "model", "general.name": "Qwen/Qwen3.6-35B-A3B",
     "qwen35moe.block_count": 41, "qwen35moe.embedding_length": 2048, "qwen35moe.nextn_predict_layers": 1
@@ -120,6 +148,39 @@ test("classifyModel distinguishes DSpark from DFlash by the anchor/confidence ke
     // The DFlash fixture carries no anchor/confidence keys, so the flavor is corroborated from
     // the model name and the provenance is "name", not "keys".
     assert.strictEqual(ModelInfo.classifyModel(DFLASH, 69).flavorSource, "name");
+});
+test("classifyModel flavors the Inkling-generation DSpark by its markov head key", () => {
+    // The real Inkling 2 drafter shape: markov_rank present, both legacy bools false. Only
+    // the markov key separates it from a plain DFlash draft, and llama.cpp's own variant
+    // detection makes the same call (markov tensor presence).
+    const info = ModelInfo.classifyModel(INKLING_DSPARK, 54);
+    assert.strictEqual(info.kind, "draft");
+    assert.strictEqual(info.specType, "draft-dspark");
+    assert.strictEqual(info.flavorSource, "keys");
+});
+test("classifyModel computes the unrolled depth of a looped architecture from its loop keys", () => {
+    // The real Inkling 2 Mini: 24 blocks, layers 6..18 looped 3 times -> upstream's
+    // n_layer_all = n_phys + (passes-1)*(end-start) = 24 + 2*12 = 48. The DSpark release
+    // draft anchors target_layers [5, 23, 41, 48] against those 48 slots, not against
+    // block_count, which is exactly why the pairing needs this number.
+    const LOOP = {
+        "general.architecture": "inkling2_loop", "general.type": "model", "general.name": "Inkling 2 Mini",
+        "inkling2_loop.block_count": 24, "inkling2_loop.embedding_length": 2304,
+        "inkling2_loop.expert_count": 128, "inkling2_loop.expert_used_count": 8,
+        "inkling2_loop.loop.start": 6, "inkling2_loop.loop.end": 18, "inkling2_loop.loop.count": 3
+    };
+    const info = ModelInfo.classifyModel(LOOP, 900);
+    assert.strictEqual(info.kind, "model");
+    assert.strictEqual(info.blockCount, 24);
+    assert.strictEqual(info.loopDepth, 48);
+    // A single-pass loop does not unroll anything, so the depth equals the block count.
+    assert.strictEqual(ModelInfo.classifyModel(Object.assign({}, LOOP, { "inkling2_loop.loop.count": 1 }), 900).loopDepth, 24);
+    // A plain architecture has no loop keys and reports null, like every other absent key.
+    assert.strictEqual(ModelInfo.classifyModel(PLAIN, 100).loopDepth, null);
+    // A malformed loop (end not past start, or end beyond the blocks) yields null rather than
+    // a number a pairing bound could trust.
+    assert.strictEqual(ModelInfo.classifyModel(Object.assign({}, LOOP, { "inkling2_loop.loop.end": 6 }), 900).loopDepth, null);
+    assert.strictEqual(ModelInfo.classifyModel(Object.assign({}, LOOP, { "inkling2_loop.loop.end": 30 }), 900).loopDepth, null);
 });
 test("classifyModel calls a compact nextn file an mtp-head and a full one mtp-capable", () => {
     const head = ModelInfo.classifyModel(MTP_HEAD, 23);
@@ -198,13 +259,99 @@ test("explicit flavour keys still win over tags", () => {
 
 test("readModelFile materialises dflash.target_layers through the real GGUF reader", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "modelinfo-target-layers-"));
-    const file = writeDflashGguf(path.join(dir, "MiniCPM5-2B-DSpark-Q8_0.gguf"));
+    const file = writeDflashGguf(path.join(dir, "MiniCPM5-2B-DSpark-Q8_0.gguf"), { tensors: ["markov_w1.weight"] });
     const info = ModelInfo.readModelFile({ filePath: file, fs: fs });
     assert.strictEqual(info.kind, "draft");
     assert.strictEqual(info.arch, "dflash");
     assert.strictEqual(info.specType, "draft-dspark");
     // The C1 regression: before the fix this was always null because every array was skipped.
     assert.deepStrictEqual(info.targetLayers, [2, 4]);
+});
+
+// llama.cpp (src/models/dflash.cpp) calls a draft DSpark when it holds a tensor named
+// markov_w1.weight, in either drafter layout, and refuses --spec-type draft-dspark for a draft
+// without it. The app sends that type, so it has to reach the same verdict from the file.
+test("a DFlash draft is DSpark exactly when the file holds the markov head tensor", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "modelinfo-markov-"));
+    const read = (name, options) => ModelInfo.readModelFile({ filePath: writeDflashGguf(path.join(dir, name), options), fs: fs });
+
+    // The fused Inkling 2 layout: the markov_rank key says so too.
+    const fused = read("fused.gguf", { anchor: false, confidence: false, markovRank: 256, tensors: ["dspark_hidden_out.weight", "markov_w1.weight"] });
+    assert.strictEqual(fused.specType, "draft-dspark");
+    assert.strictEqual(fused.flavorSource, "tensors");
+
+    // The f_rnn layout (ggml-org#32218): no markov_rank key, the anchor/confidence bools false,
+    // so before the tensor directory was read this was taken for a plain DFlash draft.
+    const rnn = read("rnn.gguf", {
+        anchor: false, confidence: false, markovContext: true,
+        tensors: ["markov_w1.weight", "markov_w2.weight", "markov_ctx_norm.weight"], tokenizer: ["a", "b", "c"]
+    });
+    assert.strictEqual(rnn.specType, "draft-dspark", "the tensor settles it where the keys do not");
+    assert.strictEqual(rnn.flavorSource, "tensors");
+
+    // A plain DFlash draft that samples from the anchor is still a plain DFlash draft: the
+    // server would refuse draft-dspark for it.
+    const plain = read("plain.gguf", { name: "Qwen3.5 4B DFlash", anchor: true, tensors: ["enc.output_norm.weight", "fc.weight"] });
+    assert.strictEqual(plain.specType, "draft-dflash");
+    assert.strictEqual(plain.flavorSource, "tensors");
+    const bare = read("bare.gguf", { name: "dspark-named-but-plain", anchor: true, markovRank: 256, tensors: ["fc.weight"] });
+    assert.strictEqual(bare.specType, "draft-dflash", "no markov tensor, whatever the keys and the name say");
+});
+
+test("without a readable tensor directory the metadata keys still approximate the flavour", () => {
+    const meta = { "general.architecture": "dflash", "dflash.sample_from_anchor": false, "dflash.has_confidence_head": false };
+    // null = the directory could not be read.
+    const rank = ModelInfo.classifyModel(Object.assign({}, meta, { "dflash.dspark.markov_rank": 256 }), 40, null);
+    assert.strictEqual(rank.specType, "draft-dspark");
+    assert.strictEqual(rank.flavorSource, "keys");
+    const anchor = ModelInfo.classifyModel(Object.assign({}, meta, { "dflash.sample_from_anchor": true }), 40, null);
+    assert.strictEqual(anchor.specType, "draft-dspark");
+    const plain = ModelInfo.classifyModel(meta, 40, null);
+    assert.strictEqual(plain.specType, "draft-dflash");
+    // An empty object is a directory that was read and holds no markov tensor - not "unknown".
+    const read = ModelInfo.classifyModel(Object.assign({}, meta, { "dflash.dspark.markov_rank": 256 }), 40, {});
+    assert.strictEqual(read.specType, "draft-dflash");
+    // A file whose directory cannot be read falls back inside readModelFile as well.
+    const info = ModelInfo.readModelFile({
+        filePath: "/nonexistent/dspark.gguf", fs: fs,
+        readMetadata: () => ({ "general.architecture": "dflash", "dflash.dspark.markov_rank": 256 })
+    });
+    assert.strictEqual(info.specType, "draft-dspark");
+    assert.strictEqual(info.flavorSource, "keys");
+});
+
+test("readTensorNames finds tensors behind a tokenizer-sized metadata table", () => {
+    const GgufMeta = require("../lib/GgufMeta");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ggufmeta-tensors-"));
+    const tokens = [];
+    for (let i = 0; i < 5000; i++) tokens.push("token-" + i + "-" + "x".repeat(i % 40));
+    const file = writeDflashGguf(path.join(dir, "draft.gguf"), {
+        tensors: ["enc.output_norm.weight", "markov_w1.weight", "markov_w2.weight", "blk.0.fc.weight"], tokenizer: tokens
+    });
+    const wanted = ["markov_w1.weight", "blk.0.fc.weight", "selector_hidden.weight"];
+    assert.deepStrictEqual(GgufMeta.readTensorNames({ filePath: file, fs: fs, wanted }), {
+        "markov_w1.weight": true, "blk.0.fc.weight": true
+    });
+    // Wanted names are matched whole, not as substrings, and asked for once is enough.
+    assert.deepStrictEqual(GgufMeta.readTensorNames({ filePath: file, fs: fs, wanted: ["markov"] }), {});
+    assert.deepStrictEqual(GgufMeta.readTensorNames({ filePath: file, fs: fs, wanted: ["markov_w2.weight", "markov_w2.weight"] }),
+        { "markov_w2.weight": true });
+    // A file without tensors holds none of them - that is an answer, not a failure.
+    assert.deepStrictEqual(GgufMeta.readTensorNames({
+        filePath: writeDflashGguf(path.join(dir, "none.gguf"), { tensors: [] }), fs: fs, wanted
+    }), {});
+    // Not a GGUF file, a truncated one, or one whose directory lies beyond the byte budget: unknown.
+    const notGguf = path.join(dir, "plain.bin");
+    fs.writeFileSync(notGguf, Buffer.alloc(4096, 0x41));
+    assert.strictEqual(GgufMeta.readTensorNames({ filePath: notGguf, fs: fs, wanted }), null);
+    const whole = fs.readFileSync(file);
+    const truncated = path.join(dir, "cut.gguf");
+    fs.writeFileSync(truncated, whole.subarray(0, whole.length - 20));
+    assert.strictEqual(GgufMeta.readTensorNames({ filePath: truncated, fs: fs, wanted }), null);
+    assert.strictEqual(GgufMeta.readTensorNames({ filePath: file, fs: fs, wanted, maxBytes: 1024 }), null);
+    assert.strictEqual(GgufMeta.readTensorNames({ filePath: path.join(dir, "missing.gguf"), fs: fs, wanted }), null);
+    // Nothing asked, nothing answered - and no file read at all.
+    assert.deepStrictEqual(GgufMeta.readTensorNames({ filePath: file, fs: fs, wanted: [] }), {});
 });
 
 test("readModelFile exposes the publisher from general.quantized_by", () => {

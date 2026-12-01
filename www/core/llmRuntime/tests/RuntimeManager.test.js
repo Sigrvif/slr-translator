@@ -4,6 +4,8 @@ const test = require("node:test");
 const assert = require("node:assert");
 const http = require("node:http");
 const { RuntimeManager, buildSpawnEnv, argValue } = require("../lib/RuntimeManager");
+const ReasoningCaps = require("../lib/ReasoningCaps");
+const KernelImageFailure = require("../lib/KernelImageFailure");
 const Ports = require("../lib/Ports");
 
 // The front door is a real HTTP server on a real loopback port, so the public-port assertions
@@ -415,6 +417,165 @@ function rocmPackDeps(overrides) {
     }, overrides || {}));
 }
 
+// Two installed ROCm packs (two graphics families, or a ROCm 6 and a ROCm 7 pack) both claim
+// ggml-hip.dll. Payload.readPacks settles the expected hash by the bytes on disk so the start
+// is not refused for a checksum mismatch - but the merged runtime then carries two backends'
+// libraries, which must not pass silently: the start log names the descriptors to remove.
+test("two installed ROCm packs claiming the same files are logged as a conflict, not silently merged", async () => {
+    const logged = [];
+    const deps = rocmPackDeps({
+        resolvePayload: () => ({
+            dir: "/llama/win-x64",
+            serverBinary: "/llama/win-x64/llama-server.exe",
+            manifest: { version: "b12631-mix-acc0843", platforms: { "win-x64": { backends: ["cpu", "vulkan", "rocm"], files: {} } } },
+            packs: {
+                backends: ["rocm"],
+                files: { "ggml-hip.dll": "gfx1151", "hipblas.dll": "blas", "amdhip64_7.dll": "hip7", "amdhip64_6.dll": "hip6" },
+                conflicts: [{ file: "ggml-hip.dll", descriptors: ["rocm-gfx110X.json", "rocm-gfx1151.json"], kept: "rocm-gfx1151.json" }]
+            }
+        }),
+        listDevices: async () => ROCM_AND_VULKAN,
+        log: (msg) => logged.push(msg)
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "m.gguf", contextSize: 4096 }]);
+    try {
+        // The runtime still comes up on ROCm - the conflict is reported, not fatal.
+        assert.strictEqual(state.backend, "rocm");
+        const warning = logged.find((m) => m.indexOf("several backend packs are installed") !== -1);
+        assert.ok(warning, "the conflict must reach the start log");
+        assert.ok(warning.indexOf("rocm-gfx110X.json") !== -1 && warning.indexOf("rocm-gfx1151.json") !== -1,
+            "the log names both descriptors");
+        assert.ok(warning.indexOf("ggml-hip.dll") !== -1 && warning.indexOf("keep only the one for your GPU") !== -1,
+            "the log names the contested file and what to do");
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("a single installed pack logs no conflict", async () => {
+    const logged = [];
+    const deps = rocmPackDeps({
+        resolvePayload: () => ({
+            dir: "/llama/win-x64",
+            serverBinary: "/llama/win-x64/llama-server.exe",
+            manifest: { version: "b12631-mix-acc0843", platforms: { "win-x64": { backends: ["cpu", "vulkan", "rocm"], files: {} } } },
+            packs: { backends: ["rocm"], files: { "ggml-hip.dll": "x", "amdhip64_7.dll": "y" }, conflicts: [] }
+        }),
+        listDevices: async () => ROCM_AND_VULKAN,
+        log: (msg) => logged.push(msg)
+    });
+    const manager = new RuntimeManager(deps);
+    await manager.start([{ id: "m.gguf", contextSize: 4096 }]);
+    try {
+        assert.strictEqual(logged.some((m) => m.indexOf("several backend packs") !== -1), false);
+    } finally {
+        await manager.stop();
+    }
+});
+
+// --- "no kernel image": a GPU pack with no kernels for the installed card -------------------
+//
+// Measured on a GeForce GTX 1080 (sm 61) with the CUDA pack that holds kernels for sm 70 and
+// newer: the device probe lists CUDA0, automatic mode selects it, and the server aborts at its
+// first kernel. The probe cannot tell a usable backend from one without kernels for the card,
+// so the failure is recognised from the server's own line and the start is retried without
+// that backend (KernelImageFailure; the retries live in the two start paths).
+
+const GTX_1080_PROBE = {
+    stdout: "  CUDA0: NVIDIA GeForce GTX 1080 (8191 MiB, 7187 MiB free)\n" +
+        "  Vulkan0: NVIDIA GeForce GTX 1080 (8273 MiB, 7400 MiB free)\n",
+    stderr: ""
+};
+const NO_KERNEL_LINE = "E CUDA error: no kernel image is available for execution on the device";
+function cudaAndVulkanDeps(overrides) {
+    return makeDeps(Object.assign({
+        resolvePayload: () => ({
+            dir: "/llama/linux-x64",
+            serverBinary: "/llama/linux-x64/llama-server",
+            manifest: { version: "b12631-mix-acc0843", platforms: { "linux-x64": { backends: ["cpu", "vulkan", "cuda"], files: {} } } },
+            packs: { backends: ["cuda"], files: {}, conflicts: [] }
+        }),
+        listDevices: async () => GTX_1080_PROBE
+    }, overrides || {}));
+}
+// A child that dies at once with CUDA's line, exactly as the real server does at its warm-up
+// run; the health wait then never settles for the dead child.
+function dieWithoutKernels(deps) {
+    return () => {
+        const latest = deps._servers[deps._servers.length - 1];
+        if (latest && latest.running) {
+            latest.emitLog("stderr", NO_KERNEL_LINE);
+            latest.running = false;
+            latest._exit({ code: 3221226505, signal: null });
+        }
+        return new Promise(() => {});
+    };
+}
+
+test("a child dying for want of kernels leaves the backend, the card and the server's own line", async () => {
+    const deps = cudaAndVulkanDeps();
+    deps.waitForHealth = dieWithoutKernels(deps);
+    const manager = new RuntimeManager(deps);
+    await assert.rejects(() => manager.start([{ id: "m.gguf", contextSize: 4096 }]), (err) => {
+        // 3221226505 is the exit code the real abort produced (0xC0000409).
+        assert.match(err.message, /exited before becoming healthy \(exit code 3221226505\)/);
+        assert.strictEqual(KernelImageFailure.isKernelImageFailure(err.stderrTail), true);
+        return true;
+    });
+    try {
+        assert.strictEqual(manager.status.backend, "cuda");
+        assert.strictEqual(manager.status.deviceName, "NVIDIA GeForce GTX 1080");
+        assert.match(KernelImageFailure.kernelImageAdvice(manager.status.backend, manager.status.deviceName),
+            /GTX 1080/);
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("automatic mode selects CUDA first on such a machine, and leaves it out when asked", async () => {
+    const deps = cudaAndVulkanDeps();
+    const first = new RuntimeManager(deps);
+    await first.start([{ id: "m.gguf", contextSize: 4096 }]);
+    try {
+        assert.strictEqual(first.status.backend, "cuda");
+        assert.strictEqual(argOf(deps._servers[0], "--device"), "CUDA0");
+    } finally {
+        await first.stop();
+    }
+    const deps2 = cudaAndVulkanDeps();
+    const logged = [];
+    deps2.log = (msg) => logged.push(msg);
+    const second = new RuntimeManager(deps2);
+    await second.start([{ id: "m.gguf", contextSize: 4096 }], { skipBackend: "cuda" });
+    try {
+        assert.strictEqual(second.status.backend, "vulkan");
+        assert.strictEqual(argOf(deps2._servers[0], "--device"), "Vulkan0");
+        assert.strictEqual(second.status.deviceName, "NVIDIA GeForce GTX 1080");
+        assert.ok(logged.some((m) => /leaving the cuda backend out/.test(m)), "the skip is logged");
+    } finally {
+        await second.stop();
+    }
+});
+
+test("an explicit backend choice is not overridden by skipBackend", async () => {
+    // The user picked cuda; leaving it out would be exactly the silent switch to another
+    // backend that strict mode exists to prevent. The start fails instead, with the advice.
+    const deps = cudaAndVulkanDeps({
+        config: { platformKey: "linux-x64", modelsDir: "/models", port: 0, backendPreference: "cuda" }
+    });
+    deps.waitForHealth = dieWithoutKernels(deps);
+    const manager = new RuntimeManager(deps);
+    await assert.rejects(() => manager.start([{ id: "m.gguf", contextSize: 4096 }], { skipBackend: "cuda" }),
+        /exited before becoming healthy/);
+    try {
+        assert.strictEqual(manager.status.backend, "cuda");
+        assert.strictEqual(argOf(deps._servers[0], "--device"), "CUDA0");
+    } finally {
+        await manager.stop();
+    }
+});
+
 const VULKAN_ONLY = {
     stdout: "  Vulkan0: AMD Radeon RX 7900 XT (20468 MiB, 20468 MiB free)\n",
     stderr: "ggml_backend_load_best: failed to load ggml-hip.dll - The specified module could not be found."
@@ -782,6 +943,28 @@ test("KV settings reach every child's arguments", async () => {
         assert.strictEqual(argOf(s, "--cache-ram"), "2048");
         assert.strictEqual(argOf(s, "--ctx-checkpoints"), "4");
         assert.strictEqual(argOf(s, "--cache-reuse"), "128");
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("--cache-ram auto reaches every child, and a later fixed amount takes its place", async () => {
+    const deps = makeDeps({
+        config: { platformKey: "linux-x64", modelsDir: "/models", port: 0, cacheRamAuto: true, cacheRamMiB: 4096 }
+    });
+    const manager = new RuntimeManager(deps);
+    await manager.start([{ id: "a.gguf", contextSize: 4096 }]);
+    try {
+        assert.strictEqual(argOf(deps._servers[0], "--cache-ram"), "auto");
+    } finally {
+        await manager.stop();
+    }
+    // Both start paths merge the new settings into the configuration the manager already
+    // has, so the option must be able to go back to off.
+    Object.assign(manager.config, { cacheRamAuto: false, cacheRamMiB: 2048 });
+    await manager.start([{ id: "a.gguf", contextSize: 4096 }]);
+    try {
+        assert.strictEqual(argOf(deps._servers[deps._servers.length - 1], "--cache-ram"), "2048");
     } finally {
         await manager.stop();
     }
@@ -1530,8 +1713,35 @@ test("a model whose props were never captured reports no effort support", () => 
     const manager = new RuntimeManager(deps);
     for (const id of ["never-loaded.gguf", "", null]) {
         const caps = manager.capsFor(id);
-        assert.deepStrictEqual(caps, { supportsEffort: false, supportsPreserve: false, efforts: null },
+        // The shipped default is "off", so it travels with the caps; with no "do not think" level
+        // known, that default still adds nothing to a request.
+        assert.deepStrictEqual(caps, { defaultOff: true, barThinking: false, supportsEffort: false, supportsPreserve: false,
+            efforts: null, rejected: null, off: false, thinkingMarker: null, thinkingToken: null },
             "capsFor(" + String(id) + ") must yield the safe default");
+    }
+});
+
+test("capsFor carries the configured off default beside the server's own level lists", () => {
+    const offManager = new RuntimeManager(makeDeps({ config: { platformKey: "linux-x64", reasoning: "off" } }));
+    const onManager = new RuntimeManager(makeDeps({ config: { platformKey: "linux-x64", reasoning: "on" } }));
+    const autoManager = new RuntimeManager(makeDeps({ config: { platformKey: "linux-x64", reasoning: "auto" } }));
+    // What the b12855 build prints in /props for Inkling 2.
+    offManager._reasoningCaps["ink.gguf"] = ReasoningCaps.fromProps({ chat_template_caps: {
+        supports_reasoning_effort: true, supports_preserve_reasoning: true,
+        reasoning_effort_levels: ["none", "minimal", "low", "medium", "high", "max"], reasoning_effort_rejected: [] } });
+    onManager._reasoningCaps["ink.gguf"] = offManager._reasoningCaps["ink.gguf"];
+    autoManager._reasoningCaps["ink.gguf"] = offManager._reasoningCaps["ink.gguf"];
+    const off = offManager.capsFor("ink.gguf");
+    assert.strictEqual(off.defaultOff, true, "the off default must reach the front door");
+    assert.strictEqual(off.off, true, "the template's do-not-think level must reach it too");
+    assert.deepStrictEqual(off.efforts, ["none", "minimal", "low", "medium", "high", "max"]);
+    assert.deepStrictEqual(off.rejected, []);
+    // The stored caps are not modified in place.
+    assert.strictEqual(offManager._reasoningCaps["ink.gguf"].defaultOff, undefined);
+    for (const other of [onManager, autoManager]) {
+        const caps = other.capsFor("ink.gguf");
+        assert.strictEqual(caps.defaultOff, undefined, "auto and on are the template's own default");
+        assert.strictEqual(caps.off, true, "the level lists are a fact of the model, not of the default");
     }
 });
 
@@ -2069,5 +2279,88 @@ test("the server handle exposes the loaded child's pid and a settling exitPromis
         assert.strictEqual(manager.server.child, null);
     } finally {
         await manager.stop();
+    }
+});
+
+test("an effort default of none and a budget of 0 reach the front door as off and as a bar", () => {
+    const mk = (config) => new RuntimeManager(makeDeps({ config: Object.assign({ platformKey: "linux-x64" }, config) }));
+    const none = mk({ reasoning: "on", reasoningEffort: "none" }).capsFor("x.gguf");
+    assert.strictEqual(none.defaultOff, true, "'none' means the same to the front door as the off default");
+    assert.strictEqual(none.barThinking, false);
+    const zero = mk({ reasoning: "on", reasoningBudget: 0 }).capsFor("x.gguf");
+    assert.strictEqual(zero.barThinking, true);
+    assert.strictEqual(zero.defaultOff, false, "the reasoning default itself is untouched");
+    const plain = mk({ reasoning: "on" }).capsFor("x.gguf");
+    assert.strictEqual(plain.defaultOff, undefined);
+    assert.strictEqual(plain.barThinking, undefined);
+    // The shipped defaults: off, and no bar.
+    const shipped = mk({}).capsFor("x.gguf");
+    assert.strictEqual(shipped.defaultOff, true);
+    assert.strictEqual(shipped.barThinking, false);
+});
+
+// What the b12855 build renders for Inkling 2 without and with the assistant's reasoning, and
+// what /tokenize answers for the marker (copied from the running server).
+const INKLING_RENDERED = [
+    "<|message_user|><|content_text|>User message<|end_message|><|message_model|><|content_text|>Assistant message",
+    "<|message_user|><|content_text|>User message<|end_message|><|message_model|><|content_thinking|>Reasoning content<|end_message|><|message_model|><|content_text|>Assistant message"
+];
+const INKLING_PROPS_DOC = { chat_template_caps: {
+    supports_reasoning_effort: true, supports_preserve_reasoning: true,
+    reasoning_effort_levels: ["none", "minimal", "low", "medium", "high", "max"], reasoning_effort_rejected: [] } };
+
+test("a loaded model's thinking-start token is read from the child after it is up", async () => {
+    const logs = [];
+    const asked = [];
+    const deps = makeDeps({
+        log: (line) => logs.push(line),
+        createRouter: () => ({
+            listModels: async () => [],
+            props: async () => INKLING_PROPS_DOC,
+            applyTemplate: (body) => {
+                asked.push(body);
+                return Promise.resolve({ prompt: body.messages[1].reasoning_content ? INKLING_RENDERED[1] : INKLING_RENDERED[0] });
+            },
+            tokenize: (text) => Promise.resolve(text === "<|content_thinking|>" ? [200008] : [1, 2, 3])
+        })
+    });
+    const manager = new RuntimeManager(deps);
+    await manager.start([{ id: "ink.gguf", contextSize: 4096 }]);
+    try {
+        const deadline = Date.now() + 5000;
+        while (manager.capsFor("ink.gguf").thinkingToken === null && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 10));
+        }
+        const caps = manager.capsFor("ink.gguf");
+        assert.strictEqual(caps.thinkingToken, 200008, "the token must arrive without anyone waiting on the load for it");
+        assert.strictEqual(caps.thinkingMarker, "<|content_thinking|>");
+        assert.strictEqual(caps.off, true);
+        assert.deepStrictEqual(asked[0].chat_template_kwargs, { enable_thinking: true });
+        assert.ok(logs.some((line) => /ink\.gguf: thinking is opened with the token <\|content_thinking\|>/.test(line)),
+            "the runtime log names the token, so a user can see that off is enforced");
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("a child that cannot render, or whose marker is several tokens, leaves off as a request", async () => {
+    for (const client of [
+        { listModels: async () => [], props: async () => INKLING_PROPS_DOC },
+        { listModels: async () => [], props: async () => INKLING_PROPS_DOC,
+            applyTemplate: () => Promise.reject(new Error("404")), tokenize: () => Promise.resolve([200008]) },
+        { listModels: async () => [], props: async () => INKLING_PROPS_DOC,
+            applyTemplate: (body) => Promise.resolve({ prompt: body.messages[1].reasoning_content ? INKLING_RENDERED[1] : INKLING_RENDERED[0] }),
+            tokenize: () => Promise.resolve([27, 2090, 29]) }
+    ]) {
+        const manager = new RuntimeManager(makeDeps({ createRouter: () => client }));
+        await manager.start([{ id: "ink.gguf", contextSize: 4096 }]);
+        try {
+            await new Promise((r) => setTimeout(r, 30));
+            const caps = manager.capsFor("ink.gguf");
+            assert.strictEqual(caps.thinkingToken, null);
+            assert.strictEqual(caps.off, true, "the level list is a fact of the model and still read");
+        } finally {
+            await manager.stop();
+        }
     }
 });

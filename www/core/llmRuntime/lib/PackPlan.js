@@ -1,6 +1,7 @@
 "use strict";
 
 const CODENAME = { "win-x64": "win", "linux-x64": "ubuntu" };
+const UNSLOTH_OS = { "win-x64": "windows", "linux-x64": "linux" };
 
 // Per-platform backend assets. Two things differ from the simple <os>-<backend> pattern the
 // base payload uses:
@@ -25,8 +26,49 @@ const BACKEND_ASSETS = {
     }
 };
 
-function backendAsset(platformKey, backend) {
-    const table = BACKEND_ASSETS[platformKey];
+// The Unsloth "mix" release assets. Differences that matter:
+//  - Names are app-<tag>-<os>-<profile>-x64.<ext> with the FULL mix tag (bNNNNN-mix-<sha>).
+//  - CUDA is split by GPU generation, and no single asset covers them all. Measured from the
+//  kernel containers inside the shipped binaries (the header of every entry names its sm):
+//    "cuda12-portable"  compiled kernels AND PTX for sm 70, 75, 80, 86, 89, 90, 100, 120 -
+//                       everything from the GTX 16xx / RTX 20xx generation up.
+//    "cuda12-legacy"    PTX only, for sm 50 and 61 (Maxwell and Pascal: GTX 750/860/9xx/10xx).
+//  A Pascal card on the portable build dies at the first kernel with "no kernel image is
+//  available for execution on the device", so the legacy profile is cut as its own pack.
+//  The CUDA runtime (cudart/cublas) is NOT inside either archive on Windows, so both packs
+//  add the ggml-org cudart companion (pure NVIDIA runtime libraries, nothing llama.cpp-
+//  specific - safe to combine; the legacy backend imports the same three DLLs).
+//  - ROCm is split per graphics family (gfx908 .. gfx120X) and each archive is fully
+//  self-contained: hipblas/rocblas/rocm_kpack/amdhip64 ride along, so unlike the ggml-org
+//  pack no installed HIP SDK is needed. A pack is cut per gfx and the user picks theirs.
+const UNSLOTH_BACKEND_ASSETS = {
+    "win-x64": {
+        cpu: { profile: "cpu" },
+        vulkan: { profile: "vulkan" },
+        cuda: { profile: "cuda12-portable", profiles: { legacy: "cuda12-legacy" }, cudart: "cuda-12.4" },
+        rocm: { profile: "rocm", gfx: true }
+    },
+    "linux-x64": {
+        cpu: { profile: "cpu" },
+        vulkan: { profile: "vulkan" },
+        cuda: { profile: "cuda12-portable", profiles: { legacy: "cuda12-legacy" }, cudart: "cuda-12.8" },
+        rocm: { profile: "rocm", gfx: true }
+    }
+};
+
+const REMOTE_REPOS = { ggml: "ggml-org/llama.cpp", unsloth: "unslothai/llama.cpp" };
+
+// The graphics families the Unsloth ROCm assets are cut for. Order is the release's own.
+const UNSLOTH_ROCM_GFX = ["908", "90a", "103X", "110X", "1150", "1151", "120X"];
+
+function remoteRepo(remote) {
+    const repo = REMOTE_REPOS[remote || "ggml"];
+    if (!repo) throw new Error(`Unknown remote: ${remote}`);
+    return repo;
+}
+
+function backendAsset(platformKey, backend, remote) {
+    const table = (remote || "ggml") === "unsloth" ? UNSLOTH_BACKEND_ASSETS[platformKey] : BACKEND_ASSETS[platformKey];
     if (!table) throw new Error(`Unsupported platform key: ${platformKey}`);
     const entry = table[backend];
     if (!entry) {
@@ -40,13 +82,24 @@ function backendAsset(platformKey, backend) {
     return entry;
 }
 
-function availableBackends(platformKey) {
-    const table = BACKEND_ASSETS[platformKey];
+function availableBackends(platformKey, remote) {
+    const table = (remote || "ggml") === "unsloth" ? UNSLOTH_BACKEND_ASSETS[platformKey] : BACKEND_ASSETS[platformKey];
     if (!table) throw new Error(`Unsupported platform key: ${platformKey}`);
     return Object.keys(table);
 }
 
-function assetName(tag, platformKey, backend) {
+// `gfx` picks the graphics family of a per-family ROCm asset; `sub` picks another asset of
+// the same backend for another GPU generation (the CUDA "legacy" build).
+function assetName(tag, platformKey, backend, remote, gfx, sub) {
+    if ((remote || "ggml") === "unsloth") {
+        const entry = backendAsset(platformKey, backend, "unsloth");
+        const os = UNSLOTH_OS[platformKey];
+        const alt = sub && entry.profiles ? entry.profiles[sub] : null;
+        if (sub && !alt) throw new Error(`Backend ${backend} has no "${sub}" profile on ${platformKey}`);
+        const profile = entry.gfx ? `${entry.profile}-gfx${gfx}` : (alt || entry.profile);
+        const ext = platformKey === "win-x64" ? "zip" : "tar.gz";
+        return `app-${tag}-${os}-x64-${profile}.${ext}`;
+    }
     const entry = backendAsset(platformKey, backend);
     const os = CODENAME[platformKey];
     if (platformKey === "win-x64") {
@@ -78,9 +131,11 @@ function pickAsset(assets, name) {
 }
 
 // Runtime shared libraries llama-server links against. Derived from the real pinned
-// b10964 archives (see task-11-report.md for the enumerated entries).
+// b10964 archives (see task-11-report.md for the enumerated entries). libomp140.x86_64 is
+// the Unsloth builds' spelling of the OpenMP runtime (upstream names it libomp); each
+// remote ships only its own, so one set carries both names.
 const RUNTIME_LIBS = new Set([
-    "llama-server-impl", "llama", "llama-common", "mtmd", "libomp"
+    "llama-server-impl", "llama", "llama-common", "mtmd", "libomp", "libomp140.x86_64"
 ]);
 
 // Runtime executables. Only the server itself, never the unified `llama` runner tool.
@@ -93,9 +148,12 @@ const RUNTIME_EXES = new Set(["llama-server"]);
 const BACKEND_LIB_PREFIXES = {
     cuda: ["cudart", "cublas", "nvrtc", "cuda"],
     // amd_ covers amd_comgr, which amdhip64 links against and which is easy to miss because
-    // it does not start with "amdhip".
-    rocm: ["amdhip64", "amd_", "rocblas", "hipblas", "hipblaslt", "rocsolver", "rocsparse",
-        "rocrand", "hiprand", "hsa-runtime", "rocm"],
+    // it does not start with "amdhip". The lib-prefixed entries are the Unsloth ROCm
+    // archives' Windows spellings (libhipblaslt.dll, libtensilelite-host.dll), which the
+    // component-name pass leaves lib-prefixed on win; origami.dll is the extra AMD support
+    // library their self-contained ROCm builds carry.
+    rocm: ["amdhip64", "amd_", "rocblas", "hipblas", "hipblaslt", "libhipblaslt", "rocsolver", "rocsparse",
+        "rocrand", "hiprand", "hsa-runtime", "rocm", "libtensilelite", "tensilelite", "origami"],
     vulkan: ["vulkan"]
 };
 
@@ -161,8 +219,16 @@ function buildPackDescriptor({ backend, platformKey, tag, commit, files }) {
     };
 }
 
-function buildManifest({ tag, commit, platformKey, backends, hashes }) {
+function buildManifest({ tag, commit, platformKey, backends, hashes, extra }) {
     const manifest = { version: tag, commit: commit, platforms: {} };
+    // Provenance for non-ggml builds: the engine remote, the upstream build the mix is cut
+    // from, and the pin list carried by the binaries (the Unsloth prebuilt manifest's
+    // merged_prs). The app ignores unknown keys; this exists for audits and the status view.
+    if (extra) {
+        for (const key of Object.keys(extra)) {
+            if (extra[key] !== undefined && extra[key] !== null) manifest[key] = extra[key];
+        }
+    }
     manifest.platforms[platformKey] = { backends: backends, files: hashes };
     return manifest;
 }
@@ -197,5 +263,6 @@ function planExtraFiles({ platformKey, vcruntimeDir, fs, path }) {
 
 module.exports = {
     assetName, cudartAssetName, availableBackends, backendAsset, pickAsset,
-    shouldKeep, buildManifest, buildPackDescriptor, runtimeExtraFiles, planExtraFiles
+    shouldKeep, buildManifest, buildPackDescriptor, runtimeExtraFiles, planExtraFiles,
+    remoteRepo, UNSLOTH_ROCM_GFX
 };

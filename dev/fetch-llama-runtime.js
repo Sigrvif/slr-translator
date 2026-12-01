@@ -143,19 +143,38 @@ function storeEntry(src, target, hashes) {
 
 // Download and extract every archive a backend needs into one directory. CUDA on Windows is
 // split across two archives (the backend build plus the CUDA runtime), so a backend is not
-// necessarily a single download.
-async function fetchBackendArchives({ tag, platformKey, backend, release, tmp }) {
-    const spec = PackPlan.backendAsset(platformKey, backend);   // throws for unsupported combos
-    const out = path.join(tmp, backend);
-    const archives = [PackPlan.assetName(tag, platformKey, backend)];
-    if (spec.cudart) archives.push(PackPlan.cudartAssetName(platformKey, backend, tag));
-    for (const name of archives) {
-        const asset = PackPlan.pickAsset(release.assets, name);
-        const archive = path.join(tmp, name);
+// necessarily a single download. For the unsloth remote the cudart companion still comes from
+// ggml-org (pure NVIDIA runtime libraries, llama.cpp-agnostic): the release JSON and the tag
+// in the archive name are the UPSTREAM ones in that case.
+async function fetchBackendArchives({ tag, platformKey, backend, release, tmp, remote, upstreamTag, ggmlRelease, gfx, sub }) {
+    const spec = PackPlan.backendAsset(platformKey, backend, remote);   // throws for unsupported combos
+    const out = path.join(tmp, backend + (gfx ? "-gfx" + gfx : ""));
+    const archives = [];
+    const primary = { name: PackPlan.assetName(tag, platformKey, backend, remote, gfx, sub), release: release };
+    archives.push(primary);
+    if (spec.cudart && (remote || "ggml") === "ggml") {
+        archives.push({ name: PackPlan.cudartAssetName(platformKey, backend, tag), release: release });
+    } else if (spec.cudart) {
+        if (!ggmlRelease) throw new Error("unsloth CUDA needs --upstream-tag to fetch the ggml-org cudart companion");
+        archives.push({ name: PackPlan.cudartAssetName(platformKey, backend, upstreamTag), release: ggmlRelease });
+    }
+    for (const item of archives) {
+        const asset = PackPlan.pickAsset(item.release.assets, item.name);
+        const archive = path.join(tmp, item.name);
         await download(asset.browser_download_url, archive);
         extract(archive, out);
     }
     return out;
+}
+
+// The Unsloth releases publish llama-prebuilt-manifest.json alongside the binaries: the exact
+// source commit, the upstream build the mix is based on, and the pin list (merged_prs) the
+// binaries carry. That is the provenance the payload manifest records.
+async function fetchUnslothManifest(release, tmp) {
+    const asset = PackPlan.pickAsset(release.assets, "llama-prebuilt-manifest.json");
+    const dest = path.join(tmp, "llama-prebuilt-manifest.json");
+    await download(asset.browser_download_url, dest);
+    return JSON.parse(fs.readFileSync(dest, "utf8"));
 }
 
 async function main() {
@@ -163,16 +182,38 @@ async function main() {
     const commit = arg("commit", "unknown");
     const platform = arg("platform");
     const backendArg = arg("backend");
+    const remote = arg("remote", "unsloth");
+    const gfx = arg("gfx");
+    const sub = arg("profile");
+    const upstreamTag = arg("upstream-tag");
     const pack = process.argv.includes("--pack");
     const appRoot = path.resolve(arg("out", path.join(__dirname, "..")));
-    if (!tag || !platform) throw new Error("Usage: --tag <tag> --platform linux|win [--backend cpu|vulkan|cuda|rocm] [--pack] [--commit <sha>] [--vcruntime-dir <dir>] [--out <app root>] [--dir <name>]");
+    if (!tag || !platform) throw new Error("Usage: --tag <tag> --platform linux|win [--backend cpu|vulkan|cuda|rocm] [--pack] [--commit <sha>] [--remote ggml|unsloth] [--gfx <id>] [--profile <name>] [--upstream-tag <bNNNNN>] [--vcruntime-dir <dir>] [--out <app root>] [--dir <name>]");
     if (pack && ["cuda", "rocm"].indexOf(backendArg) === -1) {
         throw new Error("--pack needs --backend cuda or --backend rocm");
     }
 
     const platformKey = platform === "win" ? "win-x64" : "linux-x64";
-    const release = await fetchJson(`https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${tag}`);
+    const repo = PackPlan.remoteRepo(remote);
+    const release = await fetchJson(`https://api.github.com/repos/${repo}/releases/tags/${tag}`);
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "llama-fetch-"));
+    // Unsloth provenance (exact source commit, upstream base tag, pin list) plus the ggml
+    // release JSON their cudart companion archive is cut from.
+    let unslothManifest = null;
+    let ggmlRelease = null;
+    let effectiveUpstreamTag = upstreamTag;
+    if (remote === "unsloth") {
+        unslothManifest = await fetchUnslothManifest(release, tmp);
+        if (!effectiveUpstreamTag && unslothManifest.upstream_tag) effectiveUpstreamTag = unslothManifest.upstream_tag;
+    }
+    if (remote === "unsloth" && PackPlan.backendAsset(platformKey, backendArg || "cpu", remote).cudart && effectiveUpstreamTag) {
+        ggmlRelease = await fetchJson(`https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${effectiveUpstreamTag}`);
+    }
+    // For unsloth the prebuilt manifest's source_commit describes the binaries (the git tag
+    // alone does not - the pins are applied in CI); for ggml the caller's --commit stands.
+    const effectiveCommit = (remote === "unsloth" && unslothManifest && unslothManifest.source_commit)
+        ? unslothManifest.source_commit.slice(0, 12)
+        : commit;
     const dirName = resolveDirName(appRoot);
     const target = path.join(appRoot, dirName, tag, platformKey);
     const manifestPath = path.join(appRoot, dirName, tag, "manifest.json");
@@ -185,7 +226,7 @@ async function main() {
         }
         const base = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
         const known = (base.platforms && base.platforms[platformKey] && base.platforms[platformKey].files) || {};
-        const out = await fetchBackendArchives({ tag, platformKey, backend: backendArg, release, tmp });
+        const out = await fetchBackendArchives({ tag, platformKey, backend: backendArg, release, tmp, remote, upstreamTag: effectiveUpstreamTag, ggmlRelease, gfx, sub });
         const files = {};
         let skipped = 0;
         for (const src of walkFiles(out)) {
@@ -196,11 +237,13 @@ async function main() {
         }
         const packsDir = path.join(appRoot, dirName, tag, "packs");
         fs.mkdirSync(packsDir, { recursive: true });
+        const descriptorFile = backendArg + (gfx ? "-gfx" + gfx : "") + ".json";
         fs.writeFileSync(
-            path.join(packsDir, `${backendArg}.json`),
-            JSON.stringify(PackPlan.buildPackDescriptor({ backend: backendArg, platformKey, tag, commit, files }), null, 2)
+            path.join(packsDir, descriptorFile),
+            JSON.stringify(PackPlan.buildPackDescriptor({ backend: backendArg, platformKey, tag, commit: effectiveCommit, files }), null, 2)
         );
-        console.log(`Wrote ${backendArg} pack: ${Object.keys(files).length} new file(s), ${skipped} already present`);
+        console.log(`Wrote ${backendArg}${gfx ? " gfx" + gfx : ""} pack: ${Object.keys(files).length} new file(s), ${skipped} already present`);
+        fs.rmSync(tmp, { recursive: true, force: true });
         return;
     }
 
@@ -208,7 +251,7 @@ async function main() {
     fs.mkdirSync(target, { recursive: true });
     const hashes = {};
     for (const backend of backends) {
-        const out = await fetchBackendArchives({ tag, platformKey, backend, release, tmp });
+        const out = await fetchBackendArchives({ tag, platformKey, backend, release, tmp, remote, upstreamTag: effectiveUpstreamTag, ggmlRelease, gfx });
         for (const src of walkFiles(out)) {
             if (!PackPlan.shouldKeep(path.basename(src), platformKey, backend)) continue;
             storeEntry(src, target, hashes);
@@ -220,11 +263,21 @@ async function main() {
         hashes[extra.name] = crypto.createHash("sha256").update(fs.readFileSync(extra.source)).digest("hex");
     }
 
+    const manifestExtra = remote === "unsloth" ? {
+        source: "unslothai/llama.cpp",
+        upstreamTag: effectiveUpstreamTag,
+        pins: ((unslothManifest && unslothManifest.merged_prs) || []).map(function (pr) {
+            return pr.repo + "#" + pr.number + " " + pr.title;
+        })
+    } : undefined;
     fs.writeFileSync(
         manifestPath,
-        JSON.stringify(PackPlan.buildManifest({ tag, commit, platformKey, backends, hashes }), null, 2)
+        JSON.stringify(PackPlan.buildManifest({ tag, commit: effectiveCommit, platformKey, backends, hashes, extra: manifestExtra }), null, 2)
     );
     console.log(`Wrote ${target} with ${Object.keys(hashes).length} files`);
+    // The staging tree (downloaded archives + extraction) is throwaway; without this every
+    // update run leaks its multi-GB payload into the temp directory.
+    fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 main().catch((err) => { console.error(err); process.exit(1); });

@@ -47,8 +47,11 @@ test("maps the recorded settings onto a manager config patch without touching an
         modelsMax: 2, sleepIdleSeconds: 300, threads: 6, threadsBatch: 3,
         waitIdleSeconds: DEFAULT_CONFIG.waitIdleSeconds,
         port: 4567, backendPreference: "cuda", libDir: null,
-        // The reasoning default travels on the patch exactly like the other server-level knobs.
-        reasoning: "off"
+        // The reasoning default travels on the patch exactly like the other server-level knobs,
+        // and so do the server's effort default and thinking budget in their resting values.
+        reasoning: "off", reasoningEffort: "default", reasoningBudget: -1,
+        // Off is sent too: a runtime already configured with "auto" must be able to go back.
+        cacheRamAuto: false
     });
     // The cache type and the expert override moved from the manager patch to the entry.
     assert.strictEqual("cacheTypeK" in cfg.managerConfigPatch, false);
@@ -132,6 +135,34 @@ test("a valid threads with a blank threadsBatch derives the batch count from thr
     const cfg = build({ opts: { threads: "4", threadsBatch: "" } });
     assert.strictEqual(cfg.managerConfigPatch.threads, 4);
     assert.strictEqual(cfg.managerConfigPatch.threadsBatch, 4);
+});
+
+test("cacheRam 'auto' hands the sizing to llama.cpp, and the next fixed amount takes it back", () => {
+    // The option "size it automatically" arrives as llama.cpp's own word. No number travels
+    // with it: --cache-ram takes one value or the other.
+    const auto = build({ opts: { cacheRam: "auto" } });
+    assert.strictEqual(auto.managerConfigPatch.cacheRamAuto, true);
+    assert.strictEqual("cacheRamMiB" in auto.managerConfigPatch, false, "no number is sent with auto");
+    assert.strictEqual(auto.cacheRamAuto, true);
+    assert.strictEqual(auto.cacheRamMiB, null);
+    for (const spelling of ["Auto", " AUTO "]) {
+        assert.strictEqual(build({ opts: { cacheRam: spelling } }).managerConfigPatch.cacheRamAuto, true, String(spelling));
+    }
+
+    // Sent as false on every other start, so unticking the option reaches a runtime whose
+    // configuration still carries the earlier true.
+    const off = build({ opts: { cacheRam: "2048" } });
+    assert.strictEqual(off.managerConfigPatch.cacheRamAuto, false);
+    assert.strictEqual(off.managerConfigPatch.cacheRamMiB, 2048);
+    assert.strictEqual(off.cacheRamAuto, false);
+    const blank = build({ opts: { cacheRam: "" } });
+    assert.strictEqual(blank.managerConfigPatch.cacheRamAuto, false);
+    assert.strictEqual("cacheRamMiB" in blank.managerConfigPatch, false, "a cleared field keeps the default");
+
+    // Anything that is neither "auto" nor a number is still dropped.
+    const other = build({ opts: { cacheRam: "automatic" } });
+    assert.strictEqual(other.managerConfigPatch.cacheRamAuto, false);
+    assert.strictEqual("cacheRamMiB" in other.managerConfigPatch, false);
 });
 
 test("KV cache knobs patch only in-range values and keep the default otherwise", () => {
@@ -758,4 +789,38 @@ test("draft-only profile keys are dropped when the entry has no draft model", ()
     const args = ModelArgs.buildModelArgs(cfg.tunedTarget, { host: "127.0.0.1", port: 8730 });
     assert.strictEqual(args.indexOf("--spec-draft-p-min"), -1);
     assert.strictEqual(args.indexOf("--spec-draft-type-k"), -1);
+});
+
+test("the effort default and the thinking budget are validated onto the patch", () => {
+    // A listed level and a budget of -1 or more are kept exactly.
+    const chosen = build({ opts: { modelId: "m1.gguf", reasoning: "on", reasoningEffort: "low", reasoningBudget: "0" } });
+    assert.strictEqual(chosen.managerConfigPatch.reasoning, "on");
+    assert.strictEqual(chosen.managerConfigPatch.reasoningEffort, "low");
+    assert.strictEqual(chosen.managerConfigPatch.reasoningBudget, 0, "0 is a real value: end a block at once");
+    assert.strictEqual(chosen.reasoningEffort, "low");
+    assert.strictEqual(chosen.reasoningBudget, 0);
+    const big = build({ opts: { modelId: "m1.gguf", reasoningEffort: "max", reasoningBudget: 4096 } });
+    assert.strictEqual(big.managerConfigPatch.reasoningEffort, "max");
+    assert.strictEqual(big.managerConfigPatch.reasoningBudget, 4096);
+    // Anything outside the server's vocabulary is the resting value, never a flag that could
+    // make a template refuse every request.
+    for (const bad of ["ultra", "HIGH", "", null, undefined, 3]) {
+        const cfg = build({ opts: { modelId: "m1.gguf", reasoningEffort: bad } });
+        assert.strictEqual(cfg.managerConfigPatch.reasoningEffort, "default", "level " + String(bad));
+    }
+    // A blank field (the option's own cleared state) or a mistyped one is "no limit".
+    for (const bad of ["", null, undefined, "abc", -5, "-2", 1.9]) {
+        const cfg = build({ opts: { modelId: "m1.gguf", reasoningBudget: bad } });
+        assert.strictEqual(cfg.managerConfigPatch.reasoningBudget, -1, "budget " + String(bad));
+    }
+    // A start that predates both options still produces both, so a child never reads undefined.
+    const old = build({ opts: { modelId: "m1.gguf" } });
+    assert.strictEqual(old.managerConfigPatch.reasoningEffort, "default");
+    assert.strictEqual(old.managerConfigPatch.reasoningBudget, -1);
+});
+
+test("an effort default of none is kept as the level it is", () => {
+    const cfg = build({ opts: { modelId: "m1.gguf", reasoning: "on", reasoningEffort: "none" } });
+    assert.strictEqual(cfg.managerConfigPatch.reasoningEffort, "none",
+        "the bottom of the ladder the model offers; the front door enforces it, so no flag is needed for it");
 });

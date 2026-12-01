@@ -152,6 +152,30 @@ test("the entry script exists, is guard-covered, and runs on the bundled engine 
     }
 });
 
+test("the console's server wrapper hands the child's log lines on to the runtime", () => {
+    // The runtime keeps the tail of a failed child's stderr: it is the only account of WHY a
+    // start died (the GPU ran out of memory, the backend has no kernels for the card), and the
+    // retries read it. The wrapper used to pass only its own print function, so in the console
+    // that tail was always empty and every failure looked the same. The editor's wrapper
+    // forwards; this one must too.
+    const entry = read(TOOLS_DIR, "slr-runtime.js");
+    const wrapper = entry.slice(entry.indexOf("createServer: function (opts)"), entry.indexOf("createRouter: function (baseUrl)"));
+    assert.ok(wrapper.length > 0, "the server wrapper must exist");
+    assert.match(wrapper, /opts\.onLog\(stream, text\)/, "must forward each log line to opts.onLog");
+});
+
+test("the console start retries without a backend that cannot run on the card", () => {
+    // Measured on a GTX 1080: with a CUDA pack holding kernels for sm 70 and newer ("no kernel
+    // image is available"), and with the PTX-only legacy pack on driver 560.94 ("the provided
+    // PTX was compiled with an unsupported toolchain"). The device probe lists CUDA0 in both
+    // cases, automatic mode selects it, the server aborts at its first kernel. Going straight
+    // to the CPU would skip Vulkan, which works on the same card.
+    const entry = read(TOOLS_DIR, "slr-runtime.js");
+    assert.match(entry, /KernelImageFailure\.isUnusableOnThisMachine\(/, "must recognise both failures from the server's own lines");
+    assert.match(entry, /skipBackend: failedBackend/, "must retry once with that backend left out");
+    assert.match(entry, /if \(picked \|\| cfg\.forceCpu\) throw/, "an explicitly chosen backend stays strict");
+});
+
 test("the console start path applies per-model profiles and the same detection as the editor", () => {
     const entry = read(TOOLS_DIR, "slr-runtime.js");
     // The recorded profiles must reach the shared mapping: the entry composes the start config

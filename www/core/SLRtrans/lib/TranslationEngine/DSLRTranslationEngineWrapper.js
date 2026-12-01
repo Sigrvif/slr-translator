@@ -2095,7 +2095,8 @@ default: [
             // Every remaining bundled-runtime setting here is server-side and applies to every
             // model the runtime serves (port, backend, extra library folder, models kept loaded,
             // unload after idle, threads, model-switch wait, unified KV, KV in VRAM, the VRAM
-            // headroom and the KV cache limits), so it goes in the general sub-group. The
+            // headroom and the KV cache limits, with the prompt-cache "size it automatically"
+            // switch beside its number), so it goes in the general sub-group. The
             // model-level fields, including the whole draft placement trio, live in the per-model
             // profiles (hidden here; see _retiredRuntimeProfileIds). Parallel slots moved to the
             // per-model panel too.
@@ -2110,10 +2111,10 @@ default: [
                 id === 'runtimeModelsMax' || id === 'runtimeSleepIdle' ||
                 id === 'runtimeWaitIdleSeconds' ||
                 id === 'runtimeThreads' || id === 'runtimeThreadsBatch' ||
-                id === 'runtimeReasoning' ||
+                id === 'runtimeReasoning' || id === 'runtimeReasoningEffort' || id === 'runtimeReasoningBudget' ||
                 id === 'runtimePort' || id === 'runtimeModelProfiles' ||
                 id === 'runtimeKvUnified' || id === 'runtimeKvOffload' ||
-                id === 'runtimeCacheRam' || id === 'runtimeCtxCheckpoints' ||
+                id === 'runtimeCacheRam' || id === 'runtimeCacheRamAuto' || id === 'runtimeCtxCheckpoints' ||
                 id === 'runtimeCacheReuse' ||
                 id === 'runtimeAutoStart') return { parent: 'localruntime', child: 'general' };
             // The Ask DSLR chat settings card: chat-specific, not translation

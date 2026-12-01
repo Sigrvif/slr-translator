@@ -37,8 +37,11 @@ function backendAvailable(backend, { installedBackends, devices }) {
 // An explicit preference is strict: it is honoured exactly or reported as unusable, never
 // silently degraded to another backend - a user who picks rocm must see the start fail with
 // the reason, not watch the runtime come up on Vulkan anyway. Only automatic mode (no
-// preference) walks the full priority order with CPU as its last resort.
-function selectBackend({ installedBackends, devices, preference }) {
+// preference) walks the full priority order with CPU as its last resort. `exclude` removes
+// backends from that walk: a caller retrying after a backend proved unusable on this machine
+// (no kernels for the installed card) asks for the next one instead of the same one again.
+// It has no effect on an explicit preference, which stays strict.
+function selectBackend({ installedBackends, devices, preference, exclude }) {
     if (preference) {
         if (!backendAvailable(preference, { installedBackends, devices })) {
             const reason = installedBackends.includes(preference)
@@ -51,7 +54,9 @@ function selectBackend({ installedBackends, devices, preference }) {
         const match = devices.find((device) => kinds.includes(device.kind));
         return { backend: preference, reason: `device-available:${preference}`, device: match ? match.token : null };
     }
+    const excluded = Array.isArray(exclude) ? exclude : [];
     for (const backend of BACKEND_PRIORITY) {
+        if (excluded.indexOf(backend) !== -1) continue;
         if (!backendAvailable(backend, { installedBackends, devices })) continue;
         if (backend === "cpu") return { backend, reason: "cpu-fallback", device: null };
         const kinds = deviceKinds(backend);

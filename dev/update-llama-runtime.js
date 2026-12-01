@@ -2,13 +2,17 @@
 // One-shot runtime update: cuts the base payloads into the app copies, builds the optional
 // backend packs into the packs folder, bumps the version pins and verifies the result.
 //
-// Usage: node dev/update-llama-runtime.js [--tag <bNNNNN>] [--no-packs] [--keep-old]
-//          [--packs-only] [--verify-only] [--root <devpod root>]
+// Usage: node dev/update-llama-runtime.js [--tag <tag>] [--remote ggml|unsloth] [--no-packs]
+//          [--keep-old] [--packs-only] [--backends cuda,rocm] [--packs <part of a label | label=>]
+//          [--verify-only] [--allow-commit-mismatch] [--allow-uncompiled-legacy]
+//          [--ptxas <path>] [--cuobjdump <path>] [--root <devpod root>]
 //
-// Tag resolution: with no --tag, the newest vX.Y.Z release is read (releases/latest), and its
-// nightly-tag.txt names the bNNNNN build it graduated - so the default is always a stable
-// release's exact binaries, never an hours-old prerelease. --tag pins any bNNNNN explicitly
-// (prereleases allowed on purpose; that is what the flag is for).
+// Remotes: unsloth (the default) cuts payloads from unslothai/llama.cpp "mix" releases - the
+// upstream engine plus that release's published pins (Inkling DSpark drafter, ultra quants,
+// CUDA perf work), with per-GFX ROCm archives that need no HIP SDK. ggml restores the plain
+// upstream behavior. Tag resolution: unsloth defaults to the newest bNNNNN-mix-<sha> release
+// (no stable markers exist there; our own verification is the gate), ggml to the newest
+// graduated vX.Y.Z's exact build. --tag pins any release tag explicitly, either remote.
 //
 // Layout (overridable with --root, default: the parent of this app copy):
 //   <root>/SLR Translator          <- Windows app copy (gets runtime/<tag>/win-x64)
@@ -44,7 +48,8 @@ const PackPlan = require("../www/core/llmRuntime/lib/PackPlan");
 // list in sync when ModelArgs grows a flag.
 const MODEL_ARGS_FLAGS = [
     "-m", "--alias", "--host", "--port", "--device", "--fit-target", "--jinja", "--offline",
-    "--metrics", "--no-webui", "--reasoning", "--flash-attn", "-c", "-ngl", "--verbosity",
+    "--metrics", "--no-webui", "--reasoning", "--reasoning-effort", "--reasoning-budget", "--flash-attn",
+    "-c", "-ngl", "--verbosity",
     "--cache-type-k", "--cache-type-v", "--batch-size", "--ubatch-size", "--load-mode",
     "--chat-template-file", "--mmproj", "--model-draft", "--spec-draft-type-k",
     "--spec-draft-type-v", "--spec-type", "--spec-draft-n-max", "--spec-draft-n-min",
@@ -63,6 +68,41 @@ const PACKS = [
     { platform: "linux-x64", backend: "cuda", os: "linux" },
     { platform: "linux-x64", backend: "rocm", os: "linux" }
 ];
+
+// The unsloth pack set: CUDA is one portable profile per OS (PTX covers every sm), ROCm is
+// one pack per graphics family per OS (each archive self-contained; the user picks their gfx).
+function packsForRemote(remote, only) {
+    if (remote !== "unsloth") return PACKS;
+    // Two CUDA packs. The regular one (cuda12-portable) holds compiled kernels for sm 70 and
+    // newer; "legacy" is for Maxwell and Pascal (sm 50 and 61 - the GTX 9xx/10xx generation),
+    // which the regular one cannot run at all. Unsloth ships the legacy kernels only as PTX,
+    // written by whatever CUDA compiler they build with, for the driver to translate - which
+    // fails on every driver older than that compiler (see precompileLegacyPack). Both install
+    // the same files, so they replace each other and the user picks one.
+    const out = [
+        { platform: "win-x64", backend: "cuda", os: "win" },
+        { platform: "linux-x64", backend: "cuda", os: "linux" },
+        { platform: "win-x64", backend: "cuda", os: "win", sub: "legacy" },
+        { platform: "linux-x64", backend: "cuda", os: "linux", sub: "legacy" }
+    ];
+    for (const gfx of PackPlan.UNSLOTH_ROCM_GFX) {
+        out.push({ platform: "win-x64", backend: "rocm", os: "win", gfx: gfx });
+        out.push({ platform: "linux-x64", backend: "rocm", os: "linux", gfx: gfx });
+    }
+    return only ? out.filter((spec) => only.indexOf(spec.backend) !== -1) : out;
+}
+
+function isLegacyCuda(spec) { return spec.backend === "cuda" && spec.sub === "legacy"; }
+
+function archiveLabel(spec) {
+    return `${spec.platform}/${spec.backend}${packSub(spec) ? " " + packSub(spec) : ""}`;
+}
+
+// "gfx110X", "legacy", "": the qualifier a pack is logged and named by.
+function packSub(spec) {
+    if (spec.gfx) return `gfx${spec.gfx}`;
+    return spec.sub || "";
+}
 
 function arg(name, fallback) {
     const i = process.argv.indexOf(`--${name}`);
@@ -89,8 +129,16 @@ function fetchText(url, redirects) {
 
 function fetchJson(url) { return fetchText(url).then((t) => JSON.parse(t)); }
 
-// The default target: the newest graduated vX.Y.Z, resolved to the bNNNNN build it points at.
-async function resolveDefaultTag() {
+// The default target. ggml: the newest graduated vX.Y.Z, resolved to the bNNNNN build it
+// points at. unsloth: the newest mix release (bNNNNN-mix-<sha>) - they have no stable markers,
+// so the newest mix is the default and our own verification is the gate.
+async function resolveDefaultTag(remote) {
+    if (remote === "unsloth") {
+        const releases = await fetchJson("https://api.github.com/repos/unslothai/llama.cpp/releases?per_page=15");
+        const mix = (releases || []).find(function (r) { return /^b\d+-mix-[a-f0-9]+$/.test(r.tag_name) && !r.draft; });
+        if (!mix) throw new Error("No bNNNNN-mix-<sha> release found on unslothai/llama.cpp");
+        return { tag: mix.tag_name, version: null, stable: false };
+    }
     const latest = await fetchJson("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest");
     const nightly = (await fetchText(
         `https://github.com/ggml-org/llama.cpp/releases/download/${latest.tag_name}/nightly-tag.txt`
@@ -134,7 +182,7 @@ function findVcruntimeDir(appRoot, newTag) {
     return null;
 }
 
-function cutBase(fetchScript, appRoot, platform, tag, commit) {
+function cutBase(fetchScript, appRoot, platform, tag, commit, remote) {
     const extra = platform === "win"
         ? ["--vcruntime-dir", findVcruntimeDir(appRoot, tag) || ""]
         : [];
@@ -143,7 +191,7 @@ function cutBase(fetchScript, appRoot, platform, tag, commit) {
             "cut the first Windows payload with dev/fetch-llama-runtime.js --vcruntime-dir");
     }
     log(platform, `cutting base payload ${tag}`);
-    run(process.execPath, [fetchScript, "--tag", tag, "--commit", commit,
+    run(process.execPath, [fetchScript, "--tag", tag, "--commit", commit, "--remote", remote,
         "--platform", platform, "--out", appRoot, "--dir", "runtime"].concat(extra));
 }
 
@@ -157,6 +205,8 @@ async function main() {
     const packsOnly = flag("packs-only");
     const verifyOnly = flag("verify-only");
     const keepOld = flag("keep-old");
+    const only = arg("backends") ? arg("backends").split(",").map((s) => s.trim()).filter(Boolean) : null;
+    const allowCommitMismatch = flag("allow-commit-mismatch");
     const root = path.resolve(arg("root", path.join(__dirname, "..", "..")));
     const copies = appCopies(root);
     const packsDir = path.join(root, "Optional Runtime Packs");
@@ -167,35 +217,68 @@ async function main() {
 
     let tag = arg("tag");
     let version = null;
+    const remote = arg("remote", "unsloth");
+    if (arg("remote") === null && process.argv.includes("--upstream")) {
+        throw new Error("--upstream was replaced by --remote ggml");
+    }
     if (tag) {
         log("tag", `pinned to ${tag} by --tag (prereleases allowed)`);
     } else {
-        const resolved = await resolveDefaultTag();
+        const resolved = await resolveDefaultTag(remote);
         tag = resolved.tag;
         version = resolved.version;
-        log("tag", `latest stable ${resolved.version} -> build ${tag}`);
+        log("tag", remote === "unsloth" ? `newest ${remote} mix release ${tag}` : `latest stable ${resolved.version} -> build ${tag}`);
     }
-    const release = await fetchJson(`https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${tag}`);
+    const repo = PackPlan.remoteRepo(remote);
+    const release = await fetchJson(`https://api.github.com/repos/${repo}/releases/tags/${tag}`);
     // Every bNNNNN tag is flagged prerelease (only the vX.Y.Z markers are not), so the flag
     // itself is not a stop; what matters is HOW the tag was chosen - the default came through
     // the latest vX.Y.Z, an explicit --tag is the operator's own call.
     if (release.prerelease) log("tag", "note: this b-tag is flagged prerelease (normal for build tags)");
     const commit = (release.target_commitish || "").slice(0, 12) || "unknown";
-    log("tag", `${tag} commit ${commit}${version ? ` (=${version})` : ""}`);
+    log("tag", `${tag} commit ${commit}${version ? ` (=${version})` : ""} remote ${remote}`);
 
     if (!verifyOnly && !packsOnly) {
-        cutBase(fetchScript, copies.win, "win", tag, commit);
-        cutBase(fetchScript, copies.linux, "linux", tag, commit);
+        cutBase(fetchScript, copies.win, "win", tag, commit, remote);
+        cutBase(fetchScript, copies.linux, "linux", tag, commit, remote);
     }
 
     if (!verifyOnly && !noPacks) {
-        for (const spec of PACKS) {
-            await buildPack(fetchScript, spec, { tag, commit, packsDir, copies });
+        let specs = packsForRemote(remote, only);
+        // A part matches every label that contains it; one written as "<label>=" names a single
+        // pack exactly ("linux-x64/cuda=" is the regular Linux CUDA pack, not the legacy one beside it).
+        const part = arg("packs");
+        if (part) {
+            specs = specs.filter((spec) => part.endsWith("=") ? archiveLabel(spec) === part.slice(0, -1) : archiveLabel(spec).includes(part));
+        }
+        if (!specs.length) throw new Error(`No pack matches ${part ? `"${part}" within ` : ""}${only ? only.join(",") : "this remote"}`);
+        log("packs", `building: ${specs.map(archiveLabel).join(", ")}`);
+        // Before a single archive is downloaded: every pack must come from the build the
+        // installed runtime is. Checked again per pack after the cut (buildPack), which also
+        // catches a release whose assets change while this run is in progress.
+        const served = await releaseBuildCommit(remote, tag, release);
+        if (served && !allowCommitMismatch) {
+            for (const dir of [copies.win, copies.linux]) {
+                const fp = path.join(dir, "runtime", tag, "manifest.json");
+                if (!fs.existsSync(fp)) continue;
+                const installedCommit = (JSON.parse(fs.readFileSync(fp, "utf8")) || {}).commit;
+                if (installedCommit && installedCommit !== served) {
+                    throw new Error(
+                        `The release ${tag} serves build ${served} but the installed runtime in ${path.basename(dir)} ` +
+                        `is build ${installedCommit}. Packs cut now would not match the runtime. Re-run the full ` +
+                        `update to move everything to build ${served}, or pass --allow-commit-mismatch once the two ` +
+                        `builds are known to share their source (compare the release's llama.cpp-source-commit archives).`);
+                }
+            }
+        }
+        for (const spec of specs) {
+            await buildPack(fetchScript, spec, { tag, commit, packsDir, copies, remote, allowCommitMismatch,
+                allowUncompiledLegacy: flag("allow-uncompiled-legacy") });
         }
     }
 
     if (!verifyOnly) bumpVersions(copies, tag);
-    verify(copies, tag, packsOnly);
+    await verify(copies, tag, packsOnly, remote, release);
     if (!verifyOnly && !keepOld && !packsOnly) pruneOld(copies, tag);
 
     console.log(`\n[update] done: ${tag}${version ? ` (= ${version})` : ""}`);
@@ -211,7 +294,7 @@ async function main() {
 // --- packs ---------------------------------------------------------------------------------
 
 async function buildPack(fetchScript, spec, ctx) {
-    const { tag, commit, packsDir, copies } = ctx;
+    const { tag, copies } = ctx;
     const appRoot = spec.platform === "win-x64" ? copies.win : copies.linux;
     const staging = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "slr-pack-"));
     const stagingTagDir = path.join(staging, "runtime", ctx.tag);
@@ -225,40 +308,160 @@ async function buildPack(fetchScript, spec, ctx) {
     fs.mkdirSync(path.join(staging, "manifest-park"), { recursive: true });
     fs.copyFileSync(realManifest, path.join(staging, "manifest-park", "manifest.json"));
     fs.copyFileSync(realManifest, path.join(stagingTagDir, "manifest.json"));
+    try {
+        buildPackInto(staging, fetchScript, spec, ctx);
+    } finally {
+        // A pack that failed must not leave half a gigabyte behind in the temporary folder.
+        fs.rmSync(staging, { recursive: true, force: true });
+    }
+}
 
-    run(process.execPath, [fetchScript, "--tag", tag, "--commit", commit,
+function buildPackInto(staging, fetchScript, spec, ctx) {
+    const { tag, commit, packsDir, copies, remote } = ctx;
+    const stagingTagDir = path.join(staging, "runtime", ctx.tag);
+    const packArgs = [fetchScript, "--tag", tag, "--commit", commit, "--remote", remote,
         "--platform", spec.os, "--backend", spec.backend, "--pack",
-        "--out", staging, "--dir", "runtime"]);
+        "--out", staging, "--dir", "runtime"];
+    if (spec.gfx) packArgs.push("--gfx", spec.gfx);
+    if (spec.sub) packArgs.push("--profile", spec.sub);
+    run(process.execPath, packArgs);
     fs.rmSync(path.join(stagingTagDir, "manifest.json"), { force: true });
 
-    const descriptor = JSON.parse(fs.readFileSync(path.join(stagingTagDir, "packs", `${spec.backend}.json`), "utf8"));
+    const descriptorFile = spec.backend + (spec.gfx ? "-gfx" + spec.gfx : "") + ".json";
+    const descriptor = JSON.parse(fs.readFileSync(path.join(stagingTagDir, "packs", descriptorFile), "utf8"));
+    // A backend library must come from the same build as the runtime it loads into. Unsloth
+    // replaces a release's binaries under the SAME tag (measured: b12631-mix-acc0843 was
+    // re-uploaded four hours after publication with a different source commit), so a tag pins
+    // nothing on its own - the commit does. Compare the pack's build with the installed one.
+    const installed = JSON.parse(fs.readFileSync(path.join(staging, "manifest-park", "manifest.json"), "utf8"));
+    if (installed.commit && descriptor.commit && installed.commit !== descriptor.commit && !ctx.allowCommitMismatch) {
+        throw new Error(
+            `${archiveLabel(spec)} was cut from build ${descriptor.commit} but the installed runtime ${tag} is ` +
+            `build ${installed.commit}. Re-run the full update to move the runtime and every pack to one build, ` +
+            `or pass --allow-commit-mismatch once the two builds are known to share their source ` +
+            `(compare the release's llama.cpp-source-commit archives).`);
+    }
+    if (descriptor.commit && installed.commit && descriptor.commit !== installed.commit) {
+        log(archiveLabel(spec), `NOTE: build ${descriptor.commit} differs from the installed runtime's ${installed.commit} (allowed by --allow-commit-mismatch)`);
+    }
+    if (isLegacyCuda(spec)) precompileLegacyPack(spec, stagingTagDir, descriptor, descriptorFile, ctx);
     const files = Object.keys(descriptor.files).sort();
-    fs.writeFileSync(path.join(staging, "INSTALL.txt"), installText(spec, tag, commit, files));
+    const notices = stageNotices(staging, remote, spec);
+    // The pack's own build commit, not the release's branch name.
+    fs.writeFileSync(path.join(staging, "INSTALL.txt"),
+        installText(spec, tag, descriptor.commit || commit, files, remote, notices));
 
     if (!fs.existsSync(packsDir)) fs.mkdirSync(packsDir, { recursive: true });
     const archiveName = packArchiveName(spec, tag);
     const archive = path.join(packsDir, archiveName);
     if (fs.existsSync(archive)) fs.rmSync(archive);
-    log(`${spec.platform}/${spec.backend}`, `packing ${files.length} files -> ${archiveName}`);
-    run(sevenZip(), ["a", "-t7z", `-mmt=on`, archive,
-        path.join("runtime", tag), "INSTALL.txt"],
-        { cwd: staging });
-    fs.rmSync(staging, { recursive: true, force: true });
+    log(`${spec.platform}/${spec.backend}${packSub(spec) ? " " + packSub(spec) : ""}`,
+        `packing ${files.length} files${notices ? " + licenses" : " (NO license notices)"} -> ${archiveName}`);
+    const archiveItems = [path.join("runtime", tag), "INSTALL.txt"];
+    if (notices) archiveItems.push("licenses");
+    run(sevenZip(), ["a", "-t7z", `-mmt=on`, archive].concat(archiveItems), { cwd: staging });
+}
+
+// NVIDIA's tools for compiling kernels ahead of time: an explicit path, then the environment
+// (SLR_PTXAS / SLR_CUOBJDUMP), then <devpod root>/bin/cuda-tools/bin, where they are kept
+// (a micromamba environment with the nvidia/label/cuda-12.8.1 packages cuda-nvcc-tools and
+// cuda-cuobjdump - the recipe is in AGENTS.md). Null when the tool is not there.
+function cudaTool(name) {
+    const explicit = arg(name) || process.env["SLR_" + name.toUpperCase()];
+    if (explicit) return fs.existsSync(explicit) ? explicit : null;
+    const kept = path.join(path.resolve(arg("root", path.join(__dirname, "..", ".."))), "bin", "cuda-tools", "bin", name);
+    return fs.existsSync(kept) ? kept : null;
+}
+
+// The kernels Unsloth ships for Maxwell and Pascal are PTX only, to be translated by the
+// user's driver, and written by a CUDA 12.7-era compiler: every driver of the CUDA 12.6
+// generation or older refuses them ("the provided PTX was compiled with an unsupported
+// toolchain" - measured with 560.94 on a GTX 1080, where ggml-org's older builds with CUDA
+// 12.4 PTX had worked). So before the pack is archived, dev/cuda-precompile.py compiles the
+// backend's own PTX for sm 50 and sm 61 with NVIDIA's ptxas and puts the compiled kernels in
+// its place. Nothing then depends on the driver's translator. Without ptxas there is no such
+// pack: cutting the PTX as it ships would hand users a backend their driver may refuse, so
+// that takes --allow-uncompiled-legacy as a conscious decision.
+function precompileLegacyPack(spec, stagingTagDir, descriptor, descriptorFile, ctx) {
+    const label = archiveLabel(spec);
+    const platformDir = path.join(stagingTagDir, spec.platform);
+    const name = spec.platform === "win-x64" ? "ggml-cuda.dll" : "libggml-cuda.so";
+    const backend = path.join(platformDir, name);
+    const ptxas = cudaTool("ptxas");
+    if (!ptxas) {
+        throw new Error(
+            `${label}: NVIDIA's ptxas was not found, so the kernels for the GTX 9xx/10xx cannot be compiled ahead of time. ` +
+            `As Unsloth ships them they are PTX that no driver of the CUDA 12.6 generation or older can translate. ` +
+            `Install the tools (see AGENTS.md, "CUDA compiler tools") or pass --ptxas <path>; ` +
+            `pass --allow-uncompiled-legacy only to cut the pack exactly as it ships.`);
+    }
+    const done = backend + ".compiled";
+    const cache = path.join(path.dirname(ptxas), "..", "cache");
+    const args = ["-I", path.join(__dirname, "cuda-precompile.py"), backend,
+        "--ptxas", ptxas, "--arch", "61", "--arch", "50", "--out", done, "--cache", cache];
+    const cuobjdump = cudaTool("cuobjdump");
+    if (cuobjdump) args.push("--cuobjdump", cuobjdump);
+    log(label, `compiling the Maxwell and Pascal kernels ahead of time (${path.basename(path.dirname(path.dirname(ptxas)))}/bin/ptxas)`);
+    const shown = childProcess.spawnSync(process.env.SLR_PYTHON || "python3", args, { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
+    if (shown.status !== 0) throw new Error(`${label}: compiling the kernels ahead of time failed (exit ${shown.status})`);
+    for (const line of shown.stdout.split("\n").filter((l) => l.trim() && !l.startsWith("wrote "))) log(label, line.trim());
+    fs.rmSync(backend);
+    fs.renameSync(done, backend);
+
+    // Read the result the way the verification of a cut does: by what the binary holds.
+    const listed = childProcess.spawnSync(process.env.SLR_PYTHON || "python3",
+        ["-I", path.join(__dirname, "cuda-archs.py"), backend], { encoding: "utf8" });
+    if (listed.status !== 0) throw new Error(`${label}: the compiled backend cannot be read: ${listed.stderr}`);
+    const text = listed.stdout;
+    if (!text.includes("compiled kernels (SASS): sm_50, sm_61") || !text.includes("PTX                     : (none)")) {
+        throw new Error(`${label}: the compiled backend does not hold what it should:\n${text}`);
+    }
+    descriptor.files[name] = crypto.createHash("sha256").update(fs.readFileSync(backend)).digest("hex");
+    const rewritten = PackPlan.buildPackDescriptor({ backend: descriptor.backend, platformKey: spec.platform,
+        tag: descriptor.version, commit: descriptor.commit, files: descriptor.files });
+    // Everything but the backend's hash must read exactly as before.
+    if (JSON.stringify(rewritten) !== JSON.stringify(descriptor)) throw new Error(`${label}: rewriting the descriptor changed more than the hash`);
+    fs.writeFileSync(path.join(stagingTagDir, "packs", descriptorFile), JSON.stringify(rewritten, null, 2));
+    log(label, `${name}: compiled kernels for sm_50 and sm_61, no PTX left (${descriptor.files[name].slice(0, 12)}…)`);
+}
+
+// Third-party license notices for a pack. A pack redistributes other parties' binaries (the
+// llama.cpp backend, AMD's ROCm libraries), and each of those licenses requires its notice
+// text to travel with copies. dev/pack-notices/<remote>-<backend>-<platform> is copied
+// verbatim into the staging tree as licenses/ (see dev/pack-notices/README.md). A GPU pack
+// that has no reviewed set ships without one - and the log says so on every build, because
+// the alternative is an archive that quietly breaks its licenses' one condition.
+function stageNotices(staging, remote, spec) {
+    const name = `${remote}-${spec.backend}-${spec.platform}`;
+    const dir = path.join(__dirname, "pack-notices", name);
+    const label = `${spec.platform}/${spec.backend}${packSub(spec) ? " " + packSub(spec) : ""}`;
+    if (!fs.existsSync(dir)) {
+        log(label, `NOTE: no license-notice set at dev/pack-notices/${name}; the archive ships without a licenses/ folder`);
+        return false;
+    }
+    const out = path.join(staging, "licenses");
+    fs.mkdirSync(out, { recursive: true });
+    for (const entry of fs.readdirSync(dir)) {
+        if (fs.statSync(path.join(dir, entry)).isFile()) fs.copyFileSync(path.join(dir, entry), path.join(out, entry));
+    }
+    return true;
 }
 
 function packArchiveName(spec, tag) {
     const osName = spec.platform === "win-x64" ? "win" : "linux";
     const backend = spec.backend === "cuda" ? "CUDA" : "ROCm";
-    return `SLR-Translator-${backend}-pack-${tag}-${osName}-x64.7z`;
+    const sub = spec.gfx ? `-gfx${spec.gfx}` : (spec.sub ? `-${spec.sub}` : "");
+    return `SLR-Translator-${backend}${sub}-pack-${tag}-${osName}-x64.7z`;
 }
 
-function installText(spec, tag, commit, files) {
+function installText(spec, tag, commit, files, remote, notices) {
     const osName = spec.platform === "win-x64" ? "Windows" : "Linux";
     const backendName = spec.backend === "cuda" ? "CUDA" : "ROCm";
     const gpu = spec.backend === "cuda"
         ? "NVIDIA" : "AMD";
+    const gfxSuffix = spec.gfx ? ` gfx${spec.gfx}` : "";
     const lines = [];
-    lines.push(`SLR Translator - ${backendName} runtime pack - llama.cpp ${tag} - ${osName} x64`);
+    lines.push(`SLR Translator - ${backendName}${gfxSuffix} runtime pack - llama.cpp ${tag} - ${osName} x64`);
     lines.push("");
     lines.push("WHAT THIS IS");
     lines.push(`  GPU acceleration for the bundled local runtime on ${gpu} cards, using ${backendName}.`);
@@ -267,8 +470,39 @@ function installText(spec, tag, commit, files) {
     lines.push("REQUIREMENTS");
     lines.push("  - An SLR Translator version whose bundled runtime build matches this pack (" + tag + ").");
     lines.push(`  - A 64-bit ${osName} system with a ${gpu} GPU and its normal driver.`);
-    if (spec.backend === "cuda") {
+    if (isLegacyCuda(spec)) {
+        // Coverage as measured in the compiled backend: kernels for sm 50 and sm 61, nothing else.
+        lines.push("    For NVIDIA Maxwell and Pascal cards ONLY (compute capability 5.0 to 6.1): the GeForce");
+        lines.push("    GTX 750 / 860 / 9xx / 10xx series and the Titan X / Titan Xp. For any newer card use the");
+        lines.push("    regular CUDA pack, which carries compiled kernels for it.");
+        lines.push("    The kernels for these cards are compiled, so nothing in this pack has to be translated");
+        lines.push("    by the driver and it asks no more of the NVIDIA driver than the regular CUDA pack does.");
+        lines.push("    The CUDA runtime libraries are inside this pack; no CUDA Toolkit installation is");
+        lines.push("    required.");
+    } else if (spec.backend === "cuda" && remote === "unsloth") {
+        // Coverage as measured in the shipped ggml-cuda: compiled kernels and PTX for
+        // sm 70, 75, 80, 86, 89, 90, 100 and 120 - and nothing for sm 61 or lower.
+        lines.push("    For NVIDIA cards of the GTX 16xx / RTX 20xx generation and newer (compute capability 7.0");
+        lines.push("    and up, through the RTX 50xx series). NOT for the GeForce GTX 10xx and 9xx series:");
+        lines.push("    those cards need the separate CUDA legacy pack - on this one they stop with \"no kernel");
+        lines.push("    image is available for execution on the device\".");
+        // The oldest driver of that generation is NVIDIA's own table (CUDA toolkit release
+        // notes), and it differs by platform; the Windows number once stood in the Linux pack.
+        const minDriver = spec.platform === "win-x64" ? "570.65" : "570.26";
+        lines.push("    Compiled kernels are included for the common architectures. A card of another");
+        lines.push("    architecture in that range is translated by the driver from the included PTX at the");
+        lines.push(`    first start, which needs an NVIDIA driver of the CUDA 12.8 generation or newer (${minDriver}`);
+        lines.push("    or later). The CUDA runtime libraries are inside this pack; no CUDA Toolkit");
+        lines.push("    installation is required.");
+    } else if (spec.backend === "cuda") {
         lines.push("    No CUDA Toolkit installation is required; the CUDA runtime libraries are inside this pack.");
+    } else if (remote === "unsloth") {
+        lines.push(`    This pack is cut for the gfx${spec.gfx} graphics family ONLY - pick the archive that`);
+        lines.push("    matches your GPU (RX 7000 dGPU / RDNA3 iGPU = gfx110X or gfx115x, RX 6000 = gfx103X,");
+        lines.push("    RX 9000 = gfx120X, Vega / CDNA1 = gfx908 or gfx90a). Install at most ONE ROCm pack;");
+        lines.push("    two would fight over the same files. The pack is self-contained: the HIP runtime and");
+        lines.push("    its BLAS libraries are inside, so no AMD HIP SDK / ROCm installation is needed - only");
+        lines.push("    the normal display driver.");
     } else {
         // The ROCm pack is deliberately NOT self-contained: it carries llama.cpp's HIP backend
         // plus the HIP runtime and its compiler companion, and the BLAS libraries come from the
@@ -291,7 +525,11 @@ function installText(spec, tag, commit, files) {
     lines.push("  Extract this archive into the SLR Translator folder, so the files land next to the");
     lines.push("  existing runtime folder. It adds:");
     for (const f of files) lines.push(`      runtime/${tag}/${spec.platform}/${f}`);
-    lines.push(`      runtime/${tag}/packs/${spec.backend}.json`);
+    lines.push(`      runtime/${tag}/packs/${spec.backend}${spec.gfx ? "-gfx" + spec.gfx : ""}.json`);
+    if (spec.backend === "cuda" && remote === "unsloth") {
+        lines.push("  The regular and the legacy CUDA pack use the same file names, so extracting one over");
+        lines.push("  the other replaces it. Install only the one that matches your card.");
+    }
     lines.push("  Nothing else is overwritten. Restart the app afterwards.");
     lines.push("");
     lines.push("HOW TO USE");
@@ -302,10 +540,29 @@ function installText(spec, tag, commit, files) {
     lines.push("  the start fails and reports why, including the device probe's own error output.");
     lines.push("");
     lines.push("ABOUT THIS BUILD");
-    lines.push(`  Cut from the official llama.cpp prebuilt ${backendName} assets of release ${tag} (commit ${commit}).`);
+    if (remote === "unsloth") {
+        lines.push(`  Cut from the Unsloth prebuilt ${backendName}${gfxSuffix} assets of release ${tag} - a`);
+        lines.push(`  ggml-org build plus that release's published pins (commit ${commit}).`);
+        if (isLegacyCuda(spec)) {
+            lines.push("  The CUDA backend is that build with one change made here. Unsloth ships its kernels");
+            lines.push("  for Maxwell and Pascal as PTX, for the driver to translate; they were compiled ahead");
+            lines.push("  of time with NVIDIA's ptxas from that same PTX and put in their place, so that they");
+            lines.push("  also run on drivers that cannot translate them. The host code is untouched. A changed");
+            lines.push("  file cannot keep the signature it was given, so this backend file is unsigned.");
+        }
+    } else {
+        lines.push(`  Cut from the official llama.cpp prebuilt ${backendName} assets of release ${tag} (commit ${commit}).`);
+    }
     lines.push("");
+    if (notices) {
+        lines.push("LICENSES");
+        lines.push("  The licenses folder in this archive holds the license notices of the third-party");
+        lines.push("  components in this pack (the llama.cpp backend and AMD's ROCm libraries). Keep it");
+        lines.push("  with the pack.");
+        lines.push("");
+    }
     lines.push("HOW TO REMOVE");
-    lines.push(`  Delete runtime/${tag}/packs/${spec.backend}.json and the files listed above.`);
+    lines.push(`  Delete runtime/${tag}/packs/${spec.backend}${spec.gfx ? "-gfx" + spec.gfx : ""}.json and the files listed above.`);
     return lines.join("\n") + "\n";
 }
 
@@ -320,7 +577,7 @@ function bumpVersions(copies, tag) {
     for (const file of targets) {
         if (!fs.existsSync(file)) { log("bump", `skipping missing ${file}`); continue; }
         const before = fs.readFileSync(file, "utf8");
-        const after = before.replace(/(RUNTIME_VERSION\s*=\s*)"b\d+"/, `$1"${tag}"`);
+        const after = before.replace(/(RUNTIME_VERSION\s*=\s*)"b\d+(?:-mix-[a-f0-9]+)?"/, `$1"${tag}"`);
         if (after === before) {
             if (!before.includes(`"${tag}"`)) throw new Error(`No RUNTIME_VERSION pin found in ${file}`);
             log("bump", `${path.relative(path.join(__dirname, "..", ".."), file)} already at ${tag}`);
@@ -339,7 +596,38 @@ function captureRun(dir, args) {
     return (res.stdout || "") + (res.stderr || "");
 }
 
-function verify(copies, tag, packsOnly) {
+// The build the release serves TODAY for this tag, when the remote publishes that (the
+// Unsloth prebuilt manifest). Null when it cannot be read.
+async function releaseBuildCommit(remote, tag, release) {
+    if (remote !== "unsloth") return null;
+    try {
+        const asset = PackPlan.pickAsset(release.assets, "llama-prebuilt-manifest.json");
+        const text = await fetchText(asset.browser_download_url);
+        const commit = (JSON.parse(text) || {}).source_commit;
+        return commit ? String(commit).slice(0, 12) : null;
+    } catch (err) {
+        return null;
+    }
+}
+
+async function verify(copies, tag, packsOnly, remote, release) {
+    // Unsloth replaces a release's binaries under the same tag, so what the release serves
+    // today can be a different build from the one installed. That does not make the installed
+    // payload wrong, but a pack cut now would not match it, and the next full update moves to
+    // the new build - both worth knowing before either happens.
+    if (!packsOnly) {
+        const served = await releaseBuildCommit(remote, tag, release);
+        for (const dir of [copies.win, copies.linux]) {
+            const fp = path.join(dir, "runtime", tag, "manifest.json");
+            if (!fs.existsSync(fp)) continue;
+            const installedCommit = (JSON.parse(fs.readFileSync(fp, "utf8")) || {}).commit;
+            if (served && installedCommit && served !== installedCommit) {
+                log("verify", `${path.basename(dir)}: the release ${tag} now serves build ${served}; the installed ` +
+                    `payload is build ${installedCommit} (its assets were replaced after the payload was cut).`);
+            }
+        }
+        if (served) log("verify", `release ${tag} currently serves build ${served}`);
+    }
     for (const [platformKey, appRoot, runnable] of [["win-x64", copies.win, false], ["linux-x64", copies.linux, true]]) {
         if (packsOnly) continue;
         const dir = path.join(appRoot, "runtime", tag, platformKey);
@@ -379,7 +667,10 @@ function verify(copies, tag, packsOnly) {
 
         if (runnable) {
             const version = captureRun(dir, ["--version"]);
-            if (!version.includes(tag.slice(1))) throw new Error(`${platformKey}: --version does not report build ${tag}: ${version.trim()}`);
+            // A mix tag (bNNNNN-mix-<sha>) never appears verbatim in the banner; the build
+            // number it is cut from does, on both remotes.
+            const buildNo = (tag.match(/^b(\d+)/) || [])[1];
+            if (!buildNo || !version.includes(buildNo)) throw new Error(`${platformKey}: --version does not report build ${buildNo}: ${version.trim()}`);
             const devices = captureRun(dir, ["--list-devices"]);
             if (!/^.+:\s+.+\(\d+ MiB, \d+ MiB free\)/m.test(devices.replace("Available devices:\n", ""))) {
                 throw new Error(`${platformKey}: --list-devices output no longer matches the Backend parser:\n${devices}`);
@@ -393,7 +684,7 @@ function pruneOld(copies, tag) {
     for (const dir of [copies.win, copies.linux]) {
         const runtimeRoot = path.join(dir, "runtime");
         for (const name of fs.readdirSync(runtimeRoot)) {
-            if (/^b\d+$/.test(name) && name !== tag) {
+            if (/^b\d+(?:-mix-[a-f0-9]+)?$/.test(name) && name !== tag) {
                 fs.rmSync(path.join(runtimeRoot, name), { recursive: true, force: true });
                 log("prune", `${path.basename(dir)}/runtime/${name}`);
             }

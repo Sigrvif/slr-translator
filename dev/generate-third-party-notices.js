@@ -145,9 +145,11 @@ entry({
     name: "llama.cpp (llama-server)",
     url: "https://github.com/ggml-org/llama.cpp",
     license: "MIT",
-    text: "The bundled local inference runtime is llama.cpp (llama-server), built from the pinned upstream release.\n" +
-          "License: MIT.\nFull text: https://github.com/ggml-org/llama.cpp/blob/master/LICENSE\n" +
-          "Optional CUDA and ROCm acceleration packs are not bundled and are obtained separately under their vendors' terms.",
+    // The binaries are cut from Unsloth's llama.cpp releases: the upstream engine plus that
+    // release's published improvements. The fork carries the identical MIT license file.
+    text: "The bundled local inference runtime is llama.cpp (llama-server). Its binaries are cut from the Unsloth llama.cpp releases (https://github.com/unslothai/llama.cpp), which are the upstream engine (https://github.com/ggml-org/llama.cpp) plus that release's published improvements and carry the same MIT license.\n" +
+          "License: MIT.\n\n" + mit("2023-2026 The ggml authors") + "\n" +
+          "Optional CUDA and ROCm acceleration packs are not bundled and are obtained separately. Where a pack archive contains a licenses folder, it holds the license notices of the third-party components that pack redistributes.",
 });
 
 entry({

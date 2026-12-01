@@ -9,7 +9,7 @@ function lib(name) { return require(nwPath.join(addonDir, "lib", name)); }
 
 // Pinned deliberately. Updating the runtime means shipping a new runtime/<version>/ dir
 // and bumping this constant, never editing the payload in place.
-var RUNTIME_VERSION = "b12110";
+var RUNTIME_VERSION = "b12855-mix-86f7dbf";
 
 // Matches RuntimeManager.DEFAULT_CONFIG.port. Kept here so a blank option restores the shipped
 // default explicitly instead of leaving a previous start's port in place. The settings mapping
@@ -187,6 +187,9 @@ function ensureRuntime() {
                     platform: process.platform,
                     arch: process.arch,
                     fs: fs,
+                    // Lets two installed packs that claim the same file be settled by the bytes
+                    // on disk instead of directory order (Payload.readPacks).
+                    crypto: require("crypto"),
                     dirName: runtimeDirName()
                 });
             },
@@ -258,6 +261,7 @@ function ensureRuntime() {
                 modelsDir: modelsDir,
                 slotSavePath: slotSavePath,
                 cacheRamMiB: 4096,
+                cacheRamAuto: false,
                 cacheReuseChunk: 256,
                 ctxCheckpoints: 16
             }
@@ -1153,6 +1157,9 @@ function startLocalInner(opts) {
         // user's Auto/On instead of StartConfig's "off" fallback. Without this the choice was
         // honoured only on an explicit Start and silently lost after a restart.
         reasoning: cfg.managerConfigPatch.reasoning,
+        // The effort default and the thinking budget are server-level options in the same way.
+        reasoningEffort: cfg.managerConfigPatch.reasoningEffort,
+        reasoningBudget: cfg.managerConfigPatch.reasoningBudget,
         backend: cfg.backend === undefined ? "auto" : cfg.backend,
         gpuLayers: applied.gpuLayers,
         cpuMoe: applied.cpuMoe,
@@ -1178,7 +1185,7 @@ function startLocalInner(opts) {
         // The three server-level KV cache limits. They are parsed by StartConfig from settings,
         // so without this an auto-start replay dropped the user's values back to the shipped
         // defaults (null when the value was blank/invalid, which replays as the default).
-        cacheRam: cfg.cacheRamMiB,
+        cacheRam: cfg.cacheRamAuto ? "auto" : cfg.cacheRamMiB,
         ctxCheckpoints: cfg.ctxCheckpoints,
         cacheReuse: cfg.cacheReuseChunk,
         waitIdleSeconds: cfg.waitIdleSeconds,
@@ -1221,12 +1228,24 @@ function startLocalInner(opts) {
     // a model this size on the CPU is not a translation runtime anyone would call working, and
     // a silent switch to it hides the problem instead of solving it.
     var AllocFallback = lib("AllocFallback.js");
+    var KernelImageFailure = lib("KernelImageFailure.js");
+    function startErrorTail(err) {
+        return err && typeof err.stderrTail === "string" ? err.stderrTail : "";
+    }
     function enrichStartError(err) {
-        var tail = err && typeof err.stderrTail === "string" ? err.stderrTail : "";
+        var tail = startErrorTail(err);
         var advice = "";
         try {
             advice = AllocFallback.failureAdvice(tail, tunedTarget || null);
         } catch (e) { advice = ""; }
+        // "No kernel image is available for execution on the device" or "the provided PTX was
+        // compiled with an unsupported toolchain": the installed GPU pack cannot run on this
+        // card - it holds no code for the card, or only code this driver cannot translate. The
+        // server's own line says what died, not what to do, so the advice names the pack or the
+        // driver for the backend and card that were tried.
+        if (!advice && KernelImageFailure.isUnusableOnThisMachine(tail)) {
+            advice = KernelImageFailure.advice(rt.manager.status.backend, rt.manager.status.deviceName, tail);
+        }
         if (!advice) return err;
         var withAdvice = new Error(((err && err.message) || String(err)) + "\n" + advice);
         withAdvice.stderrTail = tail;
@@ -1260,9 +1279,36 @@ function startLocalInner(opts) {
             return bindTarget(state);
         });
     }
+    // A GPU backend that cannot run on the installed card - it holds no kernels for the card,
+    // or only ones the driver cannot translate (KernelImageFailure) - dies at its first kernel.
+    // The device probe cannot see that (the backend loads and lists the card), so automatic
+    // mode would otherwise end on a hard error while the next backend in the order would have
+    // worked. In automatic mode ONE retry leaves that backend out and lets the usual order pick
+    // the next. An explicitly chosen backend stays strict, like every other failure: the user
+    // asked for that one, so the start fails and says what to install or to update.
+    function retryWithoutUnusableBackend(err) {
+        var failed = rt.manager.status.backend;
+        if (cfg.forceCpu || !failed || failed === "cpu") return null;
+        var tail = startErrorTail(err);
+        if (!KernelImageFailure.isUnusableOnThisMachine(tail)) return null;
+        if (rt.manager.config.backendPreference) return null;
+        var why = KernelImageFailure.problem(failed, rt.manager.status.deviceName, tail);
+        if (typeof logger !== "undefined" && logger.warn) {
+            logger.warn("[llmRuntime] " + why + "; retrying without it");
+        }
+        return rt.manager.start(cfg.tunedModels, Object.assign({}, startOpts, { skipBackend: failed }))
+            .then(function (state) {
+                state.note = why + "; running on " + state.backend + ". " + KernelImageFailure.advice(failed, null, tail);
+                // The status line polls the manager's live state, not this return value.
+                rt.manager.setNote(state.note);
+                return bindTarget(state);
+            });
+    }
     return rt.manager.start(cfg.tunedModels, startOpts).then(bindTarget).catch(function (err) {
         var retried = null;
         try { retried = retryWithFewerGpuLayers(err); } catch (e) { retried = null; }
+        if (retried) return retried.catch(function (err2) { throw enrichStartError(err2); });
+        try { retried = retryWithoutUnusableBackend(err); } catch (e) { retried = null; }
         if (retried) return retried.catch(function (err2) { throw enrichStartError(err2); });
         throw enrichStartError(err);
     });

@@ -1,0 +1,36 @@
+SLR Translator - ROCm 6 runtime pack (Windows x64) - THIRD-PARTY NOTICES
+
+This pack adds the ROCm (HIP) backend to the llama.cpp runtime bundled with SLR Translator.
+It redistributes the components listed below. The license text of each one is reproduced
+verbatim in this folder, as its license requires.
+
+FILES IN THIS PACK             WHAT IT IS                              LICENSE TEXT IN THIS FOLDER
+------------------------------  --------------------------------------  -----------------------------
+ggml-hip.dll                   ggml (llama.cpp) HIP backend.           llama.cpp-LICENSE.txt
+                               MIT. Built from the llama.cpp source
+                               at the release tag named in INSTALL.txt
+                               (the Unsloth fork where INSTALL.txt names
+                               an Unsloth tag; same license).
+amdhip64_6.dll                 AMD HIP runtime (ROCm clr). MIT.        AMD-HIP-runtime-clr-LICENSE.md
+amd_comgr_2.dll                AMD Comgr code object manager.          AMD-comgr-LICENSE.txt
+                               Apache License 2.0 with LLVM Exceptions
+                               (the file also carries Comgr's earlier
+                               NCSA license).
+hipblas.dll                    AMD hipBLAS. MIT.                       AMD-hipBLAS-LICENSE.md
+hipblaslt.dll,                 AMD hipBLASLt and its kernels.          AMD-hipBLASLt-LICENSE.md
+hipblaslt\library\           MIT.
+rocblas.dll,                   AMD rocBLAS and its kernels. MIT.        AMD-rocBLAS-LICENSE.md
+rocblas\library\             The license file also reproduces
+                               rocBLAS's third-party attributions.
+
+SOURCES - verbatim copies, unmodified (repository, path, last commit touching the file)
+  llama.cpp-LICENSE.txt              github.com/ggml-org/llama.cpp LICENSE @7a4ca3cbd9
+                                     (github.com/unslothai/llama.cpp carries the identical file)
+  AMD-HIP-runtime-clr-LICENSE.md     github.com/ROCm/clr LICENSE.md @(2026-02-02)
+  AMD-comgr-LICENSE.txt              github.com/ROCm/llvm-project amd/comgr/LICENSE.txt @6835144bc3
+  AMD-hipBLAS-LICENSE.md             github.com/ROCm/hipBLAS LICENSE.md @(2025-09-10)
+  AMD-hipBLASLt-LICENSE.md           github.com/ROCm/hipBLASLt LICENSE.md @b7d104727c
+  AMD-rocBLAS-LICENSE.md             github.com/ROCm/rocBLAS LICENSE.md @(2025-04-14)
+
+The AMD libraries and kernel data are redistributed unmodified from AMD's HIP SDK 6.4.2.
+AMD's ROCm licensing overview: https://rocm.docs.amd.com/en/latest/about/license.html

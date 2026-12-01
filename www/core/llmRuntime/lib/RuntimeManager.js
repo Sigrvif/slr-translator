@@ -7,6 +7,7 @@ const ModelPool = require("./ModelPool");
 const EvictionPolicy = require("./EvictionPolicy");
 const FrontDoor = require("./FrontDoor");
 const ReasoningCaps = require("./ReasoningCaps");
+const ThinkingMarker = require("./ThinkingMarker");
 const RuntimeInfo = require("./RuntimeInfo");
 
 const DEFAULT_CONFIG = {
@@ -29,6 +30,7 @@ const DEFAULT_CONFIG = {
     threads: 0,
     threadsBatch: 0,
     cacheRamMiB: 4096,
+    cacheRamAuto: false,    // --cache-ram auto: llama.cpp sizes the prompt cache from the RAM left
     cacheReuseChunk: 256,
     ctxCheckpoints: 16,
     // KV cache quantization shipped default. It is no longer passed through to
@@ -54,8 +56,21 @@ const DEFAULT_CONFIG = {
     // Reasoning is a default, not a lock: measured on the pinned build, a request that carries
     // chat_template_kwargs.enable_thinking true still thinks even with --reasoning off. Off matches
     // what the DSLR engine already asks for per request and stops external clients that send no
-    // thinking field from inheriting this model family's thinking-on template.
+    // thinking field from inheriting this model family's thinking-on template. The switch only
+    // reaches a template that reads it; one that steers thinking with the effort alone is turned
+    // off by the front door instead, which sends the template's own "do not think" level.
     reasoning: "off",
+    // The server's effort default for a template that reads the effort (--reasoning-effort):
+    // "default" keeps the template's own choice and emits no flag. "none" is handled by the front
+    // door like the "off" default, with the bar on the thinking-start token, and emits no flag either.
+    reasoningEffort: "default",
+    // The thinking budget in tokens: -1 unrestricted (no flag), a positive number caps each block
+    // through the server's --reasoning-budget, and 0 means no thinking at all - the front door then
+    // bars the thinking-start token for every request. The server's own --reasoning-budget 0 (end a
+    // block the moment it opens) is deliberately not used: a model that wants to think just opens
+    // the next block, and burns hundreds of tokens in empty thinking blocks that way (measured on
+    // Inkling 2).
+    reasoningBudget: -1,
     // Extra directory the loader should search for GPU backend libraries, for a runtime
     // installed outside the system paths (a ROCm tree in a user folder, say). Prepended to
     // LD_LIBRARY_PATH on Linux and PATH on Windows.
@@ -250,6 +265,7 @@ class RuntimeManager {
         this._lastChildId = null;
         this._defaultId = "";
         this._selectedDevice = null;
+        this._selectedDeviceName = null;
         this._activeServer = null;
         // Incremented by every start and by every teardown; a start checks its token after each
         // await so a stop() landing mid-start cancels it instead of completing to "ready".
@@ -369,6 +385,7 @@ class RuntimeManager {
             threads: c.threads > 0 ? c.threads : undefined,
             threadsBatch: c.threadsBatch > 0 ? c.threadsBatch : undefined,
             cacheRamMiB: c.cacheRamMiB,
+            cacheRamAuto: c.cacheRamAuto === true,
             ctxCheckpoints: c.ctxCheckpoints,
             // Server-level args the old router got and every child still needs.
             flashAttn: c.flashAttn,
@@ -376,6 +393,10 @@ class RuntimeManager {
             cachePrompt: c.cachePrompt,
             cacheIdleSlots: c.cacheIdleSlots,
             reasoning: c.reasoning,
+            // Validated by StartConfig (a listed level; an integer of -1 or more), and the
+            // manager's defaults are valid too, so each child always receives a real value.
+            reasoningEffort: c.reasoningEffort,
+            reasoningBudget: c.reasoningBudget,
             kvUnified: c.kvUnified,
             kvOffload: c.kvOffload,
             slotSavePath: c.slotSavePath
@@ -608,6 +629,19 @@ class RuntimeManager {
             const payload = this.resolvePayload();
             const bad = this.verifyPayload(payload);
             if (bad.length) throw new Error(`Runtime payload is corrupted: ${bad.join(", ")}`);
+            // Two packs claiming the same file (two ROCm graphics families, or a ROCm 6 and a
+            // ROCm 7 pack) verify against whichever one is on disk, so the start is not
+            // refused - but the merged runtime mixes two backends' libraries and cannot be
+            // trusted. Name the descriptors so the log alone says what to delete.
+            const contested = (payload.packs && payload.packs.conflicts) || [];
+            if (contested.length) {
+                const descriptors = {};
+                for (const c of contested) for (const d of c.descriptors) if (d) descriptors[d] = true;
+                this.log("WARNING: several backend packs are installed and claim the same files (" +
+                    Object.keys(descriptors).join(", ") + "): keep only the one for your GPU and " +
+                    "delete the other's descriptor and files. Contested: " +
+                    contested.map(function (c) { return c.file; }).join(", "));
+            }
             const installed = payload.manifest.platforms[this.config.platformKey].backends;
             const packFileNames = (payload.packs && payload.packs.files)
                 ? Object.keys(payload.packs.files) : null;
@@ -657,10 +691,17 @@ class RuntimeManager {
                     this.log("no ROCm device detected, and no usable HIP SDK in the standard install location");
                 }
             }
+            // One backend can be left out of the automatic order for this start (see
+            // opts.skipBackend): a backend that cannot run on the installed card - no kernels
+            // for it, or only ones this driver cannot translate (KernelImageFailure) - has
+            // already been tried and cannot work, so the next one is the only sensible choice.
+            const skipBackend = (opts && opts.skipBackend) && !preference ? String(opts.skipBackend) : null;
+            if (skipBackend) this.log("leaving the " + skipBackend + " backend out for this start (it could not run on this GPU)");
             const selection = selectBackend({
                 installedBackends: installed,
                 devices,
-                preference: preference
+                preference: preference,
+                exclude: skipBackend ? [skipBackend] : []
             });
             // Detection used to be invisible: when it found nothing, the start went to CPU and
             // nothing recorded why. Log what was seen and why the choice was made, so a
@@ -712,6 +753,9 @@ class RuntimeManager {
             // only now is the selected device known.
             const resolvedModels = this._applyLoadModeForFit(models, selection, device);
             this._selectedDevice = selection.device || null;
+            // The card's own name, for the status and for advice that depends on which card
+            // it is (see KernelImageFailure).
+            this._selectedDeviceName = device ? device.name : null;
 
             const entryById = {};
             const ids = [];
@@ -814,6 +858,20 @@ class RuntimeManager {
                                         // which template features it advertises, and which effort
                                         // values its own validator accepts.
                                         self._reasoningCaps[id] = ReasoningCaps.fromProps(props);
+                                        // The token that opens a thinking block, so that "no thinking"
+                                        // can be barred rather than only asked. Read from the child
+                                        // after it is up, in the background: it is two small requests
+                                        // to the chat template, and a load never waits for it nor
+                                        // fails over it. Until it arrives, "off" is a request.
+                                        ThinkingMarker.find(client).then(function (found) {
+                                            if (!found) return;
+                                            // The model may have been stopped or reloaded meanwhile;
+                                            // a marker found for one load dresses that load's caps only.
+                                            if (self._childProps[id] !== props) return;
+                                            self._reasoningCaps[id] = ReasoningCaps.withThinkingToken(self._reasoningCaps[id], found);
+                                            self.log(id + ": thinking is opened with the token " + found.marker +
+                                                " (id " + found.token + "); while thinking is off it is barred");
+                                        }, function () { /* no marker: off stays a request to the model */ });
                                     }
                                     if (props && typeof props.chat_template === "string") {
                                         self._chatTemplates[id] = props.chat_template;
@@ -1013,6 +1071,7 @@ class RuntimeManager {
                 // Size of the selected card, so the caller can sanity-check any placement it
                 // reads back from the server's log against what can physically fit.
                 deviceMemoryMiB: device ? device.memoryMiB : null,
+                deviceName: device ? device.name : null,
                 // The front door is up, with the selected model preloaded. Other models load on
                 // demand and are evicted by `models kept loaded`.
                 frontDoor: true,
@@ -1051,6 +1110,9 @@ class RuntimeManager {
             if (this._startSeq === token) {
                 this._set({
                     status: "error", error: String((err && err.message) || err), backend: attemptedBackend,
+                    // The card and backend that were tried, so a caller can tell the user which
+                    // pack to install when the failure was "no kernels for this GPU".
+                    deviceName: this._selectedDeviceName,
                     attached: false, owner: null
                 });
             }
@@ -1123,9 +1185,18 @@ class RuntimeManager {
     // /props when it became healthy. A model that is not loaded, or whose /props never arrived,
     // reports no effort support: the safe direction, because the request is then honoured through
     // the chat-template channel every supporting template reads. Never throws, never undefined.
+    // The configured server default travels with it: the front door needs to know that the default
+    // is "off" to complete it for a template the server's own switch (--reasoning off) cannot reach.
     capsFor(id) {
         const caps = id ? this._reasoningCaps[id] : null;
-        return caps || { supportsEffort: false, supportsPreserve: false, efforts: null };
+        const known = caps || { supportsEffort: false, supportsPreserve: false, efforts: null, rejected: null, off: false,
+            thinkingMarker: null, thinkingToken: null };
+        // The "off" default, or an effort default of "none", which means the same thing to the front
+        // door; and "no thinking at all" when the budget is 0.
+        const defaultOff = this.config.reasoning === "off" || this.config.reasoningEffort === "none";
+        const barThinking = this.config.reasoningBudget === 0;
+        if (!defaultOff && !barThinking) return known;
+        return Object.assign({ defaultOff: defaultOff, barThinking: barThinking }, known);
     }
 
     // The pids of every currently loaded model child, in pool (LRU) order. The console records

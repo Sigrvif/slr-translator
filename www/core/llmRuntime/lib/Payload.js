@@ -50,17 +50,32 @@ function readManifest(fp, fs) {
 // widens the backend list and has its files checksum-verified like everything else. A pack
 // whose descriptor is unreadable or names another platform is skipped rather than fatal,
 // so a stray file can never stop the base runtime from starting.
-function readPacks({ root, platformKey, fs }) {
+//
+// ROCm packs come one per graphics family, and every family ships a differently built
+// ggml-hip under the SAME file name. Two descriptors therefore both claim that file, and a
+// plain merge made the expected hash depend on directory order: the pack extracted last won
+// on disk while the other descriptor's hash won in the manifest, and the checksum failure
+// then refused to start the runtime. A collision is settled by the bytes on disk - the
+// descriptor whose hash matches the installed file owns it - and every contested file is
+// reported in `conflicts`, because two ROCm packs installed at once is a mistake worth
+// seeing rather than one to paper over.
+function readPacks({ root, platformKey, fs, crypto }) {
     const dir = nodePath.join(root, "packs");
+    const platformDir = nodePath.join(root, platformKey);
     const backends = [];
     const files = {};
-    if (!fs.existsSync(dir)) return { backends, files };
+    const conflicts = [];
+    if (!fs.existsSync(dir)) return { backends, files, conflicts };
     let names;
     try {
         names = fs.readdirSync(dir);
     } catch (err) {
-        return { backends, files };
+        return { backends, files, conflicts };
     }
+    // Per contested file: the descriptors that claim it and the one whose hash is in `files`.
+    const owners = {};
+    const claims = {};
+    const descriptors = {};
     for (const name of names) {
         if (!/\.json$/i.test(name)) continue;
         let pack;
@@ -73,9 +88,42 @@ function readPacks({ root, platformKey, fs }) {
         if (typeof pack.backend !== "string" || !pack.backend) continue;
         if (!pack.files || typeof pack.files !== "object") continue;
         if (backends.indexOf(pack.backend) === -1) backends.push(pack.backend);
-        Object.assign(files, pack.files);
+        descriptors[name] = pack.files;
+        for (const rel of Object.keys(pack.files)) {
+            if (!Object.prototype.hasOwnProperty.call(files, rel)) {
+                files[rel] = pack.files[rel];
+                owners[rel] = name;
+                continue;
+            }
+            // Every descriptor that names the file is recorded, byte-identical ones included,
+            // so the report lists all of them in directory order.
+            (claims[rel] = claims[rel] || [owners[rel]]).push(name);
+            if (files[rel] === pack.files[rel]) continue;   // same bytes: nothing to settle
+            // Keep the hash that matches the installed file. Without a hash module, or for a
+            // file that is missing, the descriptor read first stands (the old behaviour).
+            if (installedHash(platformDir, rel, fs, crypto) === pack.files[rel]) {
+                files[rel] = pack.files[rel];
+                owners[rel] = name;
+            }
+        }
     }
-    return { backends, files };
+    // Only genuinely contested files are reported: the same file name with different bytes.
+    for (const rel of Object.keys(claims)) {
+        const distinct = {};
+        for (const d of claims[rel]) distinct[descriptors[d][rel]] = true;
+        if (Object.keys(distinct).length < 2) continue;
+        conflicts.push({ file: rel, descriptors: claims[rel], kept: owners[rel] || null });
+    }
+    return { backends, files, conflicts };
+}
+
+function installedHash(platformDir, rel, fs, crypto) {
+    if (!crypto) return null;
+    try {
+        return sha256File(nodePath.join(platformDir, rel), fs, crypto);
+    } catch (err) {
+        return null;
+    }
 }
 
 function mergePacks(manifest, platformKey, packs) {
@@ -92,14 +140,14 @@ function mergePacks(manifest, platformKey, packs) {
     return Object.assign({}, manifest, { platforms: platforms });
 }
 
-function resolvePayload({ rootDir, version, platform, arch, fs, dirName }) {
+function resolvePayload({ rootDir, version, platform, arch, fs, dirName, crypto }) {
     if (!version) throw new Error("A pinned runtime version is required");
     const key = platformDir(platform, arch);
     const root = runtimeRoot(rootDir, version, dirName);
     const manifest = readManifest(manifestPath(rootDir, version, dirName), fs);
     validateManifest(manifest, key);
     const dir = nodePath.join(root, key);
-    const packs = readPacks({ root, platformKey: key, fs });
+    const packs = readPacks({ root, platformKey: key, fs, crypto });
     const merged = mergePacks(manifest, key, packs);
     const serverBinary = nodePath.join(dir, serverBinaryName(platform));
     if (!fs.existsSync(serverBinary)) {

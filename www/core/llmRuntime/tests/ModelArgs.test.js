@@ -234,6 +234,15 @@ test("--spec-draft-n-ubatch rides the draft block and needs a draft", () => {
     assert.ok(!noDraft.includes("--spec-draft-n-ubatch"), "no draft, no draft ubatch");
 });
 
+test("--cache-ram takes llama.cpp's 'auto' when the option is on, and the MiB otherwise", () => {
+    assert.strictEqual(has(ModelArgs.buildModelArgs(ENTRY, GLOBALS), "--cache-ram", 4096), true,
+        "without the option the MiB are sent, as before");
+    assert.strictEqual(has(ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { cacheRamAuto: false })), "--cache-ram", 4096), true);
+    const auto = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { cacheRamAuto: true }));
+    assert.strictEqual(has(auto, "--cache-ram", "auto"), true);
+    assert.strictEqual(auto.filter((a) => a === "--cache-ram").length, 1, "--cache-ram is given exactly once");
+});
+
 test("--fit-target is emitted on the GPU path only", () => {
     const withGpu = ModelArgs.buildModelArgs({ id: "m", modelPath: "/m.gguf", fitTarget: 512 },
         { port: 1234, device: "Vulkan0" });
@@ -253,4 +262,23 @@ test("argument order groups the new flags where the plan says", () => {
     assert.ok(args.indexOf("--batch-size") < args.indexOf("--ubatch-size"));
     assert.ok(args.indexOf("--model-draft") < args.indexOf("--spec-draft-type-k"));
     assert.ok(args.indexOf("--spec-draft-n-min") < args.indexOf("--spec-draft-p-min"));
+});
+
+test("--reasoning-effort and --reasoning-budget are emitted only where the server is the one acting", () => {
+    const low = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { reasoningEffort: "low", reasoningBudget: 2048 }));
+    assert.ok(has(low, "--reasoning-effort", "low"));
+    assert.ok(has(low, "--reasoning-budget", "2048"));
+    // The resting values are the server's own defaults and emit nothing.
+    const resting = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { reasoningEffort: "default", reasoningBudget: -1 }));
+    assert.strictEqual(resting.indexOf("--reasoning-effort"), -1);
+    assert.strictEqual(resting.indexOf("--reasoning-budget"), -1);
+    // An effort of none and a budget of 0 are enforced by the front door per request; the server's
+    // own --reasoning-budget 0 only ends a block the moment it opens, and the model opens the next.
+    const enforced = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { reasoningEffort: "none", reasoningBudget: 0 }));
+    assert.strictEqual(enforced.indexOf("--reasoning-effort"), -1);
+    assert.strictEqual(enforced.indexOf("--reasoning-budget"), -1);
+    // Globals that carry nothing at all (an older caller) emit nothing either.
+    const bare = ModelArgs.buildModelArgs(ENTRY, GLOBALS);
+    assert.strictEqual(bare.indexOf("--reasoning-effort"), -1);
+    assert.strictEqual(bare.indexOf("--reasoning-budget"), -1);
 });

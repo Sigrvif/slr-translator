@@ -395,6 +395,31 @@ function buildStartConfig(opts) {
     // shipped off, so a bad value never reaches a child's argv.
     const reasoning = ["off", "auto", "on"].indexOf(settings.reasoning) === -1 ? "off" : settings.reasoning;
     patch.reasoning = reasoning;
+    // The server-level effort default (--reasoning-effort): the level given to a template that
+    // reads the effort whenever a request asks for thinking without naming one. Only the server's
+    // own vocabulary is accepted, plus "none" (the bottom of the ladder a template such as Inkling
+    // 2 offers), which the front door enforces itself; anything else - including an unset option
+    // from a start that predates it - restores "default", which keeps the template's own choice and
+    // emits no flag. A template can refuse a level it does not know, and the server does not check
+    // this flag against the template, so the option's text says to use the levels the model lists.
+    const REASONING_EFFORTS = ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    const reasoningEffort = REASONING_EFFORTS.indexOf(settings.reasoningEffort) === -1
+        ? "default" : settings.reasoningEffort;
+    patch.reasoningEffort = reasoningEffort;
+    // The thinking budget in tokens: -1 leaves thinking unrestricted, 0 means no thinking at all
+    // (the front door bars the thinking-start token), a positive number caps each thinking block
+    // through the server's --reasoning-budget. Only a whole number of -1 or more is accepted;
+    // anything else - a blank field, which is the option's cleared state, a fraction, a mistyped
+    // value - restores the unrestricted default, so none of them can reach a child's argv.
+    // (parseInt would read a blank as 0, which means "no thinking at all".)
+    let reasoningBudget = -1;
+    if (settings.reasoningBudget != null && String(settings.reasoningBudget).trim() !== "") {
+        const wantedBudget = Number(settings.reasoningBudget);
+        if (isFinite(wantedBudget) && wantedBudget >= -1 && Math.floor(wantedBudget) === wantedBudget) {
+            reasoningBudget = wantedBudget;
+        }
+    }
+    patch.reasoningBudget = reasoningBudget;
     // Server-level knobs that are not per-model: how many models may be resident at once, how
     // long an idle model is kept before it is put to sleep, and the CPU thread count. Only
     // explicit, in-range values are accepted; anything else restores the manager's default so
@@ -427,8 +452,13 @@ function buildStartConfig(opts) {
     // KV cache knobs. Each keeps the shipped default when blank or out of range, so clearing
     // the field is always safe; 0 is valid for ctx-checkpoints (no minimum spacing) and for
     // cache-ram (disable the prompt cache), so only a negative or non-numeric value resets.
+    // "auto" hands the sizing to llama.cpp (--cache-ram auto); the number is then not sent.
+    // Sent as true or false on every start, so unticking the option reaches a runtime that was
+    // started with it.
+    const cacheRamAuto = String(settings.cacheRam == null ? "" : settings.cacheRam).trim().toLowerCase() === "auto";
+    patch.cacheRamAuto = cacheRamAuto;
     let cacheRam = parseInt(settings.cacheRam, 10);
-    if (isFinite(cacheRam) && cacheRam >= 0) patch.cacheRamMiB = cacheRam;
+    if (!cacheRamAuto && isFinite(cacheRam) && cacheRam >= 0) patch.cacheRamMiB = cacheRam;
     let ctxCheckpoints = parseInt(settings.ctxCheckpoints, 10);
     if (isFinite(ctxCheckpoints) && ctxCheckpoints >= 0) patch.ctxCheckpoints = ctxCheckpoints;
     let cacheReuse = parseInt(settings.cacheReuse, 10);
@@ -556,9 +586,13 @@ function buildStartConfig(opts) {
         threads: threads,
         threadsBatch: threadsBatch,
         cacheRamMiB: isFinite(cacheRam) ? cacheRam : null,
+        cacheRamAuto: cacheRamAuto,
         ctxCheckpoints: isFinite(ctxCheckpoints) ? ctxCheckpoints : null,
         cacheReuseChunk: isFinite(cacheReuse) ? cacheReuse : null,
         waitIdleSeconds: waitIdleSeconds,
+        reasoning: reasoning,
+        reasoningEffort: reasoningEffort,
+        reasoningBudget: reasoningBudget,
         port: port,
         libDir: libDir,
         backend: backend,

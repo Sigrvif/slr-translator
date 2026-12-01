@@ -1533,9 +1533,19 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             id: 'runtimeCacheRam',
             type: 'number',
             default: 4096,
-            description: "Upper limit, in MiB, on the RAM the runtime's prompt cache may use (llama.cpp --cache-ram).\n\nA larger cache keeps more prompts around to be reused, which speeds up repeated work, at the cost of system memory. 0 disables the prompt cache. The shipped default is 4096. This is a server-level setting, applied to every model the runtime serves; leave empty to use the default.",
+            description: "Upper limit, in MiB, on the RAM the runtime's prompt cache may use (llama.cpp --cache-ram).\n\nA larger cache keeps more prompts around to be reused, which speeds up repeated work, at the cost of system memory. 0 disables the prompt cache. The shipped default is 4096. This is a server-level setting, applied to every model the runtime serves; leave empty to use the default. It is ignored while \"Local runtime prompt cache RAM: size it automatically\" is on.",
             name: 'Local runtime prompt cache RAM (MiB)',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeCacheRamAuto = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCacheRamAuto',
+            default: false,
+            description: "Lets llama.cpp size the prompt cache from the RAM that is left after the model loads (llama.cpp --cache-ram auto) instead of using the fixed amount above, which is ignored while this is on.\n\nIt allows a quarter of the free RAM once an eighth of the system's RAM (at least 2 GiB) has been held back, at most 8192 MiB, and switches the prompt cache off when less than 256 MiB would remain. That suits a machine whose free RAM depends on which model is loaded, for example a large Mixture-of-Experts model running from system RAM.",
+            name: 'Local runtime prompt cache RAM: size it automatically',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'checkbox'
         });
 
         this.optionRuntimeCtxCheckpoints = new TranslationEngineOption_1.TranslationEngineOption({
@@ -1562,12 +1572,34 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             wrapper: this,
             id: 'runtimeReasoning',
             default: 'off',
-            description: "Whether the bundled llama-server starts with thinking/reasoning enabled. This is a server-side default: 'off' starts every model without thinking, while a request that explicitly asks for reasoning still gets it and a request that asks for none is never given any; the served model's own chat template decides which effort values exist. 'auto' lets the model's own chat template decide, which for thinking models means thinking is on by default.",
+            description: "Whether the bundled llama-server starts with thinking/reasoning enabled. This is a server-side default: 'off' starts every model without thinking, while a request that explicitly asks for reasoning still gets it and a request that asks for none is never given any; the served model's own chat template decides which effort values exist. A model whose chat template is steered by an effort level instead of the on/off switch (Inkling 2, for example) is turned off with its own 'do not think' level, and while thinking is off the model is also barred from opening a thinking block at all, so 'off' holds even for a model that ignores the level. 'auto' lets the model's own chat template decide, which for thinking models means thinking is on by default.",
             name: 'Local runtime reasoning',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
             formType: 'select',
             schemaOptions: { enum: ['off', 'auto', 'on'] },
             formOptions: { titleMap: { off: 'Off (recommended)', auto: 'Auto (the model decides)', on: 'On' } }
+        });
+
+        this.optionRuntimeReasoningEffort = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeReasoningEffort',
+            default: 'default',
+            description: "The thinking effort level the bundled llama-server hands to a model's chat template when a request asks for thinking without naming a level. It only matters for a model whose template reads 'reasoning_effort' (Inkling 2, for example): the level is written into the prompt - 'Thinking effort level: 0.2' for Low on that model - and the model decides from it how long to think. 'Default' keeps the model's own level and sends nothing.\n\n'None (no thinking)' is the bottom of the ladder for such a model ('Thinking effort level: 0') and is enforced: while it is selected the model is also barred from opening a thinking block, whatever a request asks, exactly as with 'Local runtime reasoning' set to Off.\n\nThe other levels apply while 'Local runtime reasoning' is Auto or On; with Off, thinking is switched off instead. A request that names a level (Reasoning Format 'OpenAI reasoning_effort' plus a Reasoning Effort) overrides it for that request.\n\nOnly pick a level the model's template knows: the server does not check this value against the template, and a template refuses a level it does not know, which fails every request to that model until it is changed.",
+            name: 'Local runtime reasoning effort',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
+            formOptions: { titleMap: { 'default': 'Default (the model decides)', none: 'None (no thinking)', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' } }
+        });
+
+        this.optionRuntimeReasoningBudget = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeReasoningBudget',
+            type: 'number',
+            default: -1,
+            description: "A limit, in tokens, on the thinking a model of the bundled runtime produces, whatever asked for the thinking.\n\n-1: no limit (the default). 0: no thinking at all - the model is barred from opening a thinking block, so not a single token goes to thinking, whatever a request asks. A positive number ends each thinking block after that many thinking tokens (llama.cpp --reasoning-budget).\n\n0 is the setting for a model that still thinks after it was told not to (a level of 'none' is only a request to the model). It works at the token the model's chat template uses to open a thinking block, which the runtime reads from the model itself; for a template where that is not a single token the request's thinking blocks are ended the moment they open instead. Translation text is never cut - only the thinking part of a response.",
+            name: 'Local runtime reasoning budget (tokens)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
         });
 
         this.optionRuntimeAutoStart = new TranslationEngineOption_1.TranslationEngineOption({
@@ -1720,7 +1752,10 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 // Server-level KV cache limits, applied to every child. Passed raw:
                                 // StartConfig parses and range-checks them, and a cleared field
                                 // falls back to the runtime's shipped default.
+                                // "auto" is the checkbox beside the number: llama.cpp then sizes the
+                                // cache from the RAM left after the model loads.
                                 var cacheRam = readOption(wrapper, 'optionRuntimeCacheRam', '');
+                                if (readOption(wrapper, 'optionRuntimeCacheRamAuto', false) === true) cacheRam = 'auto';
                                 var ctxCheckpoints = readOption(wrapper, 'optionRuntimeCtxCheckpoints', '');
                                 var cacheReuse = readOption(wrapper, 'optionRuntimeCacheReuse', '');
                                 var autoStart = readOption(wrapper, 'optionRuntimeAutoStart', false) === true;
@@ -1729,6 +1764,12 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 var threads = parseInt(readOption(wrapper, 'optionRuntimeThreads', ''), 10);
                                 var threadsBatch = parseInt(readOption(wrapper, 'optionRuntimeThreadsBatch', ''), 10);
                                 var reasoning = readOption(wrapper, 'optionRuntimeReasoning', 'off');
+                                // The server's effort default: a listed word, or 'default'. Passed as read so the
+                                // runtime validates it; an unset option reads as its default.
+                                var reasoningEffort = readOption(wrapper, 'optionRuntimeReasoningEffort', 'default');
+                                // Passed raw: a blank field (no limit) and a mistyped one both reach the runtime as
+                                // they are, and it restores -1 for either; a number reaches it as a number.
+                                var reasoningBudget = readOption(wrapper, 'optionRuntimeReasoningBudget', '');
                                 // Seconds a model switch waits for the outgoing model's running
                                 // generation; NaN lets StartConfig fall back to 30 minutes.
                                 var waitIdleSeconds = parseInt(readOption(wrapper, 'optionRuntimeWaitIdleSeconds', ''), 10);
@@ -1801,6 +1842,8 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     modelsMax: modelsMax, sleepIdleSeconds: sleepIdle,
                                     threads: threads, threadsBatch: threadsBatch,
                                     reasoning: reasoning,
+                                    reasoningEffort: reasoningEffort,
+                                    reasoningBudget: reasoningBudget,
                                     waitIdleSeconds: waitIdleSeconds,
                                     cacheRam: cacheRam, ctxCheckpoints: ctxCheckpoints,
                                     cacheReuse: cacheReuse,
@@ -2281,7 +2324,7 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             wrapper: this,
             id: 'reasoningFormat',
             default: 'none',
-            description: "How to trigger reasoning/thinking for the primary model.\n\nIf you are using the bundled local runtime (the model picker above), you can normally leave this on None. The runtime decides thinking per model on its own: the server-level 'Local runtime reasoning' option sets the default for every model, and each request is then checked against the served model's own chat template, which is read from the model itself. Selecting a format here matters mainly when the endpoint is NOT the bundled runtime, or when you want one endpoint to reason while the server default stays off. To ask for thinking on a bundled model, pick 'Qwen3 enable_thinking' - that is the switch the bundled runtime honours (it sets chat_template_kwargs.enable_thinking, which is a plain on/off). Note that the 'Reasoning Effort' level below is ignored there: the bundled route is on/off only, and an effort level on its own does nothing while the server-side default is Off. Pre-made formats so you don't have to hand-craft custom parameters:\n- None (disabled, recommended): turns thinking off using whatever disable parameter the endpoint understands - DeepSeek, /v4 or /responses URLs, the bundled local runtime, and Qwen-named models are handled automatically. Nothing is sent where no mechanism is known, so a provider can never be surprised by a field it does not accept.\n- Not enabled: never asks for thinking and never sends a disable parameter either. Choose this when a provider rejects fields it does not recognise and you want the request left completely alone.\n- OpenAI reasoning_effort: sends 'reasoning_effort' (o-series / GPT-5 / OpenRouter / Ollama; Ollama's OpenAI-compatible endpoint only honors this and the reasoning.effort object).\n- OpenAI-compatible thinking object: sends 'thinking: { type: \"enabled\", budget_tokens }' (LM Studio / vLLM / many gateways).\n- Gemini thinkingConfig: sends 'generationConfig.thinkingConfig.thinkingBudget' (native Google Gemini API).\n- Qwen3 enable_thinking: sets 'chat_template_kwargs.enable_thinking = true'. This is also the pick for asking a bundled local model to think.\n\nWhen a reasoning format (anything other than None or Not enabled) is selected, max_tokens is left uncapped (room to think), inline think blocks are stripped from the response if present, and structured 'reasoning_content' (or Ollama's 'reasoning') is shown in the stream preview but ignored automatically.\n\nCaution: Reasoning makes a full game translation drastically slower and more expensive. Leave on None unless you know what you are doing.",
+            description: "How to trigger reasoning/thinking for the primary model.\n\nIf you are using the bundled local runtime (the model picker above), you can normally leave this on None. The runtime decides thinking per model on its own: the server-level 'Local runtime reasoning' option sets the default for every model, and each request is then checked against the served model's own chat template, which is read from the model itself. A model that is steered by an effort level rather than by the on/off switch (Inkling 2, for example) is turned off with its own 'do not think' level. Selecting a format here matters mainly when the endpoint is NOT the bundled runtime, or when you want one endpoint to reason while the server default stays off. To ask for thinking on a bundled model, pick 'OpenAI reasoning_effort' and a level under 'Reasoning Effort': the level reaches a model whose chat template has levels and is left out for any other, which then simply thinks at its own default depth. Pre-made formats so you don't have to hand-craft custom parameters:\n- None (disabled, recommended): turns thinking off using whatever disable parameter the endpoint understands - DeepSeek, /v4 or /responses URLs, the bundled local runtime, and Qwen-named models are handled automatically (on the bundled local runtime that includes the model's own 'do not think' level where its template has one). Nothing is sent where no mechanism is known, so a provider can never be surprised by a field it does not accept.\n- Not enabled: never asks for thinking and never sends a disable parameter either. Choose this when a provider rejects fields it does not recognise and you want the request left completely alone.\n- OpenAI reasoning_effort: sends 'reasoning_effort' (o-series / GPT-5 / OpenRouter / Ollama; Ollama's OpenAI-compatible endpoint only honors this and the reasoning.effort object). This is also the format for choosing a level on the bundled local runtime.\n- OpenAI-compatible thinking object: sends 'thinking: { type: \"enabled\", budget_tokens }' (LM Studio / vLLM / many gateways). On the bundled local runtime the budget also caps the thinking there and stands for its effort level.\n- Gemini thinkingConfig: sends 'generationConfig.thinkingConfig.thinkingBudget' (native Google Gemini API). On the bundled local runtime it works like the thinking object.\n- Qwen3 enable_thinking: sets 'chat_template_kwargs.enable_thinking = true'. On a bundled local model this asks for thinking without a level, so the model thinks at its own default depth.\n\nWhen a reasoning format (anything other than None or Not enabled) is selected, max_tokens is left uncapped (room to think), inline think blocks are stripped from the response if present, and structured 'reasoning_content' (or Ollama's 'reasoning') is shown in the stream preview but ignored automatically.\n\nCaution: Reasoning makes a full game translation drastically slower and more expensive. Leave on None unless you know what you are doing.",
             name: 'Reasoning Format',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
             formType: 'select',
@@ -2304,15 +2347,16 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             wrapper: this,
             id: 'reasoningEffort',
             default: 'low',
-            description: "Reasoning effort/intensity. Mapped to the effort string for OpenAI reasoning_effort, and to a default thinking-token budget tier for the thinking-object and Gemini formats (minimal=256, low=1024, medium=4096, high=16384, max=65536). 'max' matches the top tier of the OpenAI/DeepSeek/Ollama effort ladders. Ignored for Qwen3 (on/off only).",
+            description: "'None' is no thinking at all: with a reasoning format selected it turns thinking off the same way format None does, instead of asking for it. Reasoning effort/intensity. Mapped to the effort string for OpenAI reasoning_effort, and to a default thinking-token budget tier for the thinking-object and Gemini formats (minimal=256, low=1024, medium=4096, high=16384, max=65536). 'max' matches the top tier of the OpenAI/DeepSeek/Ollama effort ladders. Ignored for Qwen3 (on/off only). On the bundled local runtime the level is sent with the 'OpenAI reasoning_effort' format and reaches a model whose chat template has levels; a level the model does not have is left out and the model then thinks at its own default depth.",
             name: 'Reasoning Effort',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
             formType: 'select',
             schemaOptions: {
-                enum: ['minimal', 'low', 'medium', 'high', 'max']
+                enum: ['none', 'minimal', 'low', 'medium', 'high', 'max']
             },
             formOptions: {
                 titleMap: {
+                    'none': 'None (no thinking)',
                     'minimal': 'Minimal',
                     'low': 'Low',
                     'medium': 'Medium',
@@ -2327,7 +2371,7 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             id: 'reasoningBudget',
             type: 'number',
             default: null,
-            description: "Optional explicit reasoning token budget, overriding the effort-based tier. Only used by the thinking-object and Gemini formats. Leave empty to use the effort tier.\n\nCaution: For the thinking-object format, budget_tokens must be smaller than max_tokens. If your budget is at least as large as the current max_tokens, the engine automatically raises max_tokens to budget + 1024 to satisfy the endpoint.",
+            description: "Optional explicit reasoning token budget, overriding the effort-based tier. Only used by the thinking-object and Gemini formats. Leave empty to use the effort tier. On the bundled local runtime the server enforces the budget on that request's thinking itself and picks the matching effort level.\n\nCaution: For the thinking-object format, budget_tokens must be smaller than max_tokens. If your budget is at least as large as the current max_tokens, the engine automatically raises max_tokens to budget + 1024 to satisfy the endpoint.",
             name: 'Reasoning Budget (tokens)',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
         });
@@ -2471,7 +2515,7 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             wrapper: this,
             id: 'reasoningFormat2',
             default: 'none',
-            description: "How to trigger reasoning/thinking for the FALLBACK model. Pre-made formats so you don't have to hand-craft custom parameters:\n- None (disabled, recommended): turns thinking off using whatever disable parameter the endpoint understands - DeepSeek, /v4 or /responses URLs, the bundled local runtime, and Qwen-named models are handled automatically. Nothing is sent where no mechanism is known, so a provider can never be surprised by a field it does not accept.\n- Not enabled: never asks for thinking and never sends a disable parameter either. Choose this when a provider rejects fields it does not recognise and you want the request left completely alone.\n- OpenAI reasoning_effort: sends 'reasoning_effort' (o-series / GPT-5 / OpenRouter / Ollama; Ollama's OpenAI-compatible endpoint only honors this and the reasoning.effort object).\n- OpenAI-compatible thinking object: sends 'thinking: { type: \"enabled\", budget_tokens }' (LM Studio / vLLM / many gateways).\n- Gemini thinkingConfig: sends 'generationConfig.thinkingConfig.thinkingBudget' (native Google Gemini API).\n- Qwen3 enable_thinking: sets 'chat_template_kwargs.enable_thinking = true'.\n\nWhen a reasoning format (anything other than None or Not enabled) is selected, max_tokens is left uncapped (room to think), inline think blocks are stripped from the response if present, and structured 'reasoning_content' (or Ollama's 'reasoning') is shown in the stream preview but ignored automatically.\n\nCaution: Reasoning makes a full game translation drastically slower and more expensive. Leave on None unless you know what you are doing.",
+            description: "How to trigger reasoning/thinking for the FALLBACK model. Pre-made formats so you don't have to hand-craft custom parameters:\n- None (disabled, recommended): turns thinking off using whatever disable parameter the endpoint understands - DeepSeek, /v4 or /responses URLs, the bundled local runtime, and Qwen-named models are handled automatically (on the bundled local runtime that includes the model's own 'do not think' level where its template has one). Nothing is sent where no mechanism is known, so a provider can never be surprised by a field it does not accept.\n- Not enabled: never asks for thinking and never sends a disable parameter either. Choose this when a provider rejects fields it does not recognise and you want the request left completely alone.\n- OpenAI reasoning_effort: sends 'reasoning_effort' (o-series / GPT-5 / OpenRouter / Ollama; Ollama's OpenAI-compatible endpoint only honors this and the reasoning.effort object). This is also the format for choosing a level on the bundled local runtime.\n- OpenAI-compatible thinking object: sends 'thinking: { type: \"enabled\", budget_tokens }' (LM Studio / vLLM / many gateways). On the bundled local runtime the budget also caps the thinking there and stands for its effort level.\n- Gemini thinkingConfig: sends 'generationConfig.thinkingConfig.thinkingBudget' (native Google Gemini API). On the bundled local runtime it works like the thinking object.\n- Qwen3 enable_thinking: sets 'chat_template_kwargs.enable_thinking = true'.\n\nWhen a reasoning format (anything other than None or Not enabled) is selected, max_tokens is left uncapped (room to think), inline think blocks are stripped from the response if present, and structured 'reasoning_content' (or Ollama's 'reasoning') is shown in the stream preview but ignored automatically.\n\nCaution: Reasoning makes a full game translation drastically slower and more expensive. Leave on None unless you know what you are doing.",
             name: 'Fallback Reasoning Format',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
             formType: 'select',
@@ -2494,15 +2538,16 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             wrapper: this,
             id: 'reasoningEffort2',
             default: 'low',
-            description: "Reasoning effort/intensity for the fallback model. Mapped to the effort string for OpenAI reasoning_effort, and to a default thinking-token budget tier for the thinking-object and Gemini formats (minimal=256, low=1024, medium=4096, high=16384, max=65536). 'max' matches the top tier of the OpenAI/DeepSeek/Ollama effort ladders. Ignored for Qwen3 (on/off only).",
+            description: "'None' is no thinking at all: with a reasoning format selected it turns thinking off the same way format None does, instead of asking for it. Reasoning effort/intensity for the fallback model. Mapped to the effort string for OpenAI reasoning_effort, and to a default thinking-token budget tier for the thinking-object and Gemini formats (minimal=256, low=1024, medium=4096, high=16384, max=65536). 'max' matches the top tier of the OpenAI/DeepSeek/Ollama effort ladders. Ignored for Qwen3 (on/off only). On the bundled local runtime the level is sent with the 'OpenAI reasoning_effort' format and reaches a model whose chat template has levels; a level the model does not have is left out and the model then thinks at its own default depth.",
             name: 'Fallback Reasoning Effort',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
             formType: 'select',
             schemaOptions: {
-                enum: ['minimal', 'low', 'medium', 'high', 'max']
+                enum: ['none', 'minimal', 'low', 'medium', 'high', 'max']
             },
             formOptions: {
                 titleMap: {
+                    'none': 'None (no thinking)',
                     'minimal': 'Minimal',
                     'low': 'Low',
                     'medium': 'Medium',
@@ -2517,7 +2562,7 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             id: 'reasoningBudget2',
             type: 'number',
             default: null,
-            description: "Optional explicit reasoning token budget for the fallback model, overriding the effort-based tier. Only used by the thinking-object and Gemini formats. Leave empty to use the effort tier.\n\nCaution: For the thinking-object format, budget_tokens must be smaller than max_tokens. If your budget is at least as large as the current max_tokens, the engine automatically raises max_tokens to budget + 1024 to satisfy the endpoint.",
+            description: "Optional explicit reasoning token budget for the fallback model, overriding the effort-based tier. Only used by the thinking-object and Gemini formats. Leave empty to use the effort tier. On the bundled local runtime the server enforces the budget on that request's thinking itself and picks the matching effort level.\n\nCaution: For the thinking-object format, budget_tokens must be smaller than max_tokens. If your budget is at least as large as the current max_tokens, the engine automatically raises max_tokens to budget + 1024 to satisfy the endpoint.",
             name: 'Fallback Reasoning Budget (tokens)',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
         });
@@ -4049,7 +4094,7 @@ Please provide a corrected translation while strictly following these rules.`,
             wrapper: this,
             id: 'glossaryReasoningFormat',
             default: 'none',
-            description: "How to trigger reasoning/thinking for glossary extraction. Pre-made formats so you don't have to hand-craft custom parameters:\n- None (disabled, recommended): turns thinking off using whatever disable parameter the endpoint understands - DeepSeek, /v4 or /responses URLs, the bundled local runtime, and Qwen-named models are handled automatically. Nothing is sent where no mechanism is known, so a provider can never be surprised by a field it does not accept.\n- Not enabled: never asks for thinking and never sends a disable parameter either. Choose this when a provider rejects fields it does not recognise and you want the request left completely alone.\n- OpenAI reasoning_effort: sends 'reasoning_effort'.\n- OpenAI-compatible thinking object: sends 'thinking: { type: \"enabled\", budget_tokens }' (LM Studio / vLLM).\n- Gemini thinkingConfig: sends 'generationConfig.thinkingConfig.thinkingBudget'.\n- Qwen3 enable_thinking: sets 'chat_template_kwargs.enable_thinking = true'.\n\nCaution: Reasoning makes glossary extraction drastically slower and more expensive. Leave on None unless you know what you are doing.",
+            description: "How to trigger reasoning/thinking for glossary extraction. Pre-made formats so you don't have to hand-craft custom parameters:\n- None (disabled, recommended): turns thinking off using whatever disable parameter the endpoint understands - DeepSeek, /v4 or /responses URLs, the bundled local runtime, and Qwen-named models are handled automatically (on the bundled local runtime that includes the model's own 'do not think' level where its template has one). Nothing is sent where no mechanism is known, so a provider can never be surprised by a field it does not accept.\n- Not enabled: never asks for thinking and never sends a disable parameter either. Choose this when a provider rejects fields it does not recognise and you want the request left completely alone.\n- OpenAI reasoning_effort: sends 'reasoning_effort'. This is also the format for choosing a level on the bundled local runtime.\n- OpenAI-compatible thinking object: sends 'thinking: { type: \"enabled\", budget_tokens }' (LM Studio / vLLM). On the bundled local runtime the budget also caps the thinking there and stands for its effort level.\n- Gemini thinkingConfig: sends 'generationConfig.thinkingConfig.thinkingBudget'. On the bundled local runtime it works like the thinking object.\n- Qwen3 enable_thinking: sets 'chat_template_kwargs.enable_thinking = true'.\n\nCaution: Reasoning makes glossary extraction drastically slower and more expensive. Leave on None unless you know what you are doing.",
             name: 'Glossary Reasoning Format',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
             formType: 'select',
@@ -4072,15 +4117,16 @@ Please provide a corrected translation while strictly following these rules.`,
             wrapper: this,
             id: 'glossaryReasoningEffort',
             default: 'low',
-            description: "Reasoning effort/intensity for glossary extraction. Mapped to the effort string for OpenAI reasoning_effort, and to a default thinking-token budget tier for the thinking-object and Gemini formats (minimal=256, low=1024, medium=4096, high=16384, max=65536). 'max' matches the top tier of the OpenAI/DeepSeek/Ollama effort ladders. Ignored for Qwen3 (on/off only).",
+            description: "'None' is no thinking at all: with a reasoning format selected it turns thinking off the same way format None does, instead of asking for it. Reasoning effort/intensity for glossary extraction. Mapped to the effort string for OpenAI reasoning_effort, and to a default thinking-token budget tier for the thinking-object and Gemini formats (minimal=256, low=1024, medium=4096, high=16384, max=65536). 'max' matches the top tier of the OpenAI/DeepSeek/Ollama effort ladders. Ignored for Qwen3 (on/off only). On the bundled local runtime the level is sent with the 'OpenAI reasoning_effort' format and reaches a model whose chat template has levels; a level the model does not have is left out and the model then thinks at its own default depth.",
             name: 'Glossary Reasoning Effort',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
             formType: 'select',
             schemaOptions: {
-                enum: ['minimal', 'low', 'medium', 'high', 'max']
+                enum: ['none', 'minimal', 'low', 'medium', 'high', 'max']
             },
             formOptions: {
                 titleMap: {
+                    'none': 'None (no thinking)',
                     'minimal': 'Minimal',
                     'low': 'Low',
                     'medium': 'Medium',
@@ -4095,7 +4141,7 @@ Please provide a corrected translation while strictly following these rules.`,
             id: 'glossaryReasoningBudget',
             type: 'number',
             default: null,
-            description: "Optional explicit reasoning token budget for glossary extraction, overriding the effort-based tier. Only used by the thinking-object and Gemini formats. Leave empty to use the effort tier.\n\nCaution: For the thinking-object format, budget_tokens must be smaller than max_tokens. If your budget is at least as large as the current max_tokens, the engine automatically raises max_tokens to budget + 1024.",
+            description: "Optional explicit reasoning token budget for glossary extraction, overriding the effort-based tier. Only used by the thinking-object and Gemini formats. Leave empty to use the effort tier. On the bundled local runtime the server enforces the budget on that request's thinking itself and picks the matching effort level.\n\nCaution: For the thinking-object format, budget_tokens must be smaller than max_tokens. If your budget is at least as large as the current max_tokens, the engine automatically raises max_tokens to budget + 1024.",
             name: 'Glossary Reasoning Budget (tokens)',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
         });
@@ -5136,7 +5182,9 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
         var format = this._reasoningFormatFor(llmToUse, endpointNumber);
         // Both "off" values leave reasoning inactive; they differ only in whether a disable
         // parameter is sent, which is not this method's business.
-        if (format !== "none" && format !== "not_enabled") return true;
+        // A level of "none" under an explicit format is the same off as format "none".
+        if (format !== "none" && format !== "not_enabled" &&
+            this._reasoningSettingsFor(llmToUse, endpointNumber).effort !== "none") return true;
         if (llmToUse === "model2") return !!(this.optionEnableReasoning2 && this.optionEnableReasoning2.getValue() === true);
         return this.getEndpointSetting(endpointNumber, 'enableReasoning') === true;
     }
@@ -5290,6 +5338,10 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
     //                            for the endpoints that ignore the thinking object
     //   - bundled local runtime / localhost -> chat_template_kwargs.enable_thinking = false,
     //                            which llama.cpp honors (verified against the pinned build)
+    //                            The bundled runtime's own front door completes this per model: a
+    //                            template that steers thinking with an effort level ignores the switch,
+    //                            so there the front door also sends the template's "do not think"
+    //                            level (ReasoningCaps.normalizeReasoning).
     //   - Qwen-named model    -> the same switch; the caller additionally appends '/no_think'
     _applyThinkingDisable(body, apiUrl, modelName) {
         if (!body || typeof body !== "object") return false;
@@ -5350,6 +5402,12 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
         // normaliser, so it gets the ask in the body itself (below).
         var settings = this._reasoningSettingsFor(llmToUse, endpointNumber);
         var effort = settings.effort || "low";
+        // "None" is the bottom of the level ladder, not a request: thinking is turned off the way
+        // format "none" does it, by the disable the endpoint understands.
+        if (effort === "none") {
+            this._applyThinkingDisable(body, apiUrl, modelName);
+            return;
+        }
         var tierBudget = ({ minimal: 256, low: 1024, medium: 4096, high: 16384, max: 65536 })[effort];
         if (tierBudget === undefined) tierBudget = 1024;
         var rawBudget = settings.budget;

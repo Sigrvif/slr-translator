@@ -149,3 +149,22 @@ test("a projector without basename pairs by file-name tokens and never claims a 
     // No release token is shared with the qwen model: no evidence, no claim at all.
     assert.strictEqual(r.byTarget[PAPERWITCH.id].mmproj, null);
 });
+test("a looped target bounds draft anchors by its unrolled depth, not its block count", () => {
+    // The real Inkling 2 Mini pair: the DSpark draft anchors target_layers [5, 23, 41, 48]
+    // against a 24-block inkling2_loop target that unrolls to 48 slots (12 looped blocks
+    // x 3 passes). The plain-arch bound (blockCount - 1 = 23) rejected the file outright,
+    // which made it invisible in the options: drafts are never selectable models, and the
+    // spec select filters candidates through the same scorer.
+    const INKLING = info("Inkling-2-Mini-Abliterated-APEX-I-MiniPlus-V2.1.gguf",
+        { arch: "inkling2_loop", embeddingLength: 2304, blockCount: 24, loopDepth: 48, name: "Inkling 2 Mini" });
+    const INKLING_DSPARK = info("dspark-Inkling-2-Mini-Q4_0.gguf", { kind: "draft", arch: "dflash",
+        embeddingLength: 2304, blockCount: 3, targetLayers: [5, 23, 41, 48],
+        name: "Inkling-2-Mini", specType: "draft-dflash" });
+    assert.strictEqual(typeof M.scoreDraftTarget(INKLING_DSPARK, INKLING), "number");
+    const r = M.associate([INKLING_DSPARK, INKLING]);
+    assert.strictEqual(r.byTarget[INKLING.id].draft.id, INKLING_DSPARK.id);
+    // The same draft against the same block count WITHOUT a declared loop must stay rejected:
+    // indices past blockCount-1 are evidence of a different, larger target, not of a loop.
+    const PLAIN_24 = info("other-24-block-Q8_0.gguf", { arch: "llama", embeddingLength: 2304, blockCount: 24, name: "Other 24 Block" });
+    assert.strictEqual(M.scoreDraftTarget(INKLING_DSPARK, PLAIN_24), null);
+});

@@ -30,6 +30,19 @@ function buildModelArgs(entry, globals) {
     // request that carries chat_template_kwargs.enable_thinking true still thinks even with
     // --reasoning off. The globals always carry a validated value; nothing emits the flag bare.
     push(args, "--reasoning", g.reasoning);
+    // The server's effort default (--reasoning-effort) for a template that reads the effort, and
+    // its thinking budget in tokens (--reasoning-budget, a cap on each thinking block). The resting
+    // values emit nothing: "default" is the template's own level, and -1 is the server's own
+    // unrestricted thinking. So does an effort of "none", which the front door sends per request
+    // together with the bar on the thinking-start token, and so does a budget of 0 ("no thinking at
+    // all"), which the front door enforces the same way: the server's own --reasoning-budget 0 only
+    // ends a block the moment it opens, and the model opens the next one.
+    if (g.reasoningEffort && g.reasoningEffort !== "default" && g.reasoningEffort !== "none") {
+        push(args, "--reasoning-effort", g.reasoningEffort);
+    }
+    if (typeof g.reasoningBudget === "number" && isFinite(g.reasoningBudget) && g.reasoningBudget >= 1) {
+        push(args, "--reasoning-budget", g.reasoningBudget);
+    }
     push(args, "--flash-attn", g.flashAttn);
     push(args, "-c", model.contextSize);
     push(args, "-ngl", model.gpuLayers);
@@ -103,7 +116,8 @@ function buildModelArgs(entry, globals) {
     // travels on the entry; only a positive integer is emitted. Anything else (empty, 0, negative,
     // non-numeric) leaves llama.cpp's own default.
     if (Number.isInteger(model.parallelSlots) && model.parallelSlots > 0) push(args, "--parallel", model.parallelSlots);
-    push(args, "--cache-ram", g.cacheRamMiB);
+    // "auto" makes llama.cpp size the prompt cache from the RAM left after the model loads.
+    push(args, "--cache-ram", g.cacheRamAuto ? "auto" : g.cacheRamMiB);
     // These were server-level arguments the shared router used to receive; a per-model child
     // needs them too or the setting silently stops applying.
     if (g.cacheReuseChunk > 0) push(args, "--cache-reuse", g.cacheReuseChunk);

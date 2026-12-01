@@ -43,6 +43,15 @@ function createRouterClient({ http, baseUrl }) {
         },
         chat(body) {
             return http.post(`${base}/v1/chat/completions`, body);
+        },
+        // The prompt the chat template renders for messages, exactly as the server would build it.
+        applyTemplate(body) {
+            return http.post(`${base}/apply-template`, body).then((res) => res.body);
+        },
+        // The token ids of a text, with special tokens such as <|content_thinking|> taken as one.
+        tokenize(text) {
+            return http.post(`${base}/tokenize`, { content: text, add_special: false, parse_special: true })
+                .then((res) => (res && res.body && Array.isArray(res.body.tokens)) ? res.body.tokens : []);
         }
     };
 }

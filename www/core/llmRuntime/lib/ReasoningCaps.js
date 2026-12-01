@@ -1,10 +1,22 @@
 // www/core/llmRuntime/lib/ReasoningCaps.js
 //
 // What a served model can do about reasoning, and how to ask for reasoning in the shape that model
-// accepts. Pure: everything comes from the model's own /props document — the capability flags it
-// advertises and the effort values its own template validates against. Nothing here knows a model
-// family; a family name is never consulted.
+// accepts - and how to make "do not think" hold. Pure: everything comes from the model's own /props
+// document — the capability flags it advertises and the effort values its own template validates
+// against - plus the token its template puts in front of a thinking block (ThinkingMarker). Nothing
+// here knows a model family; a family name is never consulted.
+//
+// A level is a request to the model and the model may ignore it. The one switch the model cannot
+// ignore is its thinking-start token being barred (the server's logit_bias, false = banned): the
+// block can then never open. Every decision below that means "no thinking" adds that bar when the
+// token is known.
 "use strict";
+
+// The tier a thinking-token budget stands for. The translation engine turns its "Reasoning Effort"
+// choice into one of these budgets for the thinking-object and Gemini formats, so this is the
+// inverse: a request that arrives as a budget alone is read as asking for that tier. Largest
+// first, so the first tier that fits is the highest one the budget covers.
+const TIER_BUDGETS = [["max", 65536], ["high", 16384], ["medium", 4096], ["low", 1024], ["minimal", 256]];
 
 // The template validator is plain Jinja. Read the literal list it compares the effort variable
 // against, and only when the shape is unambiguous; anything else yields null, which the caller treats
@@ -32,14 +44,77 @@ function parseEfforts(template) {
     return out.length ? out : null;
 }
 
+// A list of non-empty strings as the server prints it, or null when it is not one.
+function stringList(value) {
+    if (!Array.isArray(value)) return null;
+    const out = [];
+    for (let i = 0; i < value.length; i++) {
+        if (typeof value[i] !== "string" || value[i] === "") return null;
+        out.push(value[i]);
+    }
+    return out;
+}
+
 function fromProps(props) {
     const p = (props && typeof props === "object") ? props : {};
     const caps = (p.chat_template_caps && typeof p.chat_template_caps === "object") ? p.chat_template_caps : {};
+    const supportsEffort = caps.supports_reasoning_effort === true;
+    // The server's own answer comes first. It renders the template once per level and lists the
+    // ones that change the prompt; levels that render alike are aliases and only the highest of
+    // them is listed, so this is what the template tells apart, not all it accepts. The rejected
+    // list names the levels that make the template raise, and an empty one is a real answer (the
+    // server only fills it once it found levels). A build that prints neither is answered from the
+    // template text instead.
+    const levels = supportsEffort ? stringList(caps.reasoning_effort_levels) : null;
+    const rejected = supportsEffort ? stringList(caps.reasoning_effort_rejected) : null;
+    const efforts = supportsEffort ? (levels || parseEfforts(p.chat_template)) : null;
     return {
-        supportsEffort: caps.supports_reasoning_effort === true,
+        supportsEffort: supportsEffort,
         supportsPreserve: caps.supports_preserve_reasoning === true,
-        efforts: caps.supports_reasoning_effort === true ? parseEfforts(p.chat_template) : null
+        efforts: efforts,
+        // Levels the template refuses; null when the server does not say.
+        rejected: rejected,
+        // The template has a level that means "do not think". A template can read the effort and
+        // ignore the plain on/off switch altogether, and then this level is the only way to ask it
+        // to stop thinking.
+        off: efforts !== null && efforts.indexOf("none") !== -1,
+        // The token that opens a thinking block in this model (ThinkingMarker), once it is known;
+        // barring it is what makes "no thinking" hold whatever the model makes of the level.
+        thinkingMarker: null,
+        thinkingToken: null
     };
+}
+
+// The same capabilities with the model's thinking-start token.
+function withThinkingToken(caps, found) {
+    if (!caps || !found || typeof found.token !== "number") return caps;
+    return Object.assign({}, caps, { thinkingMarker: found.marker || null, thinkingToken: found.token });
+}
+
+// Whether a thinking block can be barred outright for this model.
+function canBar(caps) {
+    return !!caps && typeof caps.thinkingToken === "number";
+}
+
+// Bar the model's thinking-start token for this request. The server takes logit_bias as an object
+// from token id to bias, with false meaning banned (measured on the b12855 build); a key that is
+// the token's text is tokenized as plain text there and bans the wrong tokens, so the id is sent.
+// Whatever the caller asked for other tokens is kept.
+function barThinking(body, caps) {
+    const token = caps.thinkingToken;
+    if (body.logit_bias && typeof body.logit_bias === "object" && !Array.isArray(body.logit_bias)) {
+        const bias = Object.assign({}, body.logit_bias);
+        bias[String(token)] = false;
+        body.logit_bias = bias;
+        return;
+    }
+    if (Array.isArray(body.logit_bias)) {
+        body.logit_bias = body.logit_bias.concat([[token, false]]);
+        return;
+    }
+    const bias = {};
+    bias[String(token)] = false;
+    body.logit_bias = bias;
 }
 
 // Does this request ask for reasoning at all?
@@ -64,14 +139,83 @@ function refusesReasoning(body) {
     return false;
 }
 
+// The thinking-token budget a request carries, in tokens; 0 when it carries none. Only the two
+// formats that express reasoning as a budget have one: the OpenAI-compatible thinking object and
+// Gemini's thinkingConfig.
+function budgetOf(body) {
+    if (body.thinking && typeof body.thinking === "object" && typeof body.thinking.budget_tokens === "number" &&
+        isFinite(body.thinking.budget_tokens) && body.thinking.budget_tokens > 0) {
+        return Math.trunc(body.thinking.budget_tokens);
+    }
+    const gen = body.generationConfig;
+    const cfg = gen && typeof gen === "object" ? gen.thinkingConfig : null;
+    if (cfg && typeof cfg === "object" && typeof cfg.thinkingBudget === "number" &&
+        isFinite(cfg.thinkingBudget) && cfg.thinkingBudget > 0) {
+        return Math.trunc(cfg.thinkingBudget);
+    }
+    return 0;
+}
+
+function tierForBudget(budget) {
+    for (let i = 0; i < TIER_BUDGETS.length; i++) {
+        if (budget >= TIER_BUDGETS[i][1]) return TIER_BUDGETS[i][0];
+    }
+    return "minimal";
+}
+
+// Whether to hand this effort level to the model. Never without advertised support. With the
+// server's rejected list the test is exact: a level it does not name either is listed, is an alias
+// of a listed one, or is unknown to the template - and an unknown one is what the caller's bounded
+// retry recovers from. Without that list (an older build) the distinguished levels are all that is
+// known, so anything outside them is dropped; with nothing known at all the level is sent and the
+// retry decides.
+function acceptsEffort(level, caps) {
+    if (caps.supportsEffort !== true) return false;
+    if (Array.isArray(caps.rejected)) return caps.rejected.indexOf(level) === -1;
+    if (Array.isArray(caps.efforts)) return caps.efforts.indexOf(level) !== -1;
+    return true;
+}
+
 // Returns { body, changed, droppedEffort }. The body is only ever replaced when something must change;
-// otherwise the original object is returned untouched so a silent request stays byte-identical.
+// otherwise the original object is returned untouched.
 function normalizeReasoning(body, caps) {
     const out = { body: body, changed: false, droppedEffort: false };
     if (!body || typeof body !== "object" || Array.isArray(body)) return out;
-    if (!asksForReasoning(body)) return out;
-    if (refusesReasoning(body)) return out;
     const c = caps || {};
+    // Puts the request in terms that mean "no thinking": the template's "do not think" level where
+    // it has one, and the bar on its thinking-start token where that is known. Either may be
+    // missing; the level is only sent when the server lists it, because an effort the template does
+    // not know can be refused by the template itself.
+    function without(next) {
+        let changed = false;
+        if (c.off === true && next.reasoning_effort !== "none") {
+            next.reasoning_effort = "none";
+            changed = true;
+        }
+        if (canBar(c)) {
+            barThinking(next, c);
+            changed = true;
+        }
+        if (changed) {
+            out.body = next;
+            out.changed = true;
+        }
+    }
+    // A refusal always wins, whether or not the body also asks. A template that steers thinking
+    // with the effort ignores the on/off switch, and an effort already in the body would then be
+    // the one thing it does read, so the level replaces such an effort.
+    if (refusesReasoning(body)) {
+        without(Object.assign({}, body));
+        return out;
+    }
+    if (!asksForReasoning(body)) {
+        // Nothing is asked. The runtime's own default is "off", and the server's switch for that
+        // cannot reach a template that reads only the effort, so under that default a silent
+        // request is put in the template's terms instead. A runtime budget of 0 means no thinking
+        // whatever the default says.
+        if (c.defaultOff === true || c.barThinking === true) without(Object.assign({}, body));
+        return out;
+    }
     const next = Object.assign({}, body);
     // The one channel every reasoning-capable template reads, and the channel the server honours as a
     // per-request override of its own default.
@@ -79,16 +223,47 @@ function normalizeReasoning(body, caps) {
     kwargs.enable_thinking = true;
     next.chat_template_kwargs = kwargs;
     if (typeof next.reasoning_effort === "string" && next.reasoning_effort !== "") {
-        const accepted = Array.isArray(c.efforts) ? c.efforts : null;
-        const send = c.supportsEffort === true && (accepted === null || accepted.indexOf(next.reasoning_effort) !== -1);
-        if (!send) {
+        if (!acceptsEffort(next.reasoning_effort, c)) {
             delete next.reasoning_effort;
             out.droppedEffort = true;
         }
+    } else {
+        // Asked without a level. A template that reads the effort would otherwise run at its own
+        // default, however modest the request was, so the tier the budget stands for is sent as
+        // the level - when the template takes it.
+        const asked = budgetOf(body);
+        if (asked > 0) {
+            const tier = tierForBudget(asked);
+            if (acceptsEffort(tier, c)) next.reasoning_effort = tier;
+        }
+    }
+    // The server can cap thinking itself, in tokens, and does so exactly for the thinking section
+    // its parser knows for the template; it ignores the field when the template has none.
+    const budget = budgetOf(body);
+    if (budget > 0 && typeof next.reasoning_budget_tokens !== "number") next.reasoning_budget_tokens = budget;
+    // A runtime budget of 0 means no thinking at all, whatever this request asks. A request that
+    // brings its own budget is the exception: it says how much thinking it wants. The bar is the
+    // way to do it; only when the thinking-start token is not known does the server's own "end the
+    // block the moment it opens" stand in (a model that wants to think just opens the next block).
+    if (c.barThinking === true && !(typeof next.reasoning_budget_tokens === "number" && next.reasoning_budget_tokens > 0)) {
+        if (canBar(c)) barThinking(next, c);
+        else next.reasoning_budget_tokens = 0;
     }
     out.body = next;
     out.changed = true;
     return out;
 }
 
-module.exports = { fromProps, normalizeReasoning, asksForReasoning, refusesReasoning, parseEfforts };
+// The same capabilities without the runtime's own defaults (the "off" default and the "no thinking
+// at all" budget): for a request path that renders no chat template, where they have nothing to
+// complete and a silent body must stay as it was.
+function withoutDefaultOff(caps) {
+    if (!caps || (caps.defaultOff !== true && caps.barThinking !== true)) return caps;
+    const rest = Object.assign({}, caps);
+    delete rest.defaultOff;
+    delete rest.barThinking;
+    return rest;
+}
+
+module.exports = { fromProps, withThinkingToken, normalizeReasoning, withoutDefaultOff, asksForReasoning,
+    refusesReasoning, parseEfforts, tierForBudget };

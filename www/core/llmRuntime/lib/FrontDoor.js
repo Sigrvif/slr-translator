@@ -9,7 +9,13 @@ const MODEL_PATHS = { "/v1/chat/completions": true, "/v1/completions": true, "/c
 const MAX_BODY = 64 * 1024 * 1024;
 // The template's own effort validator is the only rejection worth recovering from: an error that
 // names the reasoning effort means the value we sent was refused, not that the upstream failed.
-const TEMPLATE_REJECTION = /reasoning effort/i;
+// Servers and templates spell it both ways - "Unexpected reasoning effort" (gpt-oss) and
+// "Unknown reasoning_effort" (the measured build, Inkling 2) - so either is read.
+const TEMPLATE_REJECTION = /reasoning[ _-]?effort/i;
+// The endpoints that always render the model's chat template. Only there does the runtime's "off"
+// default have to be completed for a request that says nothing (see ReasoningCaps.normalizeReasoning);
+// on every other path a silent body stays byte-identical, as it always was.
+const CHAT_PATHS = { "/v1/chat/completions": true, "/v1/responses": true };
 
 function createFrontDoor(opts) {
     const o = opts || {};
@@ -20,7 +26,7 @@ function createFrontDoor(opts) {
     // the caller does not supply, so a request still gets its intent through the chat-template
     // channel rather than a tier we guessed at.
     const capsFor = typeof o.capsFor === "function" ? o.capsFor : function () {
-        return { supportsEffort: false, supportsPreserve: false, efforts: null };
+        return { supportsEffort: false, supportsPreserve: false, efforts: null, rejected: null, off: false };
     };
     const sockets = new Set();
     // Per-model count of model-path requests currently being proxied to that model. The count
@@ -181,14 +187,19 @@ function createFrontDoor(opts) {
                 trackActive(route.id, res);
                 // This is where every client's reasoning intent is decided, once, against the loaded
                 // model's own capabilities. The body forwarded to the child may therefore differ from
-                // the one received; a request that asks for nothing (or refuses) forwards the caller's
-                // original buffer, so a silent client keeps the server's configured default.
-                const decided = ReasoningCaps.normalizeReasoning(parsed, capsFor(route.id));
+                // the one received. A request that asks for nothing (or refuses) forwards the caller's
+                // original buffer, except where the server's own switch cannot carry the runtime's
+                // "off" default to the template: a template that reads only the effort then gets its
+                // "do not think" level added, which is that same default in the template's terms.
+                const caps = capsFor(route.id);
+                const decided = ReasoningCaps.normalizeReasoning(parsed,
+                    CHAT_PATHS[path] ? caps : ReasoningCaps.withoutDefaultOff(caps));
                 const forward = decided.changed ? Buffer.from(JSON.stringify(decided.body)) : r.body;
                 // Only a tier we actually forwarded can be named by the template's effort validator,
-                // so that is the only case the bounded retry is armed for. A refusal is left
-                // unchanged (changed is false) and must never arm it: `reasoning_effort: "none"` is
-                // a non-empty string, and a retry would delete it and turn the refusal into an ask.
+                // so that is the only case the bounded retry is armed for. A refusal is never armed,
+                // whether it is forwarded unchanged or with the template's "do not think" level
+                // added: `reasoning_effort: "none"` is a non-empty string, and a retry would delete it
+                // and turn the refusal into an ask.
                 // The retry passes no callback of its own, which is what keeps it from ever recurring.
                 const carriedTier = decided.changed === true && !!decided.body &&
                     typeof decided.body.reasoning_effort === "string" &&

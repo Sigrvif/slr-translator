@@ -645,3 +645,173 @@ test("a template rejection does not turn a refusal into an ask", async (t) => {
     assert.strictEqual(answer.status, 500,
         "the genuine rejection passes through when the request carried no real tier");
 });
+
+// ---------------------------------------------------------------------------
+// Effort-steered templates (measured on the b12855 build with Inkling 2). The template ignores
+// the on/off switch and reads only reasoning_effort, so a refusal or a silent request under the
+// runtime's "off" default has to be completed with the template's own "do not think" level.
+// ---------------------------------------------------------------------------
+const INKLING_CAPS = {
+    supportsEffort: true, supportsPreserve: true,
+    efforts: ["none", "minimal", "low", "medium", "high", "max"], rejected: [],
+    off: true, defaultOff: true
+};
+function inklingDoor(caps, backPort) {
+    return FrontDoor.createFrontDoor({
+        host: "127.0.0.1", port: 0,
+        getModels: () => ["a.gguf"],
+        defaultId: () => "a.gguf",
+        ensureModel: async () => ({ port: backPort }),
+        capsFor: () => caps,
+        getProps: () => ({}),
+        getModelsList: () => ({ object: "list", data: [] })
+    });
+}
+
+test("a refusal reaches an effort-steered model with its do-not-think level", async (t) => {
+    const back = echoBackend();
+    await listen(back);
+    t.after(() => close(back));
+    const door = inklingDoor(INKLING_CAPS, back.address().port);
+    const addr = await door.start();
+    t.after(() => door.stop());
+    // Exactly what the translation engine sends for "Reasoning Format: None".
+    const echo = await getJson(addr.port, "/v1/chat/completions", "POST",
+        { model: "a.gguf", messages: [], chat_template_kwargs: { enable_thinking: false } });
+    assert.strictEqual(echo.status, 200);
+    const sent = JSON.parse(echo.body);
+    assert.strictEqual(sent.reasoning_effort, "none",
+        "the template ignores the switch, so the refusal must also be its own level");
+    assert.strictEqual(sent.chat_template_kwargs.enable_thinking, false, "the switch stays off");
+});
+
+test("a silent request under the off default gets the level; under auto or on it stays byte-for-byte", async (t) => {
+    const back = echoBackend();
+    await listen(back);
+    t.after(() => close(back));
+    const backPort = back.address().port;
+    const offDoor = inklingDoor(INKLING_CAPS, backPort);
+    const offAddr = await offDoor.start();
+    t.after(() => offDoor.stop());
+    const silent = await getJson(offAddr.port, "/v1/chat/completions", "POST", { model: "a.gguf", messages: [] });
+    assert.strictEqual(JSON.parse(silent.body).reasoning_effort, "none",
+        "the runtime's off default must mean off for a template the server's switch cannot reach");
+    const autoDoor = inklingDoor(Object.assign({}, INKLING_CAPS, { defaultOff: false }), backPort);
+    const autoAddr = await autoDoor.start();
+    t.after(() => autoDoor.stop());
+    const payload = '{ "model" : "a.gguf", "messages" : [] }';
+    const untouched = await postRaw(autoAddr.port, "/v1/chat/completions", payload);
+    assert.strictEqual(untouched.body, payload,
+        "with auto or on a silent request must reach the child exactly as sent");
+    // Off, but on a path that renders no chat template: nothing to complete, so nothing changes.
+    const tokenize = '{ "content" : "Hello" }';
+    const raw = await postRaw(offAddr.port, "/tokenize", tokenize);
+    assert.strictEqual(raw.body, tokenize,
+        "under off a silent request to a non-chat path must reach the child exactly as sent");
+    const completion = '{ "model" : "a.gguf", "prompt" : "Hello" }';
+    const rawCompletion = await postRaw(offAddr.port, "/v1/completions", completion);
+    assert.strictEqual(rawCompletion.body, completion,
+        "a raw completion carries no template on its own, so it is left alone too");
+});
+
+test("a refusal is left byte-for-byte for a template the level would not fit", async (t) => {
+    const back = echoBackend();
+    await listen(back);
+    t.after(() => close(back));
+    const door = inklingDoor({ supportsEffort: true, supportsPreserve: false, efforts: ["low", "medium", "xhigh"],
+        rejected: null, off: false, defaultOff: true }, back.address().port);
+    const addr = await door.start();
+    t.after(() => door.stop());
+    const payload = '{ "model" : "a.gguf", "messages" : [], "chat_template_kwargs" : { "enable_thinking" : false } }';
+    const echo = await postRaw(addr.port, "/v1/chat/completions", payload);
+    assert.strictEqual(echo.body, payload,
+        "a template that honours the switch needs nothing added, and an unknown level could be refused");
+});
+
+test("a thinking budget reaches the model as its tier and as the server's own cap", async (t) => {
+    const back = echoBackend();
+    await listen(back);
+    t.after(() => close(back));
+    const door = inklingDoor(INKLING_CAPS, back.address().port);
+    const addr = await door.start();
+    t.after(() => door.stop());
+    const echo = await getJson(addr.port, "/v1/chat/completions", "POST",
+        { model: "a.gguf", messages: [], thinking: { type: "enabled", budget_tokens: 4096 } });
+    const sent = JSON.parse(echo.body);
+    assert.strictEqual(sent.reasoning_effort, "medium", "the level the budget stands for");
+    assert.strictEqual(sent.reasoning_budget_tokens, 4096, "the server caps the thinking itself");
+    assert.strictEqual(sent.chat_template_kwargs.enable_thinking, true);
+});
+
+test("the template's own rejection wording is recognised and retried once", async (t) => {
+    // The measured answer of the b12855 build: an effort the template does not know is a 500
+    // whose text says "Unknown reasoning_effort" - an underscore, not the space the first
+    // pattern required, so the retry never fired for such a template.
+    const back = flakyBackend("Error: Jinja Exception: Unknown reasoning_effort: ultrahigh");
+    await listen(back);
+    t.after(() => close(back));
+    const door = inklingDoor(Object.assign({}, INKLING_CAPS), back.address().port);
+    const addr = await door.start();
+    t.after(() => door.stop());
+    const answer = await getJson(addr.port, "/v1/chat/completions", "POST",
+        { model: "a.gguf", messages: [], reasoning_effort: "ultrahigh" });
+    assert.strictEqual(answer.status, 200, "a rejected level must become an answer, not a failure");
+    assert.strictEqual(back.seen.length, 2, "the template rejection must be retried exactly once");
+    const retried = JSON.parse(back.seen[1]);
+    assert.strictEqual(retried.reasoning_effort, undefined, "the retry must carry no level");
+    assert.strictEqual(retried.chat_template_kwargs.enable_thinking, true, "the retry keeps the reasoning intent");
+});
+
+test("a completed refusal never arms the retry", async (t) => {
+    const back = flakyBackend("Unknown reasoning_effort: none");
+    await listen(back);
+    t.after(() => close(back));
+    const door = inklingDoor(INKLING_CAPS, back.address().port);
+    const addr = await door.start();
+    t.after(() => door.stop());
+    const answer = await getJson(addr.port, "/v1/chat/completions", "POST",
+        { model: "a.gguf", messages: [], chat_template_kwargs: { enable_thinking: false } });
+    assert.strictEqual(back.seen.length, 1, "a refusal must never be retried");
+    assert.strictEqual(JSON.parse(back.seen[0]).reasoning_effort, "none");
+    assert.strictEqual(answer.status, 500, "the genuine error passes through");
+});
+
+test("off reaches the model as the barred thinking-start token, by id", async (t) => {
+    const back = echoBackend();
+    await listen(back);
+    t.after(() => close(back));
+    const caps = Object.assign({}, INKLING_CAPS, { thinkingMarker: "<|content_thinking|>", thinkingToken: 200008 });
+    const door = inklingDoor(caps, back.address().port);
+    const addr = await door.start();
+    t.after(() => door.stop());
+    // What the translation engine sends for "Reasoning Format: None".
+    const echo = await getJson(addr.port, "/v1/chat/completions", "POST",
+        { model: "a.gguf", messages: [], chat_template_kwargs: { enable_thinking: false } });
+    const sent = JSON.parse(echo.body);
+    assert.deepStrictEqual(sent.logit_bias, { "200008": false },
+        "the server bans by token id; the token's text as a key is tokenized as plain text and bans nothing");
+    assert.strictEqual(sent.reasoning_effort, "none", "the level is still asked for: it is what makes the answer clean");
+    // A caller's own biases survive.
+    const withOwn = await getJson(addr.port, "/v1/chat/completions", "POST",
+        { model: "a.gguf", messages: [], logit_bias: { "7": 1.5 }, chat_template_kwargs: { enable_thinking: false } });
+    assert.deepStrictEqual(JSON.parse(withOwn.body).logit_bias, { "7": 1.5, "200008": false });
+});
+
+test("a runtime budget of 0 bars thinking for a request that asks for it", async (t) => {
+    const back = echoBackend();
+    await listen(back);
+    t.after(() => close(back));
+    const caps = Object.assign({}, INKLING_CAPS, { thinkingToken: 200008, defaultOff: false, barThinking: true });
+    const door = inklingDoor(caps, back.address().port);
+    const addr = await door.start();
+    t.after(() => door.stop());
+    const echo = await getJson(addr.port, "/v1/chat/completions", "POST",
+        { model: "a.gguf", messages: [], reasoning_effort: "low" });
+    const sent = JSON.parse(echo.body);
+    assert.deepStrictEqual(sent.logit_bias, { "200008": false });
+    assert.strictEqual(sent.reasoning_effort, "low");
+    // On a path that renders no template the budget has nothing to enforce.
+    const payload = '{ "model" : "a.gguf", "prompt" : "Hello" }';
+    const raw = await postRaw(addr.port, "/v1/completions", payload);
+    assert.strictEqual(raw.body, payload);
+});

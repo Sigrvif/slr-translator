@@ -660,6 +660,29 @@ test("the runtime reasoning option defaults to off and is sent on start", () => 
         "the resolved value must be part of the startLocal payload");
 });
 
+test("the prompt cache can be sized by llama.cpp: a checkbox that reaches the start as 'auto'", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    const block = src.match(/id: 'runtimeCacheRamAuto',[\s\S]*?formType: 'checkbox'[\s\S]*?\}\);/);
+    assert.ok(block, "runtimeCacheRamAuto must be a declared option");
+    assert.match(block[0], /default:\s*false/, "off by default, so every existing install keeps its fixed amount");
+    assert.match(block[0], /name: 'Local runtime prompt cache RAM: size it automatically'/);
+    // The start handler turns the checkbox into llama.cpp's own word for --cache-ram, and it
+    // travels in the startLocal payload next to the other cache limits.
+    assert.ok(src.indexOf("if (readOption(wrapper, 'optionRuntimeCacheRamAuto', false) === true) cacheRam = 'auto';") !== -1,
+        "the start handler must send 'auto' when the option is on");
+    assert.ok(src.indexOf("cacheRam: cacheRam, ctxCheckpoints: ctxCheckpoints") !== -1,
+        "the value must travel in the startLocal payload");
+    // The number's own help says that the checkbox overrides it.
+    const number = src.match(/id: 'runtimeCacheRam',[\s\S]*?name: 'Local runtime prompt cache RAM \(MiB\)'/);
+    assert.ok(number, "runtimeCacheRam must still be declared");
+    assert.match(number[0], /type: 'number'/, "the number stays a number: nobody's saved value changes type");
+    assert.match(number[0], /size it automatically\\" is on/);
+    // ... and the checkbox is placed beside the number, not in the catch-all group.
+    const wrapper = fs.readFileSync(path.join(__dirname, "..", "DSLRTranslationEngineWrapper.js"), "utf8");
+    assert.ok(wrapper.indexOf("id === 'runtimeCacheRam' || id === 'runtimeCacheRamAuto'") !== -1,
+        "the checkbox must sit in the same form group as the number");
+});
+
 // localRuntimeStopDecision is the ownership gate behind the "Stop Local Runtime" button: a
 // runtime the editor attached to is owned by the standalone console launcher, so Stop must
 // refuse (and say why) instead of pretending to stop a server this window cannot stop. The
@@ -794,7 +817,8 @@ test("the server-level runtime options land in the general sub-group and runtime
     assert.match(mapSrc, /id === 'runtimeModel'\) return \{ parent: 'localruntime', child: 'permodel' \};/);
     const branch = mapSrc.match(/id === 'runtimeDraftMax'[\s\S]*?return \{ parent: 'localruntime', child: 'general' \};/);
     assert.ok(branch, "the general sub-group branch must exist in sectionOf");
-    for (const id of ["runtimeWaitIdleSeconds", "runtimePort", "runtimeModelsMax", "runtimeReasoning"]) {
+    for (const id of ["runtimeWaitIdleSeconds", "runtimePort", "runtimeModelsMax", "runtimeReasoning",
+        "runtimeReasoningEffort", "runtimeReasoningBudget"]) {
         // Exactly one branch decides each id: a duplicate in an earlier branch would win.
         assert.strictEqual((mapSrc.match(new RegExp("'" + id + "'", "g")) || []).length, 1,
             id + " must be decided by exactly one branch of sectionOf");
@@ -1757,4 +1781,53 @@ test("refreshPanelValues republishes the stored profile onto the render target",
     // No selected model: nothing written.
     engine.optionRuntimeModel.getValue = () => "";
     assert.strictEqual(refreshPanelValues.call(engine), null);
+});
+
+test("the server's effort default and thinking budget are runtime options that reach the start", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    // A select with the server's own vocabulary; "default" is a real value, so the option form
+    // keeps it a string and a saved choice round-trips unchanged.
+    const effort = src.match(/id: 'runtimeReasoningEffort',[\s\S]*?\}\);/);
+    assert.ok(effort, "runtimeReasoningEffort must be a declared option");
+    assert.match(effort[0], /default:\s*'default'/, "the template's own level unless the user chooses one");
+    assert.match(effort[0], /formType:\s*'select'/);
+    assert.match(effort[0], /enum: \['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'\]/,
+        "the levels the server's --reasoning-effort documents, plus the bottom of the ladder the model offers");
+    assert.match(effort[0], /none: 'None \(no thinking\)'/);
+    assert.match(effort[0], /Inkling 2/, "the description names the kind of model it matters for");
+    // A number whose resting value is the server's own (-1, no limit).
+    const budget = src.match(/id: 'runtimeReasoningBudget',[\s\S]*?\}\);/);
+    assert.ok(budget, "runtimeReasoningBudget must be a declared option");
+    assert.match(budget[0], /type:\s*'number'/);
+    assert.match(budget[0], /default:\s*-1/);
+    // The start handler reads both and forwards them in the startLocal payload next to reasoning.
+    assert.ok(src.indexOf("var reasoningEffort = readOption(wrapper, 'optionRuntimeReasoningEffort', 'default')") !== -1,
+        "the start handler must read the effort option");
+    assert.ok(src.indexOf("var reasoningBudget = readOption(wrapper, 'optionRuntimeReasoningBudget', '')") !== -1,
+        "the start handler must read the budget option raw, so a blank field stays blank");
+    assert.ok(src.indexOf("reasoning: reasoning,") !== -1 &&
+        src.indexOf("reasoningEffort: reasoningEffort,") !== -1 &&
+        src.indexOf("reasoningBudget: reasoningBudget,") !== -1,
+        "both values must travel in the startLocal payload");
+});
+
+test("'None' is the bottom of the effort ladder, and it turns thinking off instead of asking", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    // The three effort selects that exist (the review one has no options of its own) offer it.
+    for (const id of ["reasoningEffort", "reasoningEffort2", "glossaryReasoningEffort"]) {
+        const block = src.match(new RegExp("id: '" + id + "',[\\s\\S]*?\\}\\);"));
+        assert.ok(block, id + " must be a declared option");
+        assert.match(block[0], /enum: \['none', 'minimal', 'low', 'medium', 'high', 'max'\]/, id);
+        assert.match(block[0], /'none': 'None \(no thinking\)'/, id);
+        assert.match(block[0], /'None' is no thinking at all/, id + " must say what None does");
+    }
+    // A level of none under a reasoning format takes the disable path, never the ask.
+    assert.ok(src.indexOf('if (effort === "none") {\n            this._applyThinkingDisable(body, apiUrl, modelName);\n            return;\n        }') !== -1,
+        "the translation path must turn thinking off for a level of none");
+    assert.ok(src.indexOf('this._reasoningSettingsFor(llmToUse, endpointNumber).effort !== "none") return true;') !== -1,
+        "a level of none leaves reasoning inactive, like format none");
+    // The budget's own text says what 0 does now.
+    const budget = src.match(/id: 'runtimeReasoningBudget',[\s\S]*?\}\);/);
+    assert.match(budget[0], /0: no thinking at all/);
+    assert.match(budget[0], /barred from opening a thinking block/);
 });

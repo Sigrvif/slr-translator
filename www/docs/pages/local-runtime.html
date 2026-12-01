@@ -191,7 +191,13 @@ layers but makes every token slower, because the cache has to be read over the b
 <p>Three further <b>General settings</b> bound the memory the cache may use. They apply to every
 model the runtime serves, and group with the two settings above. <b>Local runtime prompt cache RAM
 (MiB)</b> caps the RAM the prompt cache may use (llama.cpp <code>--cache-ram</code>) and defaults
-to <b>4096</b>; <b>0</b> disables the prompt cache altogether. <b>Local runtime context
+to <b>4096</b>; <b>0</b> disables the prompt cache altogether. The checkbox beside it, <b>Local
+runtime prompt cache RAM: size it automatically</b> (off by default), lets the runtime choose the
+amount from the RAM that is left after the model loads (<code>--cache-ram auto</code>) instead:
+a quarter of the free RAM once an eighth of the system's RAM (at least 2&nbsp;GiB) is held back,
+at most 8192&nbsp;MiB, and off when less than 256&nbsp;MiB would remain. That suits a machine whose
+free RAM depends on the model, such as a large MoE model running from system RAM; the number is
+ignored while the box is ticked. <b>Local runtime context
 checkpoints</b> is the maximum number of checkpoints kept per slot
 (<code>--ctx-checkpoints</code>) and defaults to <b>16</b>; <b>0</b> means no minimum spacing
 between them. <b>Local runtime KV cache reuse chunk</b> is the minimum chunk size, in tokens, for
@@ -215,6 +221,13 @@ the total column includes that fixed buffer:</p>
 thing to lower on a card that cannot hold it.</p>
 
 <h2 id="backends">GPU backends and drop-in packs</h2>
+<p>The bundled engine is built from <b>Unsloth's llama.cpp releases</b> (the "mix" builds): the
+upstream engine plus that release's published improvements - the DSpark speculative drafters,
+the ultra-low-bit quant formats below IQ1_S that Unsloth-quantized model files use, and CUDA
+performance work. Every runtime version this app ships is cut from one such release, and the
+version's build number matches the upstream build it is based on. A base and its packs must
+always come from the <b>same</b> runtime version; never install a pack cut for a different
+one.</p>
 <p>The base download ships the <b>CPU</b> and <b>Vulkan</b> backends. A pack is installed on top
 of an existing install: extract it into the app folder, which adds the backend's libraries next
 to the runtime and registers it in <code>runtime/&lt;version&gt;/packs/</code>. The app picks the
@@ -236,18 +249,21 @@ console, so a start that ends on the "wrong" backend can be diagnosed from the l
 start that runs out of GPU memory while loading is retried once with fewer GPU layers (derived
 from what the failed load itself reported) and says so in the status line; any other failure is
 shown as a hard error that includes llama-server's own output, because silently dropping to the
-CPU would trade a fast runtime for an unusably slow one.</p>
+CPU would trade a fast runtime for an unusably slow one. One GPU failure is different: a
+backend that loads and lists the card but holds no kernels for it is recognised by the
+runtime, and <b>auto</b> starts on the next backend instead (the status note says which one
+was left out and why); an explicitly chosen backend still fails, with the same explanation.</p>
 
 <h3 id="cuda-pack">The CUDA pack (Windows, NVIDIA)</h3>
 <p><b>CUDA</b> is the fastest option on an NVIDIA card and is available as a separate download
 for Windows. It is <b>fully self-contained and offline</b>: the CUDA runtime libraries are inside
 the pack, so no CUDA Toolkit install is required - only a normal NVIDIA driver. It adds four
 files and one descriptor:</p>
-<pre><code>runtime/b10964/win-x64/ggml-cuda.dll
-runtime/b10964/win-x64/cublas64_12.dll
-runtime/b10964/win-x64/cublasLt64_12.dll
-runtime/b10964/win-x64/cudart64_12.dll
-runtime/b10964/packs/cuda.json</code></pre>
+<pre><code>runtime/<version>/win-x64/ggml-cuda.dll
+runtime/<version>/win-x64/cublas64_12.dll
+runtime/<version>/win-x64/cublasLt64_12.dll
+runtime/<version>/win-x64/cudart64_12.dll
+runtime/<version>/packs/cuda.json</code></pre>
 <p>Extract the archive into the SLR Translator folder - the app folder that holds
 <code>runtime/</code>, not <code>data/llama/models/</code> - so the files land beside the existing
 <code>runtime</code> folder. Restart the app, then set <b>Local runtime backend</b> to
@@ -256,102 +272,93 @@ is overwritten, and removing the pack is just deleting those five files. The dow
 300 MB and unpacks to roughly 1.1 GB, most of which is the CUDA kernels
 (<code>ggml-cuda.dll</code>) and NVIDIA's <code>cublasLt</code> library - there is nothing
 removable in there without rebuilding the runtime.</p>
-<p>It is built from the pinned llama.cpp release with
-<code>node dev/fetch-llama-runtime.js --tag b10964 --platform win --backend cuda --pack</code>,
-which downloads the backend build plus the separate CUDA runtime archive and keeps only the four
-libraries the backend actually links against.</p>
+<p>There are <b>two CUDA packs, one per card generation</b>, because no single build covers
+both:</p>
+<ul>
+<li><b>The CUDA pack</b> is for cards of the <b>GTX 16xx / RTX 20xx generation and newer</b>
+(compute capability 7.0 and up, through the RTX 50xx series). It carries compiled kernels for
+the common architectures of that range; a card of another architecture in the range is served
+by the driver translating the included PTX at the first start, which makes that start
+slower and needs an NVIDIA driver of the CUDA 12.8 generation or newer (570.65 or later on
+Windows, 570.26 or later on Linux).</li>
+<li><b>The CUDA legacy pack</b> is for the <b>GTX 750 / 860 / 9xx / 10xx series</b> and the
+Titan X / Titan Xp (compute capability 5.0 to 6.1). It carries compiled kernels for these
+cards. The engine's publisher ships them only as PTX for the driver to translate, and drivers
+of the CUDA 12.6 generation and older refuse that; SLR Translator therefore compiles them
+ahead of time, so this pack asks no more of the driver than the regular one does.</li>
+</ul>
+<p>Both packs use the same file names, so installing one replaces the other: pick by your
+card. <b>The regular pack cannot run on a GTX 10xx or 9xx card</b> - on one of those the
+server stops at once with <code>no kernel image is available for execution on the
+device</code>. A CUDA backend can also stop with <code>the provided PTX was compiled with an
+unsupported toolchain</code>: the kernels for the card are there only in the form the driver
+has to translate, and the installed NVIDIA driver is older than the compiler that wrote them.
+The runtime treats both the same way: with the backend set to <b>auto</b> it says what
+happened and starts on Vulkan instead; with <code>cuda</code> chosen explicitly the start
+fails and names the pack to install or the driver to update. Each pack is cut from the runtime
+version's release: the backend archive plus the separate CUDA runtime archive, keeping only
+the libraries the backend links against. The legacy pack's backend is that release's build
+with one change: its Maxwell and Pascal kernels are compiled from the PTX it ships and put in
+its place. The host code is untouched; the file is therefore no longer signed.</p>
 
 <h3 id="rocm-and-linux">CUDA on Linux, and ROCm</h3>
-<p><b>CUDA on Linux is available as a pack too.</b> Unlike the Windows pack it cannot be
-assembled from llama.cpp's release downloads - upstream publishes no Linux CUDA build - so it is
-built from the pinned source with the CUDA Toolkit and shipped as a drop-in pack. It is
-<b>fully self-contained and offline</b>: it carries the CUDA runtime libraries
-(<code>libcudart</code>, <code>libcublas</code>, <code>libcublasLt</code>), so no CUDA Toolkit
-installation is needed, only the normal NVIDIA driver (which provides <code>libcuda.so.1</code>).
-It adds:</p>
-<pre><code>runtime/b10964/linux-x64/libggml-cuda.so
-runtime/b10964/linux-x64/libcudart.so.12
-runtime/b10964/linux-x64/libcublas.so.12
-runtime/b10964/linux-x64/libcublasLt.so.12
-runtime/b10964/packs/cuda.json</code></pre>
-<p>It is compiled for sm_75 (GTX 16xx / RTX 20xx), sm_80 (A100), sm_86 (RTX 30xx), sm_89
-(RTX 40xx) and sm_90 (H100), with PTX for sm_90 included so that newer cards still work - they
-JIT-compile the kernels on first use, which costs some time on the first run. Install it the same
-way as the other packs, then set <b>Local runtime backend</b> to <code>auto</code> or
+<p><b>CUDA on Linux is available as a pack too.</b> Like the Windows pack it is cut from the
+runtime version's release downloads and is <b>fully self-contained and offline</b>: it carries
+the CUDA runtime libraries (<code>libcudart</code>, <code>libcublas</code>,
+<code>libcublasLt</code>), so no CUDA Toolkit installation is needed, only the normal NVIDIA
+driver (which provides <code>libcuda.so.1</code>). The same two packs exist as on Windows,
+split by card generation in exactly the same way: the regular pack for the GTX 16xx / RTX 20xx
+generation and newer, the legacy pack for the GTX 750 / 860 / 9xx / 10xx series.</p>
+<pre><code>runtime/<version>/linux-x64/libggml-cuda.so
+runtime/<version>/linux-x64/libcudart.so.12
+runtime/<version>/linux-x64/libcublas.so.12
+runtime/<version>/linux-x64/libcublasLt.so.12
+runtime/<version>/packs/cuda.json</code></pre>
+<p>It carries the same kernels as the Windows packs: compiled ones for the architectures of
+the GTX 16xx / RTX 20xx generation through the RTX 50xx series in the regular pack, compiled
+ones for the GTX 750 / 860 / 9xx / 10xx series in the legacy pack. Install it the same way as
+the other packs, then set <b>Local runtime backend</b> to <code>auto</code> or
 <code>cuda</code>.</p>
-<p>The <b>ROCm pack</b> adds llama.cpp's HIP backend for AMD Radeon RX 5000 series and newer, on
-both Windows and Linux. Unlike the CUDA pack it is <b>not self-contained</b>, and it is important
-to understand why: upstream ships only llama.cpp's own <code>ggml-hip</code> library, not the
-ROCm libraries it depends on (<code>hipblas</code>, <code>rocblas</code>, and on Linux
-<code>libamdhip64</code>). Those come from ROCm itself and cannot be redistributed with the app.
-So the ROCm pack is a <b>"bring your own ROCm"</b> pack: install ROCm first, then the pack gives
-you the backend.</p>
-<p><b>On Windows there are two ROCm packs, and you choose by operating system.</b> Both are
-built from the same llama.cpp source; they differ only in which ROCm generation they link
-against. The AMD <b>HIP SDK</b> is required either way, and it is a single offline installer
-(<code>AMD-Software-PRO-Edition-&lt;version&gt;-For-HIP.exe</code>), so a machine that never
-touches the internet can be set up from a copied file.</p>
+<p>The <b>ROCm packs</b> add the HIP backend for AMD Radeon RX 5000 series and newer, on
+both Windows and Linux. They come <b>one per graphics family</b> and you pick the one matching
+your GPU, because each archive carries exactly the kernels for that family:</p>
 <ul>
-<li><b>Windows 10:</b> use the <b>ROCm 6 pack</b>, which needs <b>HIP SDK 6.4.2</b>
-(<code>AMD-Software-PRO-Edition-25.Q3-Win10-Win11-For-HIP.exe</code>). This is the newest HIP
-SDK AMD ships for Windows 10, and it is the only one that can work there.</li>
-<li><b>Windows 11:</b> either pack works. The <b>ROCm 7 pack</b> needs HIP SDK 7.1.1 or 7.2;
-the <b>ROCm 6 pack</b> needs 6.4.2.</li>
+<li><b>gfx110X</b> - Radeon RX 7700 / 7800 / 7900 (RDNA3 dGPUs)</li>
+<li><b>gfx1150 / gfx1151</b> - RDNA3 / RDNA3.5 integrated GPUs (Ryzen 7000-9000 iGPU, Ryzen AI)</li>
+<li><b>gfx103X</b> - Radeon RX 6000 (RDNA2)</li>
+<li><b>gfx120X</b> - Radeon RX 9000 (RDNA4)</li>
+<li><b>gfx908 / gfx90a</b> - Vega 20 / CDNA1 accelerators</li>
 </ul>
-<p><b>Install only one.</b> Both packs use the same file names (<code>ggml-hip.dll</code> and
-<code>packs/rocm.json</code>), so extracting one over the other replaces it cleanly. Mixing them
-is not possible and not needed.</p>
-<p>Both packs are deliberately <b>not self-contained</b>: they bundle the HIP runtime and its
-compiler companion, but the BLAS libraries they need (<code>hipblas</code>,
-<code>rocblas</code>, <code>hipblaslt</code>) come from the HIP SDK's own <code>bin</code>
-folder, exactly as llama.cpp's own ROCm release builds work. The runtime files inside a pack are
-internally consistent, and mixing a pack with the other generation's SDK is what breaks, because
-the support libraries have to match the runtime. On Windows the SDK installer does not put its
-<code>bin</code> folder on the <code>PATH</code>, so even a default install is not found on its
-own - but there is usually nothing to configure: when the ROCm pack is installed yet no ROCm
-device is found, the runtime probes the standard install location
-(<code>C:\Program Files\AMD\ROCm\&lt;version&gt;\bin</code>) and, if a usable SDK lives there,
-uses it for the device probe and the server on its own, logging the folder it adopted. Point
-<b>Local runtime extra library folder</b> at the SDK's <code>bin</code> folder (or add it to
-the system <code>PATH</code> yourself and restart the app) only when the SDK lives somewhere
-nonstandard.</p>
-<p>Installing a ROCm pack without the matching SDK is harmless on <b>auto</b>: no ROCm device
-is reported, and the runtime stays on Vulkan or CPU. With <code>rocm</code> explicitly selected
-the start fails and names the reason - the pack reports no device, so the error lists what was
-detected instead - which is exactly the report needed to fix the SDK installation. For most AMD
-users <b>Vulkan remains the simpler choice</b>, since it is included and needs nothing
-installed.</p>
-<p><b>On Linux</b> you need ROCm 7.x (the pack links <code>libamdhip64.so.7</code>,
-<code>libhipblas.so.3</code> and <code>librocblas.so.5</code>). Most distributions package ROCm;
-prefer those if available. If yours does not, AMD publishes a <b>runfile installer</b> that works
-without a native package manager and installs fully offline once built
-(<code>github.com/ROCm/rocm-installer-runfile</code>). Only its <code>rocm</code> component is
-needed - the <code>amdgpu</code> kernel driver is already provided by your distribution's kernel
-in the normal case - and it can install to a custom folder, including one in your home directory:</p>
-<pre><code>bash rocm-installer.run deps=install target="$HOME/myrocm" gfx=&lt;your-arch&gt; rocm</code></pre>
-<p>Note that AMD's runfile installer lists Ubuntu, Debian, RHEL, Oracle, Rocky, Amazon Linux and
-SLES - <b>not Arch or EndeavourOS</b>. On those, use the distribution's own ROCm packages (they can
-be fetched once and installed offline with <code>pacman -U</code>), provided they are version 7.x.
-A ROCm newer or older than 7.x will not satisfy the pack's libraries.</p>
-<p>With ROCm installed system-wide there is nothing else to configure. With a custom folder, put
-that folder's <code>lib</code> directory in <b>Local runtime extra library folder</b> (for the
-example above, <code>/home/you/myrocm/lib</code>).</p>
-<p><b>Local runtime extra library folder</b> is prepended to <code>LD_LIBRARY_PATH</code> on
-Linux and <code>PATH</code> on Windows when llama-server is launched, so that folder's copy of a
-library wins over any system one. On Linux the distribution's ROCm packages are found without
-it: the folder matters there only for a custom install location (AMD's runfile installer accepts
-<code>target=&lt;directory&gt;</code>), where you point it at the install's <code>lib</code>
-subdirectory. On Windows it is the fallback for making the HIP SDK findable: the runtime probes
-the SDK's standard install location on its own (see the pack requirements above), so the field
-is only needed when the SDK lives somewhere else. A folder that does not exist is refused when you press
-<b>Start</b>, so a typo is reported at once instead of showing up later as "no GPU found". If the
-ROCm libraries cannot be loaded at all, no ROCm device is reported: on <b>auto</b> the runtime
-stays on Vulkan or CPU, and with <code>rocm</code> explicitly selected the start fails with the
-detection details - so installing the pack without ROCm is harmless on auto, just
-ineffective.</p>
+<p><b>Install at most one</b> ROCm pack: they share file names, so extracting a second one
+replaces the first, and two descriptors would fight over the same backend. If you are not sure
+which family your card is, check the GPU name in <b>Runtime Status</b> (the Vulkan device list
+names the card) or the pack archive names in the download.</p>
+<p>Unlike the older generation of these packs, they are <b>fully self-contained</b>: the HIP
+runtime and its BLAS libraries (<code>hipblas</code>, <code>rocblas</code>,
+<code>hipblaslt</code>) are inside the archive, so <b>no AMD HIP SDK or ROCm installation is
+needed</b> - only the normal display driver. Extract into the app folder like the CUDA pack,
+set <b>Local runtime backend</b> to <code>auto</code> or <code>rocm</code>, and restart. On
+<b>auto</b> a pack that cannot initialize (a driver too old for the bundled HIP runtime, say)
+is skipped and the runtime stays on Vulkan; with <code>rocm</code> explicitly selected the
+start fails and includes the device probe's own error output.</p>
+<p><b>Windows 10: the ROCm 6 packs.</b> AMD's HIP SDK 7.x, which the regular ROCm packs are
+built against, is Windows 11 only. For Windows 10 there is a <b>ROCm 6 pack</b> per graphics
+family, built against HIP SDK 6.4.2 - the last SDK line AMD ships for Windows 10. It is
+self-contained in the same way (nothing to install) and works on Windows 11 too, so either
+generation does there. Two things differ: it exists for <b>gfx103X, gfx110X, gfx1150, gfx1151
+and gfx120X</b> only, and its gfx103X pack covers the RX 6800 / 6900 (gfx1030) alone, because
+AMD's 6.4 libraries ship BLAS kernels for just those architectures. An RX 5000 card
+(gfx1010), an RX 6600 / 6700 (gfx1031 / gfx1032) and the MI100 / MI200 accelerators therefore
+have no ROCm option on Windows 10 and should use Vulkan. The ROCm 6 pack for a family and the
+regular pack for the same family register under the same name, so extracting one over the
+other replaces it cleanly - and you still install <b>only one</b>. If two ROCm packs are ever
+installed side by side, the runtime reports it in its log at start and names the ones it found.</p>
+<p><b>License notices.</b> The ROCm packs for Windows carry a <code>licenses</code> folder with
+the license notices of the third-party components they redistribute (the llama.cpp backend and
+AMD's ROCm libraries). Keep it with the pack.</p>
 <p>For most AMD users <b>Vulkan is still the simpler choice</b>: it is included, needs nothing
-installed, and is usually close enough. The ROCm pack exists for people who want the HIP backend
-specifically.</p>
+installed, and is usually close enough. The ROCm packs exist for people who want the HIP
+backend specifically.</p>
 
 <h3 id="linux-requirements">Linux system requirements</h3>
 <p>The app and the bundled CPU/Vulkan runtime need <b>glibc 2.34</b> or newer, which every current
@@ -450,10 +457,12 @@ start.</p>
 	<tr><th>File</th><th>What it is, and how the runtime detects it</th></tr>
 	<tr>
 		<td>DFlash / DSpark draft</td>
-		<td>Both declare <code>general.architecture = dflash</code>. The flavor is read from the
-		file's own keys: a DSpark draft sets <code>dflash.sample_from_anchor</code> and
-		<code>dflash.has_confidence_head</code>, while a DFlash draft has them false or absent.
-		When the keys are inconclusive the model name is used to corroborate the flavor.</td>
+		<td>Both declare <code>general.architecture = dflash</code>. The flavor is read the way
+		the engine reads it: a draft that holds a Markov head - a tensor named
+		<code>markov_w1.weight</code> - is a DSpark draft, any other is a DFlash draft. That holds
+		for both drafter layouts the engine runs, whichever metadata keys they carry. Only when a
+		file's tensor list cannot be read are its keys (<code>dflash.dspark.markov_rank</code>,
+		then the anchor and confidence flags), its release tags and its model name used instead.</td>
 	</tr>
 	<tr>
 		<td>MTP head, external file</td>
@@ -480,7 +489,11 @@ start.</p>
 </table>
 <p>Pairing is done from content, not file names. A DFlash/DSpark draft records the target
 layers it reads in <code>dflash.target_layers</code>, so it is paired with the model in the same
-folder whose layer count and embedding length match. An MTP head under its own
+folder whose layer count and embedding length match. For a <b>looped architecture</b> (a model
+whose GGUF declares <code>&lt;arch&gt;.loop.start/end/count</code>, such as
+<code>inkling2_loop</code>) those indices refer to the <b>unrolled</b> layer sequence - the loop
+runs its layers more than once, so the effective depth is larger than the block count - and the
+pairing measures the anchors against that unrolled depth, not the block count. An MTP head under its own
 <code>&lt;family&gt;-assistant</code> architecture is considered for models of that family
 whatever its embedding length (a head like that carries its own, smaller one); a head sharing
 the model's architecture must additionally have an <b>equal embedding length</b>. Among the
@@ -742,7 +755,12 @@ thinking/reasoning enabled. It has three values:</p>
 <ul>
 <li><b>Off (recommended)</b> - the shipped <b>default</b>. Every model starts without thinking,
 which is what a translation workload wants: the reasoning tokens are not part of the answer and
-only cost time.</li>
+only cost time. A model whose chat template is steered by an effort level rather than by an on/off
+switch (Inkling&nbsp;2 works that way) is turned off with its own "do not think" level, because the
+server's plain off switch does not reach such a template. A level is only a request to the model,
+so while thinking is off the model is also <b>barred from opening a thinking block at all</b>: the
+token its chat template uses to open one is banned for that request. Off holds even for a model
+that ignores the level.</li>
 <li><b>Auto</b> - the model's own chat template decides. For a thinking model that usually means
 thinking is <b>on</b> by default.</li>
 <li><b>On</b> - the server asks for thinking where the model supports it.</li>
@@ -750,7 +768,10 @@ thinking is <b>on</b> by default.</li>
 <p>The setting is a <b>default, not a lock</b>. A client that asks for nothing gets the server's
 configured default: with the shipped <b>off</b> setting that is the cheaper non-thinking
 behaviour, while <b>auto</b> and <b>on</b> leave a silent request at whatever the model or server
-would otherwise do. A silent request is always forwarded exactly as it was sent. A request that <b>asks</b> for reasoning gets it, <b>whichever client sent it</b>
+would otherwise do. A silent request is forwarded exactly as it was sent, with one exception: under
+<b>off</b>, a chat request to a model that is steered by an effort level gets that level added, since
+the server's own switch cannot tell such a template to stop. A request that <b>asks</b> for reasoning gets it,
+<b>whichever client sent it</b>
 (the app's own engine, zcode, kilocode, curl) and <b>whichever model it routed to</b>: the
 request path reads the request's intent and translates it into the channel the served model's
 own chat template actually reads. Asking counts as sending a <code>reasoning_effort</code>
@@ -759,13 +780,31 @@ value, a <code>thinking</code> object with <code>type: "enabled"</code>, a <code
 explicitly asks for <b>no</b> reasoning - <code>enable_thinking: false</code>,
 <code>reasoning_effort: "none"</code> or <code>thinking.type: "disabled"</code> - is never given
 any: the explicit refusal wins over everything, so a caller can never be given reasoning it
-tried to prevent.</p>
+tried to prevent. The refusal is put in the template's own terms as well: where the served
+model has a "do not think" level, it is sent alongside the switch (and in place of any effort
+level the same request may carry), together with the bar on
+opening a thinking block, which is what makes <b>off</b> mean off for a model that reads only the
+effort. The token is read from the model itself: the runtime has the server render one conversation
+twice, without and with the assistant's reasoning, and takes the marker in front of the reasoning
+text, when it is a single token and the plain rendering does not contain it. The runtime log names
+it ("thinking is opened with the token …"). Where it cannot be found, off remains the level alone.</p>
 <p><b>The effort level is the served model's own business.</b> Whether an effort level exists at
 all, and which values it accepts, is decided by the model's chat template, read from the loaded
-model itself - never guessed from its name or family. Where the model supports an effort level
-and accepts the value, the value is passed through. Where the model does not support one, the
-value is not sent, but reasoning is still requested. Where the template rejects a value
-outright, the request is retried once without it so an answer still arrives.</p>
+model itself - never guessed from its name or family. The server renders the template once per
+level and reports the list, and the runtime takes that list as the answer; the template's text is
+read only on a server build that prints no list. Where the model supports an effort level and
+accepts the value, the value is passed through. Where the model does not support one, the value
+is not sent, but reasoning is still requested. Where the template rejects a value outright, the
+request is retried once without it so an answer still arrives.</p>
+<p><b>A thinking-token budget becomes a level and a cap.</b> The OpenAI-compatible thinking object
+and Gemini's <code>thinkingConfig</code> express reasoning as a token budget, which the server
+does not read by itself. For the bundled runtime the budget is translated: it stands for the
+matching effort level (<code>minimal&nbsp;=&nbsp;256</code>, <code>low&nbsp;=&nbsp;1024</code>,
+<code>medium&nbsp;=&nbsp;4096</code>, <code>high&nbsp;=&nbsp;16384</code>,
+<code>max&nbsp;=&nbsp;65536</code> tokens - the same table the translation engine uses to turn a
+level into a budget), and that level is sent where the template has levels. The budget itself is
+passed on as <code>reasoning_budget_tokens</code>, so the server also ends the thinking block at
+that many tokens.</p>
 <p><b>An effort level is honoured differently depending on which server answers.</b> For the
 bundled runtime the tier is <b>checked</b>: the runtime reads the loaded model's own chat template,
 so it knows whether that model has an effort level at all and which values it accepts, and it
@@ -774,15 +813,37 @@ local server the tier is <b>forwarded, not checked</b>: the app sends the level 
 own field, as it always did, and whatever that server does with it is that server's decision. In
 both cases the level you pick is sent, or deliberately withheld - what differs is whether anything
 can verify it, not whether it matters.</p>
-<p><b>Two honest limits.</b> When a template's accepted effort values cannot be read from its
-text, one request may be retried without the effort level before an answer arrives - the retry
-is bounded to a single attempt and fires only on the template's own effort rejection, never on a
-request that sent no effort level. And multi-turn reasoning preservation - keeping the reasoning
-from earlier turns so a model can build on it - is <b>passed through</b>: a
+<p><b>Two honest limits.</b> The server's list names the levels it can tell apart, not every
+level a template takes: two levels that render alike are one entry (Inkling&nbsp;2 lists
+<code>max</code> for what its template also calls <code>xhigh</code>). A level outside the list
+is therefore sent and, if the template does not know it, the request is retried once without it -
+the retry is bounded to a single attempt and fires only on the template's own effort rejection,
+never on a request that sent no effort level. And multi-turn reasoning preservation - keeping the
+reasoning from earlier turns so a model can build on it - is <b>passed through</b>: a
 <code>preserve_thinking</code> key set in the engine's <code>chat_template_kwargs</code> option
 reaches the server exactly as sent, on a model whose chat template advertises the capability. What
 is not implemented is the app <b>deciding</b> to add that key on its own - the runtime only
 forwards what the request already carries.</p>
+<p><b>Local runtime reasoning effort</b> and <b>Local runtime reasoning budget (tokens)</b> are two
+more General settings for the same server, both resting on the server's own default:</p>
+<ul>
+<li><b>Effort</b> - the level given to a template that reads the effort when a request asks for
+thinking without naming one. <b>None (no thinking)</b> is the bottom of the ladder such a model
+offers (for Inkling&nbsp;2 it renders as "Thinking effort level: 0") and is enforced with the same
+bar as <b>Off</b>. The other levels apply while <b>Local runtime reasoning</b> is Auto or On; with
+Off, thinking is switched off instead, and a request that names a level overrides it. Leave it on
+<b>Default</b> unless the model's template lists levels: the server does not check this value
+against the template, and a template refuses a level it does not know.</li>
+<li><b>Budget</b> - a limit on the thinking, whatever asked for it. <code>-1</code> is no limit.
+<code>0</code> is <b>no thinking at all</b>: the thinking-start token is barred for every request,
+so not a single token goes to thinking; this is the setting for a model that still thinks after it
+was told not to. A positive number ends each thinking block after that many thinking tokens
+(llama.cpp's own <code>--reasoning-budget</code>). The bar needs the model's thinking-start token
+to be one token; where it is not, a budget of 0 falls back to llama.cpp's own "end the block the
+moment it opens", which a model that wants to think gets around by opening the next block - that
+is why the runtime does not use it when the token is known. Only the thinking is ever cut, never
+the translation text.</li>
+</ul>
 <p><b>The shared-port workflow is unchanged.</b> The bundled runtime's default loopback port is
 the same one LM Studio uses (<code>1234</code>); any other local server - Ollama, a hand-run
 <code>llama-server</code> - works when it is the one answering that address, so a client can be
@@ -796,7 +857,8 @@ treated as not the bundled runtime, which is the safe direction: the engine asks
 itself rather than silently dropping the ask. On such an endpoint the engine fills in that
 server's own reasoning field from the level you chose - for the reasoning-object and Gemini
 formats that means converting the level to that server's token budget - exactly as it did before
-this feature.</p>
+this feature. The template's "do not think" level is only ever added for the bundled runtime,
+where the server has listed it; another local server gets the plain switch, as before.</p>
 <p>This is the server-side counterpart to the engine's own <code>chat_template_kwargs</code>
 option documented with the <a href="#chat-template">chat template</a>: that option sends
 per-request values such as <code>enable_thinking</code> in the API body and needs no restart,

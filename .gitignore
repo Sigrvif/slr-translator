@@ -32,6 +32,7 @@ data/config.json
 data/profile/
 data/llama/models/
 data/llama/slots/
+data/llama/laststart.json
 www/php/cache/
 
 # local test artifacts — never released (unfinished Mosaic Remover project)

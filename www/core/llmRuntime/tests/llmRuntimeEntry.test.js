@@ -550,6 +550,31 @@ test("the KV limits and the per-model draft/fit values round-trip into a replay"
     });
 });
 
+// The option "size it automatically" is recorded as the word llama.cpp takes, so an
+// auto-start replay turns it back into the manager's cacheRamAuto and sends no number.
+test("an automatically sized prompt cache round-trips as 'auto' and comes back as cacheRamAuto", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "llmrt-cramauto-"));
+    writeTinyGguf(path.join(root, "data", "llama", "models", "tiny.gguf"), "qwen35", null, null);
+    await withEntry({ fullPath: MODULE_DIR, rootDir: root }, async (api) => {
+        await attemptStart(api, { modelId: "tiny.gguf", cacheRam: "auto", profiles: {} });
+        const recorded = api.readStartState().settings;
+        assert.strictEqual(recorded.cacheRam, "auto", "the recorded value must be the word llama.cpp takes");
+        const raw = JSON.parse(fs.readFileSync(path.join(root, "data", "llama", "laststart.json"), "utf8"));
+        assert.strictEqual(raw.settings.cacheRam, "auto");
+        const StartConfig = require(path.join(MODULE_DIR, "lib", "StartConfig.js"));
+        const replay = StartConfig.buildStartConfig({
+            opts: recorded,
+            entries: api.targetModels(),
+            modelsDir: path.join(root, "data", "llama", "models"),
+            fs: fs,
+            profiles: recorded.profiles,
+            associations: null
+        });
+        assert.strictEqual(replay.managerConfigPatch.cacheRamAuto, true);
+        assert.strictEqual("cacheRamMiB" in replay.managerConfigPatch, false, "no number is sent with auto");
+    });
+});
+
 test("startLocal refuses an expert count on a model that has no experts", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "llmrt-meta-dense-"));
     writeTinyGguf(path.join(root, "data", "llama", "models", "dense.gguf"), "qwen35", null, null);
@@ -911,4 +936,31 @@ test("an out-of-memory start is retried with fewer GPU layers; other failures st
     assert.match(src, /failureAdvice/, "a failed start must tell the user which setting to lower");
     assert.doesNotMatch(src, /retrying on CPU/,
         "the GPU->CPU fallback is retired: a hard error beats a silent, very slow CPU start");
+});
+
+// The effort default and the thinking budget are server-level options like reasoning, so a
+// non-resting choice must survive the record exactly the same way.
+test("the effort default and the thinking budget round-trip through laststart.json into a replay", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "llmrt-effort-"));
+    writeTinyGguf(path.join(root, "data", "llama", "models", "tiny.gguf"), "qwen35", null, null);
+    await withEntry({ fullPath: MODULE_DIR, rootDir: root }, async (api) => {
+        await attemptStart(api, { modelId: "tiny.gguf", reasoningEffort: "low", reasoningBudget: 0 });
+        const recorded = api.readStartState().settings;
+        assert.strictEqual(recorded.reasoningEffort, "low", "the start must record the effort default");
+        assert.strictEqual(recorded.reasoningBudget, 0, "the start must record the budget");
+        const raw = JSON.parse(fs.readFileSync(path.join(root, "data", "llama", "laststart.json"), "utf8"));
+        assert.strictEqual(raw.settings.reasoningEffort, "low");
+        assert.strictEqual(raw.settings.reasoningBudget, 0);
+        const StartConfig = require(path.join(MODULE_DIR, "lib", "StartConfig.js"));
+        const replay = StartConfig.buildStartConfig({
+            opts: recorded,
+            entries: api.targetModels(),
+            modelsDir: path.join(root, "data", "llama", "models"),
+            fs: fs,
+            profiles: recorded.profiles,
+            associations: null
+        });
+        assert.strictEqual(replay.managerConfigPatch.reasoningEffort, "low");
+        assert.strictEqual(replay.managerConfigPatch.reasoningBudget, 0);
+    });
 });

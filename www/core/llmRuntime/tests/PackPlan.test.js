@@ -189,3 +189,63 @@ test("the ROCm filter keeps amd_comgr, which amdhip64 links against", () => {
     assert.strictEqual(PackPlan.shouldKeep("amd_comgr.dll", "win-x64", "cuda"), false);
     assert.strictEqual(PackPlan.shouldKeep("cudart64_12.dll", "win-x64", "rocm"), false);
 });
+
+test("unsloth asset names use the app-<tag> pattern with per-gfx ROCm", () => {
+    // The mix releases name assets app-<full mix tag>-<os>-<profile>-x64.<ext>; ROCm carries
+    // the graphics family in the profile and CUDA is the portable (any-sm) profile.
+    assert.strictEqual(PackPlan.assetName("b12631-mix-acc0843", "win-x64", "cpu", "unsloth"),
+        "app-b12631-mix-acc0843-windows-x64-cpu.zip");
+    assert.strictEqual(PackPlan.assetName("b12631-mix-acc0843", "linux-x64", "vulkan", "unsloth"),
+        "app-b12631-mix-acc0843-linux-x64-vulkan.tar.gz");
+    assert.strictEqual(PackPlan.assetName("b12631-mix-acc0843", "win-x64", "cuda", "unsloth"),
+        "app-b12631-mix-acc0843-windows-x64-cuda12-portable.zip");
+    assert.strictEqual(PackPlan.assetName("b12631-mix-acc0843", "linux-x64", "rocm", "unsloth", "110X"),
+        "app-b12631-mix-acc0843-linux-x64-rocm-gfx110X.tar.gz");
+    // CUDA comes in two generations: the regular profile (kernels for sm 70 and newer) and
+    // "legacy", the PTX-only build for Maxwell and Pascal that a GTX 10xx needs. The legacy
+    // asset must stay selectable, and asking for a profile that does not exist must fail
+    // loudly instead of silently cutting the regular one.
+    assert.strictEqual(PackPlan.assetName("b12631-mix-acc0843", "win-x64", "cuda", "unsloth", undefined, "legacy"),
+        "app-b12631-mix-acc0843-windows-x64-cuda12-legacy.zip");
+    assert.strictEqual(PackPlan.assetName("b12631-mix-acc0843", "linux-x64", "cuda", "unsloth", undefined, "legacy"),
+        "app-b12631-mix-acc0843-linux-x64-cuda12-legacy.tar.gz");
+    assert.throws(() => PackPlan.assetName("b12631-mix-acc0843", "win-x64", "cuda", "unsloth", undefined, "nope"), /no "nope" profile/);
+    // The ggml remote keeps its own naming, and the default stays ggml so existing callers
+    // and fixtures are unchanged.
+    assert.strictEqual(PackPlan.assetName("b11429", "linux-x64", "cuda"),
+        "llama-b11429-bin-ubuntu-cuda-12.8-x64.tar.gz");
+});
+test("the unsloth builds' extra runtime libraries are kept", () => {
+    // libomp140.x86_64.dll is their spelling of the OpenMP runtime (upstream: libomp.dll);
+    // the ROCm archives' Windows spellings libhipblaslt / libtensilelite-host and the
+    // origami support library must ride a ROCm pack - but never a CUDA pack.
+    assert.strictEqual(PackPlan.shouldKeep("libomp140.x86_64.dll", "win-x64", null), true);
+    assert.strictEqual(PackPlan.shouldKeep("libhipblaslt.dll", "win-x64", "rocm"), true);
+    assert.strictEqual(PackPlan.shouldKeep("libtensilelite-host.dll", "win-x64", "rocm"), true);
+    assert.strictEqual(PackPlan.shouldKeep("origami.dll", "win-x64", "rocm"), true);
+    assert.strictEqual(PackPlan.shouldKeep("origami.dll", "win-x64", "cuda"), false);
+    // Linux sonames strip the lib prefix in the component name, so tensilelite needs its
+    // un-prefixed spelling there.
+    assert.strictEqual(PackPlan.shouldKeep("libhipblaslt.so.0", "linux-x64", "rocm"), true);
+    assert.strictEqual(PackPlan.shouldKeep("libtensilelite-host.so.0", "linux-x64", "rocm"), true);
+});
+test("remoteRepo resolves both remotes and defaults to ggml", () => {
+    assert.strictEqual(PackPlan.remoteRepo("ggml"), "ggml-org/llama.cpp");
+    assert.strictEqual(PackPlan.remoteRepo("unsloth"), "unslothai/llama.cpp");
+    assert.strictEqual(PackPlan.remoteRepo(null), "ggml-org/llama.cpp");
+    assert.throws(() => PackPlan.remoteRepo("prism"));
+});
+test("the manifest carries unsloth provenance without touching the app-read keys", () => {
+    const m = PackPlan.buildManifest({
+        tag: "b12631-mix-acc0843", commit: "8ce00e057d2b", platformKey: "win-x64",
+        backends: ["cpu", "vulkan"], hashes: { "a.dll": "ff" },
+        extra: { source: "unslothai/llama.cpp", upstreamTag: "b12631", pins: ["x#1 y"] }
+    });
+    assert.strictEqual(m.version, "b12631-mix-acc0843");
+    assert.strictEqual(m.commit, "8ce00e057d2b");
+    assert.strictEqual(m.source, "unslothai/llama.cpp");
+    assert.deepStrictEqual(m.platforms["win-x64"].files, { "a.dll": "ff" });
+    // A ggml manifest is byte-identical to before when no extra is passed.
+    const g = PackPlan.buildManifest({ tag: "b11429", commit: "d81235049384", platformKey: "win-x64", backends: ["cpu"], hashes: {} });
+    assert.deepStrictEqual(Object.keys(g), ["version", "commit", "platforms"]);
+});

@@ -37,7 +37,7 @@ function lib(name) { return require(nodePath.join(libDir, name)); }
 
 // Pinned deliberately - must match RUNTIME_VERSION in www/core/llmRuntime/llmRuntime.js.
 // Updating the runtime means shipping a new llama/<version>/ dir and bumping both.
-const RUNTIME_VERSION = "b12110";
+const RUNTIME_VERSION = "b12855-mix-86f7dbf";
 
 // Matches RuntimeManager.DEFAULT_CONFIG.port: a blank recorded port means the shipped
 // default, never "pick one".
@@ -55,6 +55,7 @@ const serverProcessModule = lib("ServerProcess.js");
 const ServerProcess = serverProcessModule.ServerProcess;
 const RuntimeManager = lib("RuntimeManager.js").RuntimeManager;
 const HipSdkLocator = lib("HipSdkLocator.js");
+const KernelImageFailure = lib("KernelImageFailure.js");
 
 function writeOut(s) {
     try { fs.writeSync(1, s + "\n"); } catch (err) { /* stdout closed (EPIPE): keep serving */ }
@@ -188,6 +189,9 @@ const manager = new RuntimeManager({
             platform: process.platform,
             arch: process.arch,
             fs: fs,
+            // Settles two installed packs claiming the same file by the bytes on disk
+            // (Payload.readPacks); must match the editor's binding in llmRuntime.js.
+            crypto: require("crypto"),
             dirName: runtimeDirName()
         });
     },
@@ -226,6 +230,12 @@ const manager = new RuntimeManager({
                 // The server's own log goes to stderr, so the launcher's stdout stays
                 // machine-readable while the load progress stays visible.
                 writeErr("[llama/" + stream + "] " + text);
+                // And on to the manager: it keeps the child's stderr tail, which is the only
+                // account of WHY a failed start died - a load that ran out of GPU memory, a
+                // backend with no kernels for the card - and the retries below read it.
+                if (opts && typeof opts.onLog === "function") {
+                    try { opts.onLog(stream, text); } catch (e) { /* logging is best effort */ }
+                }
             }
         });
     },
@@ -245,6 +255,7 @@ const manager = new RuntimeManager({
         modelsDir: nodePath.join(dataDirPath, "models"),
         slotSavePath: nodePath.join(dataDirPath, "slots"),
         cacheRamMiB: 4096,
+        cacheRamAuto: false,
         cacheReuseChunk: 256,
         ctxCheckpoints: 16
     }
@@ -520,6 +531,30 @@ async function startLocal(settings) {
         // strict, exactly like the editor's start: the user asked for that one backend, so the
         // failure is reported instead of silently starting on something else.
         const picked = cfg.backend === "cuda" || cfg.backend === "rocm" || cfg.backend === "vulkan";
+        // "No kernel image is available for execution on the device" or "the provided PTX was
+        // compiled with an unsupported toolchain": the installed GPU pack cannot run on this
+        // card (no kernels for it, or only ones this driver cannot translate). Going straight to
+        // the CPU would skip Vulkan, which needs no pack and works on the same card, so in
+        // automatic mode one retry leaves the unusable backend out and lets the usual order pick
+        // the next. An explicitly chosen backend stays strict; the error then says what to
+        // install or to update.
+        const failedBackend = manager.status.backend;
+        const failedTail = (err && err.stderrTail) || "";
+        if (KernelImageFailure.isUnusableOnThisMachine(failedTail)) {
+            const advice = KernelImageFailure.advice(failedBackend, manager.status.deviceName, failedTail);
+            if (picked || cfg.forceCpu) throw new Error(((err && err.message) || String(err)) + "\n" + advice);
+            if (failedBackend && failedBackend !== "cpu") {
+                writeErr("[llmRuntime] " + advice);
+                writeErr("[llmRuntime] retrying without the " + failedBackend + " backend.");
+                try {
+                    const state = await manager.start(cfg.tunedModels, { defaultId: cfg.targetId, skipBackend: failedBackend });
+                    signals.startDone();
+                    state.note = KernelImageFailure.problem(failedBackend, null, failedTail) + "; running on " + state.backend + ".";
+                    manager.setNote(state.note);
+                    return bindTarget(state);
+                } catch (err2) { err = err2; }
+            }
+        }
         if (!picked && !cfg.forceCpu && manager.status.backend && manager.status.backend !== "cpu") {
             writeErr("[llmRuntime] GPU backend failed (" + ((err && err.message) || err) + "); retrying on CPU.");
             const state = await manager.start(cfg.tunedModels, { forceCpu: true, defaultId: cfg.targetId });
