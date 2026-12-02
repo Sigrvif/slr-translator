@@ -38,3 +38,6 @@ www/php/cache/
 # local test artifacts — never released (unfinished Mosaic Remover project)
 www/addons/mosaicRemover/
 data/adp.txt
+
+# notes for the machine this tree sits on (see AGENTS.md, "Environment facts")
+AGENTS.local.md

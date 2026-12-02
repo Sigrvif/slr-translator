@@ -121,24 +121,50 @@ function walkFiles(dir) {
     return found;
 }
 
+// What a kept entry is: { target } for a symbolic link (the link's own text), { file } for
+// anything else. An extractor that cannot make symlinks leaves a tiny regular file holding the
+// link's target path in the link's place; such a stub is read as the link it stands for when
+// its whole text is the name of an existing, larger sibling.
+function entryKind(src) {
+    const st = fs.lstatSync(src);
+    if (st.isSymbolicLink()) return { target: fs.readlinkSync(src) };
+    if (st.isFile() && st.size > 0 && st.size <= 1024) {
+        let text = "";
+        try { text = fs.readFileSync(src, "utf8").trim(); } catch (err) { text = ""; }
+        if (text && !/[\r\n\0]/.test(text) && path.basename(text) === text) {
+            let bigger = false;
+            try { bigger = fs.statSync(path.join(path.dirname(src), text)).size > st.size; } catch (err) { bigger = false; }
+            if (bigger) return { target: text };
+        }
+    }
+    return { file: src };
+}
+
 // Copy a kept entry into the payload. Symlinked shared libraries (lib*.so -> lib*.so.0 ->
 // lib*.so.0.x.y) are recreated as symlinks so the SONAME the loader needs stays present; the
-// manifest hash is always taken from the resolved file contents. The executable bit is copied
-// from the source, because a payload cut on a filesystem (or via an extractor) that dropped it
-// would ship a llama-server the app cannot spawn.
+// manifest hash is always taken from the resolved file contents. Where a link cannot be made
+// (a filesystem or privilege that refuses: Windows without Developer Mode), the target's bytes
+// are put under the link's name instead - the loader finds the same bytes, only the link-ness
+// is lost. The executable bit is copied from the source, because a payload cut on a filesystem
+// (or via an extractor) that dropped it would ship a llama-server the app cannot spawn.
 function storeEntry(src, target, hashes) {
+    const kind = entryKind(src);
     const name = path.basename(src);
     const dst = path.join(target, name);
-    const mode = fs.statSync(src).mode & 0o777;
-    if (fs.lstatSync(src).isSymbolicLink()) {
-        fs.rmSync(dst, { force: true });
-        fs.symlinkSync(fs.readlinkSync(src), dst);
+    const content = kind.target ? path.resolve(path.dirname(src), kind.target) : src;
+    const mode = fs.statSync(content).mode & 0o777;
+    fs.rmSync(dst, { force: true });
+    if (kind.target) {
+        try {
+            fs.symlinkSync(kind.target, dst);
+        } catch (err) {
+            fs.copyFileSync(content, dst);
+        }
     } else {
-        fs.rmSync(dst, { force: true });
         fs.copyFileSync(src, dst);
         if (mode & 0o111) fs.chmodSync(dst, mode);
     }
-    hashes[name] = crypto.createHash("sha256").update(fs.readFileSync(src)).digest("hex");
+    hashes[name] = crypto.createHash("sha256").update(fs.readFileSync(content)).digest("hex");
 }
 
 // Download and extract every archive a backend needs into one directory. CUDA on Windows is
@@ -280,4 +306,9 @@ async function main() {
     fs.rmSync(tmp, { recursive: true, force: true });
 }
 
-main().catch((err) => { console.error(err); process.exit(1); });
+if (require.main === module) {
+    main().catch((err) => { console.error(err); process.exit(1); });
+}
+
+// Exported so the payload's file handling can be tested without downloading anything.
+module.exports = { storeEntry, entryKind };

@@ -374,6 +374,13 @@ entry({ name: "EnigmaNodeUnpacker", url: "https://github.com/", license: "MIT (c
     text: read("3rdParty/EnigmaNodeUnpacker/LICENSE") });
 entry({ name: "RPGMakerDecrypter CLI (RgssDecrypter/RPGMakerDecrypter-cli)", license: "MIT (c) 2016 Reisen Usagi",
     text: read("3rdParty/RgssDecrypter/LICENSE") });
+entry({ name: "7-Zip (3rdParty/7zip: the 7zzs / 7za.exe standalone console builds)", url: "https://www.7-zip.org/",
+    license: "GNU LGPL-2.1+ as main license; parts BSD-3-clause and BSD-2-clause. Copyright (c) 1999-2025 Igor Pavlov.",
+    text: read("3rdParty/7zip/License.txt") + "\n\n--- License of the Windows build (7za.exe, shipped as License-Windows.txt) ---\n\n" + read("3rdParty/7zip/License-Windows.txt"),
+    note: "The unmodified official standalone console builds the app runs for its own archives (project .slrproj files,\n" +
+          "log rotation, addon installation and export zips). The Linux build's RAR decoder carries the unRAR license\n" +
+          "restriction reproduced in the license text below: the code may not be used to develop a RAR-compatible\n" +
+          "archiver. The Windows 7za.exe contains no RAR-restricted code." });
 entry({ name: "TES-Patcher (modified; vendored openrgss library)", url: "https://github.com/Sinflower/TES-Patcher",
     license: "MIT (c) 2017 Sinflower (TES-Patcher); openrgss: MIT lineage (c) 2013 Howard Jeng et al.",
     note: "The openrgss RGSS runtime classes under 3rdParty/TES-Patcher/openrgss/ are not part of upstream TES-Patcher.\n" +

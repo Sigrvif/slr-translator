@@ -195,14 +195,26 @@ var watchWindowGeometry = function(thisWindow, configuration) {
 
 var installAddon = function(targetPath, callback) {
 	callback = callback || function(){};
-	var _7z = _7z||require('7zip-min');
 
 	return new Promise((resolve, reject) => {
-		_7z.cmd(['x', '-tzip', targetPath, '-o'+nw.App.manifest.localConfig.addons], err => {
-			console.log("Addon installed to "+nw.App.manifest.localConfig.addons+" : "+targetPath);
-			callback(targetPath)
-			resolve(targetPath)
-		});
+		// The app's 7-Zip (see common.get7zipBin; this bootstrap runs before common.js
+		// exists, so the resolution is inline here): the vendored current standalone
+		// build, the npm 7zip-bin copy as fallback.
+		var rootDir = nwPath.dirname(process.execPath);
+		var win = process.platform === "win32";
+		var exe = nwPath.join(rootDir, "3rdParty", "7zip", win ? "win-x64" : "linux-x64", win ? "7za.exe" : "7zzs");
+		if (!require("fs").existsSync(exe)) {
+			exe = nwPath.join(rootDir, "node_modules", "7zip-bin", win ? "win/x64" : "linux/x64", win ? "7za.exe" : "7za");
+		}
+		require("child_process").execFile(exe,
+			['x', '-tzip', targetPath, '-o'+nw.App.manifest.localConfig.addons, '-y'],
+			{ cwd: rootDir },
+			err => {
+				if (err) console.warn("Addon extraction failed:", err);
+				console.log("Addon installed to "+nw.App.manifest.localConfig.addons+" : "+targetPath);
+				callback(targetPath)
+				resolve(targetPath)
+			});
 	});
 }
 

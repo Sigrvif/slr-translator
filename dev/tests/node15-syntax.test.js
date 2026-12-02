@@ -5,15 +5,13 @@ const fs = require("fs");
 const path = require("path");
 const { findForeignSyntax } = require("../check-node15-syntax.js");
 
-// Resolve acorn explicitly so the focused tests pass from any cwd (the shared dev/ directory has
-// no node_modules above it). If this cannot resolve, the tests fail with a clear message rather
-// than silently skipping.
+// Resolve acorn explicitly so the focused tests pass from any cwd (dev/ has no node_modules of
+// its own). If this cannot resolve, the tests fail with a clear message rather than silently
+// skipping.
 function loadTestAcorn() {
     const candidates = [
         "acorn",
         path.resolve(__dirname, "..", "..", "node_modules", "acorn"),
-        "/workspaces/dev/SLR Translator Linux/node_modules/acorn",
-        "/workspaces/dev/SLR Translator/node_modules/acorn",
         path.resolve(process.cwd(), "node_modules", "acorn")
     ];
     const tried = [];

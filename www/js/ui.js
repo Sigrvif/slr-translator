@@ -30,8 +30,7 @@ win.on('close', async function() {
 	var willCompress = false;
 	try {
 		if (logger && typeof logger.compressLogs === 'function' && logger.file) {
-			require("7zip-bin");
-			willCompress = true;
+			if (require("fs").existsSync(common.get7zipBin())) willCompress = true;
 		}
 	} catch (e) {}
 

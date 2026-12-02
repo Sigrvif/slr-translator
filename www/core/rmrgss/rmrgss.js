@@ -1634,14 +1634,18 @@ thisAddon.exportAsZip = async function(targetPath, transData, options) {
 
 	await this.exportToFolderThread(tmpDir, transData, options);
 	await ui.log("Zipping temporary data");
-	var _7z = require('7zip-min');
 
 	return new Promise((resolve, reject) => {
-		_7z.cmd(['a', '-tzip', targetPath, tmpDir + nwPath.sep + "*"], err => {
-			// done
-			console.log("process done");
-			resolve(targetPath);
-		});	
+		common.aSpawn(common.get7zipBin(), ['a', '-tzip', targetPath, tmpDir + nwPath.sep + "*"], {
+			onDone: function (result, code) {
+				if (code !== 0) reject(new Error("7z exited with code " + code));
+				else {
+					// done
+					console.log("process done");
+					resolve(targetPath);
+				}
+			},
+		});
 	})
 
 }

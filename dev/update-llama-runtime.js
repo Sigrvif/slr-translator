@@ -5,7 +5,10 @@
 // Usage: node dev/update-llama-runtime.js [--tag <tag>] [--remote ggml|unsloth] [--no-packs]
 //          [--keep-old] [--packs-only] [--backends cuda,rocm] [--packs <part of a label | label=>]
 //          [--verify-only] [--allow-commit-mismatch] [--allow-uncompiled-legacy]
-//          [--ptxas <path>] [--cuobjdump <path>] [--root <devpod root>]
+//          [--ptxas <path>] [--cuobjdump <path>] [--root <workspace root>]
+//
+// Explained in detail, with what the machine needs and what stays a human decision:
+// dev/docs/runtime-update.md.
 //
 // Remotes: unsloth (the default) cuts payloads from unslothai/llama.cpp "mix" releases - the
 // upstream engine plus that release's published pins (Inkling DSpark drafter, ultra quants,
@@ -18,6 +21,14 @@
 //   <root>/SLR Translator          <- Windows app copy (gets runtime/<tag>/win-x64)
 //   <root>/SLR Translator Linux    <- Linux app copy   (gets runtime/<tag>/linux-x64)
 //   <root>/Optional Runtime Packs  <- pack archives land here
+//   <root>/bin/cuda-tools          <- optional: NVIDIA's ptxas/cuobjdump in bin/, compiled kernels in cache/
+//
+// It runs on Linux and on Windows: the verification runs the binaries of the host's own
+// operating system and reads the other payload's as strings. Both app copies have to be
+// present. On Windows, Python is invoked as "python" (SLR_PYTHON overrides), and the Linux
+// payload is cut without executable bits because the filesystem cannot store them - the
+// verification says so when it sees it, and the Linux release archive must be packed from a
+// payload that was cut, or repaired, on Linux.
 //
 // What it does per run:
 //   1. base payload per app copy via dev/fetch-llama-runtime.js (CPU + Vulkan + manifest),
@@ -153,9 +164,21 @@ function run(cmd, args, opts) {
     childProcess.execFileSync(cmd, args, Object.assign({ stdio: "inherit" }, opts));
 }
 
+// Where 7zip-bin keeps its 7za for a platform - the layout its own index.js resolves ("win32"
+// is the folder "win" there, and the file is 7za.exe).
+function bundledSevenZip(nodeModules, platform, arch) {
+    const folder = platform === "win32" ? "win" : platform === "darwin" ? "mac" : "linux";
+    return path.join(nodeModules, "7zip-bin", folder, arch, platform === "win32" ? "7za.exe" : "7za");
+}
+
 function sevenZip() {
     if (process.env.SLR_7ZA) return process.env.SLR_7ZA;
-    const bundled = path.join(__dirname, "..", "node_modules", "7zip-bin", process.platform, "x64", "7za");
+    // the app's own current standalone build (this app copy — 3rdParty/7zip lives inside the
+    // app tree, unlike the workspace-level bin/cuda-tools), then the npm 7zip-bin copy, then the PATH
+    const vendored = path.join(__dirname, "..", "3rdParty", "7zip",
+        process.platform === "win32" ? path.join("win-x64", "7za.exe") : path.join("linux-x64", "7zzs"));
+    if (fs.existsSync(vendored)) return vendored;
+    const bundled = bundledSevenZip(path.join(__dirname, "..", "node_modules"), process.platform, process.arch);
     return fs.existsSync(bundled) ? bundled : "7za";
 }
 
@@ -164,7 +187,7 @@ function appCopies(root) {
     const linux = path.join(root, "SLR Translator Linux");
     for (const dir of [win, linux]) {
         if (!fs.existsSync(path.join(dir, "package.json"))) {
-            throw new Error(`Expected an app copy at ${dir} (pass --root <devpod root> otherwise)`);
+            throw new Error(`Expected an app copy at ${dir} (pass --root <workspace root> otherwise)`);
         }
     }
     return { win, linux };
@@ -282,13 +305,13 @@ async function main() {
     if (!verifyOnly && !keepOld && !packsOnly) pruneOld(copies, tag);
 
     console.log(`\n[update] done: ${tag}${version ? ` (= ${version})` : ""}`);
-    console.log("[update] remaining manual steps:");
+    console.log("[update] remaining manual steps (dev/docs/runtime-update.md, \"Every bump\"):");
     console.log("[update]   - review the release notes between the old and new build, run the app once,");
     console.log("[update]     and ship both app copies plus the new pack archives.");
-    console.log("[update]   - the ROCm 6 pack (Windows 10, HIP SDK 6.4.2) is a CUSTOM build - upstream");
-    console.log("[update]     publishes no HIP-6 Windows assets, so this script cannot cut it. If Windows 10");
-    console.log("[update]     ROCm support is kept, run dev/build-rocm6-pack.ps1 -Tag " + tag + " on the Windows");
-    console.log("[update]     build box (recipe: old sources/rocm6-pack-build/REPORT.md).");
+    console.log("[update]   - the ROCm 6 packs (Windows 10, HIP SDK 6.4.2) are a custom build - upstream");
+    console.log("[update]     publishes no HIP-6 Windows assets, so this script cannot cut them. For Windows 10");
+    console.log("[update]     ROCm support, run dev/build-rocm6-pack.ps1 -Tag " + tag + " on a Windows machine");
+    console.log("[update]     that has HIP SDK 6.4.2.");
 }
 
 // --- packs ---------------------------------------------------------------------------------
@@ -362,15 +385,67 @@ function buildPackInto(staging, fetchScript, spec, ctx) {
     run(sevenZip(), ["a", "-t7z", `-mmt=on`, archive].concat(archiveItems), { cwd: staging });
 }
 
+// The folder where the project keeps its CUDA tooling when it keeps any: <root>/bin/cuda-tools,
+// with NVIDIA's tools in bin/ and the kernels compiled ahead of time in cache/. Nothing needs
+// it to exist - see cudaTool for the order of lookup.
+function cudaToolsDir() {
+    return path.join(path.resolve(arg("root", path.join(__dirname, "..", ".."))), "bin", "cuda-tools");
+}
+
+// The first executable `name` on the PATH, with the platform's executable extensions; null
+// when there is none. `env` is process.env unless a test hands in its own.
+function findOnPath(name, env) {
+    const e = env || process.env;
+    const extensions = process.platform === "win32" ? (e.PATHEXT || ".EXE").split(";") : [""];
+    for (const dir of (e.PATH || "").split(path.delimiter)) {
+        if (!dir) continue;
+        for (const extension of extensions) {
+            const candidate = path.join(dir, name + extension);
+            try {
+                if (fs.statSync(candidate).isFile()) return candidate;
+            } catch (err) { /* not in this directory */ }
+        }
+    }
+    return null;
+}
+
+// An executable's file name on a platform: Windows needs the extension.
+function executableName(name, platform) {
+    const p = platform || process.platform;
+    return p === "win32" ? name + ".exe" : name;
+}
+
 // NVIDIA's tools for compiling kernels ahead of time: an explicit path, then the environment
-// (SLR_PTXAS / SLR_CUOBJDUMP), then <devpod root>/bin/cuda-tools/bin, where they are kept
-// (a micromamba environment with the nvidia/label/cuda-12.8.1 packages cuda-nvcc-tools and
-// cuda-cuobjdump - the recipe is in AGENTS.md). Null when the tool is not there.
+// (SLR_PTXAS / SLR_CUOBJDUMP), then bin/cuda-tools/bin in the workspace root, where the
+// project keeps them when it does, then the PATH. Any CUDA 12.x toolkit's tools do as long as
+// they still compile for sm_50 and sm_61 (dev/docs/runtime-update.md). Null when not found.
 function cudaTool(name) {
     const explicit = arg(name) || process.env["SLR_" + name.toUpperCase()];
     if (explicit) return fs.existsSync(explicit) ? explicit : null;
-    const kept = path.join(path.resolve(arg("root", path.join(__dirname, "..", ".."))), "bin", "cuda-tools", "bin", name);
-    return fs.existsSync(kept) ? kept : null;
+    const kept = path.join(cudaToolsDir(), "bin", executableName(name));
+    if (fs.existsSync(kept)) return kept;
+    return findOnPath(name);
+}
+
+// The Python that runs dev/cuda-precompile.py and dev/cuda-archs.py: SLR_PYTHON, else the name
+// the host's Python answers to ("python3" does not exist on Windows). `env` and `platform` are
+// this host's unless a test hands in its own.
+function python(env, platform) {
+    const e = env || process.env;
+    return e.SLR_PYTHON || ((platform || process.platform) === "win32" ? "python" : "python3");
+}
+
+// Where the kernels compiled ahead of time are kept, keyed by their PTX and compiler, so that a
+// later run skips the compiling. Created when needed; null when it cannot be, in which case the
+// run compiles without a cache.
+function kernelCache() {
+    const dir = path.join(cudaToolsDir(), "cache");
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        return dir;
+    } catch (err) {
+        return null;
+    }
 }
 
 // The kernels Unsloth ships for Maxwell and Pascal are PTX only, to be translated by the
@@ -392,24 +467,28 @@ function precompileLegacyPack(spec, stagingTagDir, descriptor, descriptorFile, c
         throw new Error(
             `${label}: NVIDIA's ptxas was not found, so the kernels for the GTX 9xx/10xx cannot be compiled ahead of time. ` +
             `As Unsloth ships them they are PTX that no driver of the CUDA 12.6 generation or older can translate. ` +
-            `Install the tools (see AGENTS.md, "CUDA compiler tools") or pass --ptxas <path>; ` +
+            `Install the tools (see dev/docs/runtime-update.md, "What it needs") or pass --ptxas <path>; ` +
             `pass --allow-uncompiled-legacy only to cut the pack exactly as it ships.`);
     }
     const done = backend + ".compiled";
-    const cache = path.join(path.dirname(ptxas), "..", "cache");
+    const cache = kernelCache();
     const args = ["-I", path.join(__dirname, "cuda-precompile.py"), backend,
-        "--ptxas", ptxas, "--arch", "61", "--arch", "50", "--out", done, "--cache", cache];
+        "--ptxas", ptxas, "--arch", "61", "--arch", "50", "--out", done];
+    if (cache) args.push("--cache", cache);
     const cuobjdump = cudaTool("cuobjdump");
     if (cuobjdump) args.push("--cuobjdump", cuobjdump);
-    log(label, `compiling the Maxwell and Pascal kernels ahead of time (${path.basename(path.dirname(path.dirname(ptxas)))}/bin/ptxas)`);
-    const shown = childProcess.spawnSync(process.env.SLR_PYTHON || "python3", args, { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
+    const version = childProcess.spawnSync(ptxas, ["--version"], { encoding: "utf8" });
+    const release = /release (\d+\.\d+)/.exec((version && version.stdout) || "");
+    log(label, `compiling the Maxwell and Pascal kernels ahead of time with ptxas ${release ? release[1] + " from " : ""}${ptxas}` +
+        (cache ? ` (cache: ${cache})` : ""));
+    const shown = childProcess.spawnSync(python(), args, { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
     if (shown.status !== 0) throw new Error(`${label}: compiling the kernels ahead of time failed (exit ${shown.status})`);
     for (const line of shown.stdout.split("\n").filter((l) => l.trim() && !l.startsWith("wrote "))) log(label, line.trim());
     fs.rmSync(backend);
     fs.renameSync(done, backend);
 
     // Read the result the way the verification of a cut does: by what the binary holds.
-    const listed = childProcess.spawnSync(process.env.SLR_PYTHON || "python3",
+    const listed = childProcess.spawnSync(python(),
         ["-I", path.join(__dirname, "cuda-archs.py"), backend], { encoding: "utf8" });
     if (listed.status !== 0) throw new Error(`${label}: the compiled backend cannot be read: ${listed.stderr}`);
     const text = listed.stdout;
@@ -588,11 +667,49 @@ function bumpVersions(copies, tag) {
     }
 }
 
+// The payload platform whose binaries this host can run: that of its own operating system. Null
+// where that is neither. `platform` is process.platform unless a test hands in another one.
+function hostPlatformKey(platform) {
+    const p = platform || process.platform;
+    return p === "win32" ? "win-x64" : p === "linux" ? "linux-x64" : null;
+}
+
+// The server binary of a payload platform, and the library its option names live in - the one
+// that is read as strings where the payload cannot run.
+function serverBinary(platformKey) {
+    return platformKey === "win-x64" ? "llama-server.exe" : "llama-server";
+}
+function commonLibrary(platformKey) {
+    return platformKey === "win-x64" ? "llama-common.dll" : "libllama-common.so";
+}
+
+// The common library of an installed payload, as a file to read. On Linux the unversioned name
+// is a link to the versioned file; the file itself is preferred, so that a payload cut where
+// links could not be made reads the same. Null when there is none.
+function commonLibraryFile(dir, platformKey) {
+    if (platformKey === "win-x64") {
+        const dll = path.join(dir, commonLibrary(platformKey));
+        return fs.existsSync(dll) ? dll : null;
+    }
+    let names;
+    try {
+        names = fs.readdirSync(dir).filter((n) => /^libllama-common\.so(\.\d+)*$/.test(n));
+    } catch (err) {
+        return null;
+    }
+    // The most versioned name is the file; the others are links to it.
+    names.sort((a, b) => b.length - a.length);
+    return names.length ? path.join(dir, names[0]) : null;
+}
+
 // Run llama-server in the payload dir and capture stdout+stderr: the version banner and the
-// device list print on stderr, the help on stdout, so callers must not pick one channel.
-function captureRun(dir, args) {
-    const res = childProcess.spawnSync("./llama-server", args,
-        { cwd: dir, env: Object.assign({}, process.env, { LD_LIBRARY_PATH: dir }), encoding: "utf8" });
+// device list print on stderr, the help on stdout, so callers must not pick one channel. Only
+// ever called for the host's own payload platform (hostPlatformKey).
+function captureRun(dir, args, platformKey) {
+    const env = Object.assign({}, process.env);
+    if (platformKey !== "win-x64") env.LD_LIBRARY_PATH = dir; // a Windows payload's DLLs sit beside its exe
+    const res = childProcess.spawnSync(path.join(dir, serverBinary(platformKey)), args,
+        { cwd: dir, env, encoding: "utf8" });
     return (res.stdout || "") + (res.stderr || "");
 }
 
@@ -628,8 +745,11 @@ async function verify(copies, tag, packsOnly, remote, release) {
         }
         if (served) log("verify", `release ${tag} currently serves build ${served}`);
     }
-    for (const [platformKey, appRoot, runnable] of [["win-x64", copies.win, false], ["linux-x64", copies.linux, true]]) {
+    // The payload of the host's own operating system is run; the other one is read as strings.
+    const host = hostPlatformKey();
+    for (const [platformKey, appRoot] of [["win-x64", copies.win], ["linux-x64", copies.linux]]) {
         if (packsOnly) continue;
+        const runnable = platformKey === host;
         const dir = path.join(appRoot, "runtime", tag, platformKey);
         const manifest = JSON.parse(fs.readFileSync(path.join(appRoot, "runtime", tag, "manifest.json"), "utf8"));
         const files = manifest.platforms[platformKey].files;
@@ -650,14 +770,16 @@ async function verify(copies, tag, packsOnly, remote, release) {
         // Flag drift: a renamed/removed flag kills every start at argv parse.
         const missing = [];
         if (runnable) {
-            const help = captureRun(dir, ["--help"]);
+            const help = captureRun(dir, ["--help"], platformKey);
             // The help lists aliases mid-line ("-lv, --verbosity, --log-verbosity N"), so a
             // plain substring is the honest test: a renamed or removed flag disappears
             // entirely, which is exactly what this check exists to catch.
             for (const f of MODEL_ARGS_FLAGS) if (!help.includes(f)) missing.push(f);
         } else {
-            // The Windows binaries cannot run here; the flag names live in llama-common.dll.
-            const lib = fs.readFileSync(path.join(dir, "llama-common.dll"));
+            // This payload cannot run here; its option names live in its common library, as strings.
+            const libFile = commonLibraryFile(dir, platformKey);
+            if (!libFile) throw new Error(`${platformKey}: ${commonLibrary(platformKey)} not found in ${dir}`);
+            const lib = fs.readFileSync(libFile);
             for (const f of MODEL_ARGS_FLAGS) if (lib.indexOf(Buffer.from(f.replace(/^-+/, ""), "ascii")) === -1) missing.push(f);
         }
         if (missing.length) {
@@ -666,16 +788,24 @@ async function verify(copies, tag, packsOnly, remote, release) {
         log(platformKey, `all ${MODEL_ARGS_FLAGS.length} ModelArgs flags known to the new build`);
 
         if (runnable) {
-            const version = captureRun(dir, ["--version"]);
+            const version = captureRun(dir, ["--version"], platformKey);
             // A mix tag (bNNNNN-mix-<sha>) never appears verbatim in the banner; the build
             // number it is cut from does, on both remotes.
             const buildNo = (tag.match(/^b(\d+)/) || [])[1];
             if (!buildNo || !version.includes(buildNo)) throw new Error(`${platformKey}: --version does not report build ${buildNo}: ${version.trim()}`);
-            const devices = captureRun(dir, ["--list-devices"]);
+            const devices = captureRun(dir, ["--list-devices"], platformKey);
             if (!/^.+:\s+.+\(\d+ MiB, \d+ MiB free\)/m.test(devices.replace("Available devices:\n", ""))) {
                 throw new Error(`${platformKey}: --list-devices output no longer matches the Backend parser:\n${devices}`);
             }
             log(platformKey, `--version ok (${version.split("\n")[0].trim()}), --list-devices format ok`);
+        } else if (platformKey === "linux-x64") {
+            // A filesystem that cannot store the executable bit (Windows) leaves the Linux payload's
+            // programs unrunnable. Nothing can be done about it here, so it is said loudly instead.
+            if (!(fs.statSync(path.join(dir, serverBinary(platformKey))).mode & 0o111)) {
+                log(platformKey, "WARNING: llama-server carries no executable bit - this payload was cut on a host that cannot " +
+                    "store it. Restore the bits on Linux before packing the Linux release archive: re-run the updater there, " +
+                    "or extract the release's linux tarball over this folder with tar.");
+            }
         }
     }
 }
@@ -697,5 +827,9 @@ if (require.main === module) {
 }
 
 // Exported so tooling can regenerate or verify a pack's INSTALL.txt (the archive patching
-// step) without running the whole updater.
-module.exports = { installText };
+// step) without running the whole updater, and so the host-dependent lookups can be tested.
+module.exports = {
+    installText, MODEL_ARGS_FLAGS,
+    hostPlatformKey, serverBinary, commonLibrary, commonLibraryFile, executableName, python, bundledSevenZip,
+    cudaTool, cudaToolsDir, findOnPath, kernelCache, sevenZip,
+};

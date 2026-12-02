@@ -378,32 +378,21 @@ Logger.prototype.flushLogs = async function () {
 };
 
 // Runs 7z to add `srcPath` into `archivePath` while reporting percent progress.
-// Spawns the bundled 7za binary directly (with -bsp1) so we can parse the percent
-// output it streams to stdout/stderr. Falls back to 7zip-min's cmd() (no progress)
-// when the binary cannot be spawned. Resolves to true on success, false otherwise.
-Logger.prototype._run7zWithProgress = function (archivePath, srcPath, onPercent, _7zFallback) {
+// Spawns the app's 7-Zip binary directly (with -bsp1) so we can parse the percent
+// output it streams to stdout/stderr. Resolves to true on success (exit 0), false
+// when the binary cannot be run or the archive failed.
+Logger.prototype._run7zWithProgress = function (archivePath, srcPath, onPercent) {
 	return new Promise(function (resolve) {
 		var path7za;
-		try { path7za = require("7zip-bin").path7za; } catch (e) {}
+		try { path7za = common.get7zipBin(); } catch (e) {}
 
-		var fallback = function () {
-			if (_7zFallback && _7zFallback.cmd) {
-				_7zFallback.cmd(["a", "-t7z", "-mx=5", archivePath, srcPath], function (err) {
-					if (onPercent) { try { onPercent(100); } catch (e2) {} }
-					resolve(!err);
-				});
-			} else {
-				resolve(false);
-			}
-		};
-
-		if (!path7za) { fallback(); return; }
+		if (!path7za) { resolve(false); return; }
 
 		var child;
 		try {
 			child = require("child_process").spawn(path7za, ["a", "-t7z", "-mx=5", "-bsp1", "-y", archivePath, srcPath], { windowsHide: true });
 		} catch (e) {
-			fallback();
+			resolve(false);
 			return;
 		}
 
@@ -429,7 +418,7 @@ Logger.prototype._run7zWithProgress = function (archivePath, srcPath, onPercent,
 
 		child.stdout.on("data", scan);
 		child.stderr.on("data", scan);
-		child.on("error", function () { fallback(); });
+		child.on("error", function () { resolve(false); });
 		child.on("exit", function (code) {
 			// Small files finish without emitting any percent line; jump to 100.
 			if (onPercent && (!sawPercent || lastPercent < 100)) {
@@ -440,7 +429,7 @@ Logger.prototype._run7zWithProgress = function (archivePath, srcPath, onPercent,
 	});
 };
 
-Logger.prototype._compressLogFile = async function (file, _7z, keepTotal, onProgress) {
+Logger.prototype._compressLogFile = async function (file, keepTotal, onProgress) {
 	var backups = keepTotal - 1;
 	if (backups < 0) backups = 0;
 
@@ -482,7 +471,7 @@ Logger.prototype._compressLogFile = async function (file, _7z, keepTotal, onProg
 		var src = backupSources[s];
 		var label = nwPath.basename(src);
 		report(label, 0);
-		var ok = await that._run7zWithProgress(src + ".7z", src, function (p) { report(label, p); }, _7z);
+		var ok = await that._run7zWithProgress(src + ".7z", src, function (p) { report(label, p); });
 		if (ok) {
 			try { fs.unlinkSync(src); } catch (e) {}
 		}
@@ -507,7 +496,7 @@ Logger.prototype._compressLogFile = async function (file, _7z, keepTotal, onProg
 	if (currentSource) {
 		var label = nwPath.basename(file);
 		report(label, 0);
-		var ok = await that._run7zWithProgress(file + ".7z", file, function (p) { report(label, p); }, _7z);
+		var ok = await that._run7zWithProgress(file + ".7z", file, function (p) { report(label, p); });
 		if (ok) {
 			try { fs.unlinkSync(file); } catch (e) {}
 		}
@@ -519,8 +508,9 @@ Logger.prototype.compressLogs = async function (onProgress) {
 	var file = this.file;
 	if (!file) return;
 
-	var _7z;
-	try { _7z = require("7zip-min"); } catch (e) { return; }
+	var path7za;
+	try { path7za = common.get7zipBin(); } catch (e) { return; }
+	if (!require("fs").existsSync(path7za)) return;
 
 	var keepTotal = this.getConfig("keepSessions") || 3;
 	if (keepTotal < 1) keepTotal = 1;
@@ -556,7 +546,7 @@ Logger.prototype.compressLogs = async function (onProgress) {
 		var base = bases[b];
 		var baseIndex = basesDone;
 		try {
-			await that._compressLogFile(base, _7z, keepTotal, function (info) {
+			await that._compressLogFile(base, keepTotal, function (info) {
 				if (!onProgress) return;
 				// Map this base's internal (done/total, percent) into an overall
 				// percentage across all log bases so the UI shows one smooth bar.

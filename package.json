@@ -3,7 +3,7 @@
     "description": "SLR, RPGM translation tool.",
     "main": "main.js",
     "homepage": "",
-    "version": "3.085",
+    "version": "3.086",
     "author": "Shisaye",
     "license": "GPL-3.0-or-later",
     "chromium-args": "--mixed-context --enable-spell-checking --disable-web-security --disable-features=nw2 --memory-pressure-off --force-dark-mode --user-data-dir=./data/profile",
@@ -15,7 +15,6 @@
     "inject_js_start": "www/js/preload.js",
     "dependencies": {
         "@alenaksu/json-viewer": "^0.2.0",
-        "7zip-min": "^1.1.1",
         "acorn": "^8.1.1",
         "acorn-loose": "^8.1.0",
         "async-lz-string": "^1.0.3",

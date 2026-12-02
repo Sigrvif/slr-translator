@@ -6,11 +6,13 @@ APP="$(cd "$DIR/../.." && pwd)"
 # Fixtures are NEVER committed: they are extracted from your own local test
 # games. Point the two vars below (or the matching env vars) at copies you
 # own; the rawview tests skip cleanly while the fixtures are absent.
-SLRPROJ="${SLRTEST_SLRPROJ:-/workspaces/dev/Test Game/Unpacked VXAce/Ace Test.slrproj}"
+SLRPROJ="${SLRTEST_SLRPROJ:-}"
 MVDIR="${SLRTEST_MVDIR:-}"
 [ -f "$SLRPROJ" ] || { echo "vxace source .slrproj not found ($SLRPROJ) - set SLRTEST_SLRPROJ"; exit 1; }
 [ -d "$MVDIR" ] || { echo "mv source game dir not found ($MVDIR) - set SLRTEST_MVDIR"; exit 1; }
-SEVENZ_SRC="$APP/node_modules/7zip-bin/linux/x64/7za"
+# the app's own current standalone build, the npm 7zip-bin copy as fallback
+SEVENZ_SRC="$APP/3rdParty/7zip/linux-x64/7zzs"
+[ -x "$SEVENZ_SRC" ] || SEVENZ_SRC="$APP/node_modules/7zip-bin/linux/x64/7za"
 SEVENZ="$(mktemp -u /tmp/rawview-7za.XXXX)"
 
 cp "$SEVENZ_SRC" "$SEVENZ"

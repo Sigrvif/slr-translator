@@ -862,9 +862,11 @@ async function renderExport(cacheDataDir, targetDir, transData, options, asZip) 
     if (asZip) {
         var zipPath = (options.targetPath || "sep.zip").replace(/\.json$/i, ".zip");
         await common.mkDir(nwPath.dirname(zipPath));
-        var _7z = require("7zip-min");
-        await new Promise((res, rej) => _7z.cmd(["a", "-tzip", zipPath, tmpPath + nwPath.sep + "*"],
-            (err) => err ? rej(err) : res()));
+        // SEP's own export archive: the app's 7-Zip, zip format, overwritten silently.
+        await new Promise((res, rej) => common.aSpawn(common.get7zipBin(),
+            ["a", "-tzip", zipPath, tmpPath + nwPath.sep + "*"], {
+                onDone: function (result, code) { code === 0 ? res() : rej(new Error("7z exited with code " + code)); },
+            }));
         await fse.remove(tmpPath);
         return zipPath;
     } else {

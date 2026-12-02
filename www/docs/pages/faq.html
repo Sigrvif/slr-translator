@@ -13,6 +13,9 @@
 <h3>Always create a backup of the game before patching it</h3>
 <p>Exporting a translation produces translated data files meant to replace the originals in your game copy — keep a pristine backup before you copy them in, and let SLR Translator back up your project file on every save (enabled by default in <a href="#general-settings">General Settings</a>). See also the warning in <a href="#first-project">Your First Translation Project</a>.</p>
 
+<h3 id="linux-executable-bits">On Linux, nothing starts — "Permission denied", or no file is executable</h3>
+<p>The Linux edition needs its programs to carry the executable bit, and some ways of handling the archive lose it: unpacking it on Windows and packing it up again there, copying it through a medium that has no permission bits, or unpacking it with a tool that drops them. Nothing runs then — not the launcher, not the app. Start it once from a terminal with <code>bash "SLR Translator.sh"</code> (or <code>bash "SLR Runtime.sh"</code> for the local runtime): each launcher notices that its programs are not executable, makes every program in the folder executable again, prints how many it changed, and then starts normally. From then on the launcher can be double-clicked as usual. A healthy copy is never touched. If the folder cannot be changed, the launcher says so — copy it somewhere you can write to.</p>
+
 <h2 id="editing">Editing and the grid</h2>
 
 <h3>Why is only one of my translations used per row?</h3>

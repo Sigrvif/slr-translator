@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
-# Minimal assert framework for the rmjson test suite. Run with the bundled Ruby:
-#   "/workspaces/dev/SLR Translator Linux/ruby/bin/ruby" dev/rmjson-tests/run_tests.rb
+# Minimal assert framework for the rmjson test suite. Run with the bundled Ruby, from an app tree:
+#   ruby/bin/ruby dev/rmjson-tests/run_tests.rb
 $LOAD_PATH.unshift(File.expand_path(__dir__))
 $LOAD_PATH.unshift(File.expand_path("../../www/php/plugins/rmvxace/bin", __dir__))
 require "fileutils"

@@ -24,6 +24,10 @@ def t_dump_golden
     golden_dir = File.join(GOLD, set)
     golden_scripts = File.join(golden_dir, "scripts")
     new_scripts = File.join(dest, "scripts")
+    # The golden JSON records where its scripts lay when it was captured, under the root of the
+    # checkout that captured it - so it is normalised by the folder suffix, not by this
+    # checkout's location.
+    golden_in_json = %r{[^"\n]*/golden/#{Regexp.escape(set)}/scripts}
 
     Dir[File.join(golden_dir, "*.json")].sort.each do |golden|
       base = File.basename(golden)
@@ -37,7 +41,7 @@ def t_dump_golden
       assert(File.file?(produced), "#{set}/#{base}: JSON produced")
       next unless File.file?(produced)
 
-      g = File.read(golden).gsub(golden_scripts, "SCRIPTS_DIR")
+      g = File.read(golden).gsub(golden_in_json, "SCRIPTS_DIR")
       n = File.read(produced).gsub(new_scripts, "SCRIPTS_DIR")
       if g == n
         assert(true, "#{set}/#{base}: byte-identical")

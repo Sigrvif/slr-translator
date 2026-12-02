@@ -7,12 +7,11 @@
 //   - a symlink-style `node` alias pointing at nw: fails because the V8 snapshot is
 //     resolved relative to argv[0].
 //
-// The launcher files are PLATFORM-EXCLUSIVE: the Linux copy ships SLR Runtime.sh and
-// dev/node-linux, the Windows copy ships SLR Runtime.cmd, dev/node-win.cmd and the
-// dev/node-win-run.ps1 output relay, and the shared dev/ folder keeps both shims for
-// development and tests. Each content test therefore reads its file from the copy that
-// ships it, and the whole file runs unchanged from all three locations (shared dev
-// folder, Linux copy, Windows copy).
+// The launcher files are PLATFORM-EXCLUSIVE: the Linux copy ships SLR Translator.sh,
+// SLR Runtime.sh, the support file both source (slr-launch-support.sh) and dev/node-linux;
+// the Windows copy ships SLR Runtime.cmd, dev/node-win.cmd and the dev/node-win-run.ps1
+// output relay. Each content test therefore reads its file from the copy that ships it,
+// and the whole file runs unchanged from either app copy.
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("fs");
@@ -135,9 +134,13 @@ test("each copy ships only its own platform's launcher, shim, and relay", () => 
     assert.ok(fs.existsSync(path.join(W, "dev/node-win-run.ps1")), "Windows copy needs the PowerShell relay");
     assert.strictEqual(fs.existsSync(path.join(W, "SLR Runtime.sh")), false, "Windows copy must not ship the Linux launcher");
     assert.strictEqual(fs.existsSync(path.join(W, "dev/node-linux")), false, "Windows copy must not ship the Linux shim");
-    // The shared dev/ folder keeps both shims for development.
-    assert.ok(fs.existsSync(path.join(ROOT, "dev/node-linux")));
-    assert.ok(fs.existsSync(path.join(ROOT, "dev/node-win.cmd")));
+    // What both Linux launchers share: the executable-bit repair, run before anything starts.
+    assert.ok(fs.existsSync(path.join(L, "slr-launch-support.sh")), "Linux copy needs the launchers' support file");
+    assert.strictEqual(fs.existsSync(path.join(W, "slr-launch-support.sh")), false, "Windows copy must not ship the Linux support file");
+    for (const name of ["SLR Translator.sh", "SLR Runtime.sh"]) {
+        assert.match(read(L, name), /\. "\$SCRIPT_DIR\/slr-launch-support\.sh"\n\s+slr_repair_executable_bits "\$SCRIPT_DIR"/,
+            `${name} must run the repair before anything starts`);
+    }
 });
 
 test("the entry script exists, is guard-covered, and runs on the bundled engine shape", () => {

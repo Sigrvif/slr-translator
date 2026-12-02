@@ -10,6 +10,13 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
 
+# A copy that lost its executable bits (extracted or packed on Windows, say) repairs itself
+# before anything starts - here, so that the re-exec in a terminal below runs a repaired copy.
+if [ -f "$SCRIPT_DIR/slr-launch-support.sh" ]; then
+    . "$SCRIPT_DIR/slr-launch-support.sh"
+    slr_repair_executable_bits "$SCRIPT_DIR" || exit 1
+fi
+
 if [ ! -t 1 ] && [ -z "$SLR_RUNTIME_IN_TERMINAL" ]; then
     # No terminal on stdout: desktop launch. Re-exec in the first available
     # terminal emulator. The inner command runs THIS script (forwarding any

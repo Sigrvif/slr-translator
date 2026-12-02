@@ -172,17 +172,27 @@ common.IS_WIN = (nw.process.platform === 'win32');
 common.IS_MAC = (nw.process.platform === 'darwin');
 common.IS_LINUX = (nw.process.platform === 'linux' || nw.process.platform === 'freebsd');
 
-// Path to the bundled 7-Zip binary for the current OS/arch.
+// Path to the app's 7-Zip binary for the current OS/arch: the current standalone build
+// vendored in 3rdParty/7zip runs everything the app archives (project files, logs, export
+// and addon zips); the npm 7zip-bin copy — a much older release — is only the fallback for
+// a tree without the vendored one.
 common.get7zipBin = function() {
-    var binDir = nwPath.join(this.getRootDir(), "node_modules", "7zip-bin");
+    var rootDir = this.getRootDir();
+    var fs = require("fs");
     if (this.IS_WIN) {
-        return nwPath.join(binDir, "win", process.arch === 'x64' ? "x64" : "ia32", "7za.exe");
+        var vendoredExe = nwPath.join(rootDir, "3rdParty", "7zip", "win-x64", "7za.exe");
+        if (fs.existsSync(vendoredExe)) return vendoredExe;
+        return nwPath.join(rootDir, "node_modules", "7zip-bin", "win", process.arch === 'x64' ? "x64" : "ia32", "7za.exe");
     }
     if (this.IS_MAC) {
-        return nwPath.join(binDir, "mac", "7za");
+        return nwPath.join(rootDir, "node_modules", "7zip-bin", "mac", "7za");
     }
     var arch = ({x64:'x64', arm64:'arm64', arm:'arm', ia32:'ia32'})[process.arch] || 'x64';
-    return nwPath.join(binDir, "linux", arch, "7za");
+    if (arch === 'x64') {
+        var vendored = nwPath.join(rootDir, "3rdParty", "7zip", "linux-x64", "7zzs");
+        if (fs.existsSync(vendored)) return vendored;
+    }
+    return nwPath.join(rootDir, "node_modules", "7zip-bin", "linux", arch, "7za");
 };
 
 // OS temp directory. Windows uses %TEMP%/%TMP%; Unix uses $TMPDIR or /tmp.

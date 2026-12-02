@@ -2,8 +2,10 @@
 #
 # dev/pack-release.sh — build the two SLR Translator release archives.
 #
-# Runs from either app tree on the dev pod (the sibling tree is found by
-# name). Steps:
+# Runs from either app copy (the sibling copy is found by name). Pack on Linux or under
+# WSL: the Linux archive has to carry its executables' permission bits, which a Windows
+# filesystem cannot store - the Linux launchers repair a copy that lost them, but the
+# launcher itself then has to be started through bash (dev/docs/releases.md). Steps:
 #   1. read the version from package.json and require both trees to agree
 #   2. sync-check the shared source (www/, excluding node_modules)
 #   3. pack both trees with 7za, excluding .git and vendor-source
@@ -59,11 +61,16 @@ echo "   clean"
 # is the user's live configuration; data/llama/laststart.json is the local
 # runtime's remembered start settings; www/php/cache holds staging caches
 # made by running the app in a tree; www/addons/mosaicRemover is an
-# unfinished local project; data/adp.txt is a local scratch file.
+# unfinished local project; data/adp.txt is a local scratch file;
+# AGENTS.local.md holds notes for the machine a tree sits on. The mac and
+# ARM64 copies of the bundled 7-Zip binary never run on the platforms the
+# archives target, and a recent 7-Zip encodes them with an ARM64 filter that
+# the 7-Zip 16.02 many distributions ship cannot decode ("Unsupported
+# Method") — measured on the v3.084/v3.085 Linux archives.
 # NOTE: 7za matches -xr! patterns without a leading '*' against bare
 # names only — path-qualified exclusions need the '*' prefix (verified).
 NEVER_SHIP=(
-    -xr!.git -xr!vendor-source
+    -xr!.git -xr!vendor-source -xr!AGENTS.local.md
     -xr!*data/config.json
     -xr!*data/logs/* -xr!*data/llama/models/* -xr!*data/llama/slots/*
     -xr!*data/llama/laststart.json
@@ -71,6 +78,8 @@ NEVER_SHIP=(
     -xr!*data/adp.txt
     -xr!*www/php/cache/*
     -xr!mosaicRemover
+    -xr!*node_modules/7zip-bin/mac
+    -xr!*node_modules/7zip-bin/linux/arm64
 )
 
 ARCHIVES=()

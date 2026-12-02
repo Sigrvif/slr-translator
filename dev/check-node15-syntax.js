@@ -30,7 +30,7 @@ const path = require("path");
 // Load acorn from, in order: (a) normal resolution (works when this file lives in an app copy's
 // dev/, e.g. <app>/node_modules/acorn), (b) <targetDir>/node_modules/acorn when a target dir was
 // given (the documented invocation passes ".", the app root), (c) <scriptDir>/../node_modules/acorn
-// (covers running the shared /workspaces/dev/dev copy), (d) <cwd>/node_modules/acorn. Throws a
+// (covers a copy of dev/ kept outside an app tree), (d) <cwd>/node_modules/acorn. Throws a
 // clear error listing every path tried if none load.
 var cachedAcorn = null;
 
