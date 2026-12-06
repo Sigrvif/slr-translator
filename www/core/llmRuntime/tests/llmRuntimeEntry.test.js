@@ -938,6 +938,20 @@ test("an out-of-memory start is retried with fewer GPU layers; other failures st
         "the GPU->CPU fallback is retired: a hard error beats a silent, very slow CPU start");
 });
 
+// An "auto" entry the estimate flags as too large for the card starts at a size-derived count
+// (Offload.autoGpuLayers, applied by the manager), so the first attempt is already the partial
+// offload that the fit's mis-measurement otherwise only reached after one failed full load.
+// The applied count must reach the status record, and the status line must say it was
+// estimated; the persisted settings keep "auto", so the next start re-predicts on whatever
+// card it finds instead of replaying this card's number.
+test("a predicted placement reaches the status record and says it was estimated", () => {
+    const src = fs.readFileSync(ENTRY, "utf8");
+    assert.match(src, /offloadFold\.gpuLayersAuto = record\.gpuLayersAuto === true/,
+        "the manager's applied count must be folded into the status record");
+    assert.match(src, /does not fit the GPU by file size/,
+        "the prediction must be visible on the status line, like the retry's note");
+});
+
 // The effort default and the thinking budget are server-level options like reasoning, so a
 // non-resting choice must survive the record exactly the same way.
 test("the effort default and the thinking budget round-trip through laststart.json into a replay", async () => {

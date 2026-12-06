@@ -56,6 +56,7 @@ const ServerProcess = serverProcessModule.ServerProcess;
 const RuntimeManager = lib("RuntimeManager.js").RuntimeManager;
 const HipSdkLocator = lib("HipSdkLocator.js");
 const KernelImageFailure = lib("KernelImageFailure.js");
+const AllocFallback = lib("AllocFallback.js");
 
 function writeOut(s) {
     try { fs.writeSync(1, s + "\n"); } catch (err) { /* stdout closed (EPIPE): keep serving */ }
@@ -498,15 +499,26 @@ async function startLocal(settings) {
         // loads later refresh the record through refreshRecordPids (called from describeStatus).
         state.serverPids = typeof manager.loadedChildPids === "function" ? manager.loadedChildPids() : [];
         // The manager resolves the recommended load mode once it knows which GPU is in use,
-        // so fold what it actually applied into the record for the status line.
+        // so fold what it actually applied into the record for the status line. The same fold
+        // carries a size-estimated placement for an "auto" entry, and says so on the status
+        // line once - exactly what the editor's start does.
         try {
             const modes = state && state.loadModes;
             const record = modes && modes[cfg.targetId];
             if (record && lastStartRecord) {
-                lastStartRecord.offload = Object.assign({}, lastStartRecord.offload, {
+                const offloadFold = {
                     loadMode: record.mode,
                     loadModeAuto: record.auto === true
-                });
+                };
+                if (record.gpuLayers !== undefined) {
+                    offloadFold.gpuLayers = record.gpuLayers;
+                    offloadFold.gpuLayersAuto = record.gpuLayersAuto === true;
+                }
+                lastStartRecord.offload = Object.assign({}, lastStartRecord.offload, offloadFold);
+                if (record.gpuLayersAuto === true) {
+                    manager.setNote("The model does not fit the GPU by file size; starting with " +
+                        record.gpuLayers + " GPU layers. Set the model's GPU layers to keep this permanently.");
+                }
             }
         } catch (err) { /* status is best-effort */ }
         return state;
@@ -518,6 +530,22 @@ async function startLocal(settings) {
     // and record the wrong default).
     const startOpts = { defaultId: cfg.targetId };
     if (cfg.forceCpu) startOpts.forceCpu = true;
+    // A failed start's error, extended with the advice for what its own stderr says. Mirrors
+    // the editor's enrichStartError: an out-of-GPU-memory death names the knob (with a count
+    // derived from the failed placement), a card the installed pack cannot run names the pack
+    // or the driver. Everything else travels unchanged.
+    function enrichStartError(startErr) {
+        const tail = startErr && typeof startErr.stderrTail === "string" ? startErr.stderrTail : "";
+        let advice = "";
+        try { advice = AllocFallback.failureAdvice(tail, lastEntry || null); } catch (e) { advice = ""; }
+        if (!advice && KernelImageFailure.isUnusableOnThisMachine(tail)) {
+            advice = KernelImageFailure.advice(manager.status.backend, manager.status.deviceName, tail);
+        }
+        if (!advice) return startErr;
+        const withAdvice = new Error(((startErr && startErr.message) || String(startErr)) + "\n" + advice);
+        withAdvice.stderrTail = tail;
+        return withAdvice;
+    }
     try {
         const state = await manager.start(cfg.tunedModels, startOpts);
         // The start succeeded: from here a signal belongs to the console's teardown wait
@@ -555,6 +583,43 @@ async function startLocal(settings) {
                 } catch (err2) { err = err2; }
             }
         }
+        // A start whose child died for lack of GPU memory gets the same ONE derived retry the
+        // editor's start runs (AllocFallback): the dead child's stderr states how much did not
+        // fit and how the model was placed, so a lower --gpu-layers count comes straight from
+        // it. Anything else - and a retry that fails the same way - is a hard error carrying
+        // the child's own last lines plus the advice. There is deliberately no CPU fallback for
+        // this failure, matching the editor: a model this size on the CPU is not a translation
+        // runtime anyone would call working, and a silent switch to it hides the problem
+        // instead of solving it.
+        if (!cfg.forceCpu && manager.status.backend && manager.status.backend !== "cpu"
+                && AllocFallback.isAllocFailure(failedTail)) {
+            let plan = null;
+            try { plan = AllocFallback.computeFallbackGpuLayers(failedTail, lastEntry || null); } catch (e) { plan = null; }
+            if (plan) {
+                const retryModels = cfg.tunedModels.map(function (m) {
+                    return m.id === cfg.targetId ? Object.assign({}, m, { gpuLayers: plan.layers }) : m;
+                });
+                writeErr("[llmRuntime] start ran out of GPU memory (need to reduce by " +
+                    Math.round(plan.reduceMiB) + " MiB at " + plan.perLayerMiB.toFixed(1) +
+                    " MiB/layer); retrying with " + plan.layers + " GPU layers (was " + plan.current + ")");
+                let retryState;
+                try {
+                    retryState = await manager.start(retryModels, { defaultId: cfg.targetId });
+                } catch (err2) {
+                    throw enrichStartError(err2);
+                }
+                signals.startDone();
+                retryState.note = "GPU ran out of memory at " + plan.current + " layers; running with " +
+                    plan.layers + ". Set the model's GPU layers to keep this permanently.";
+                manager.setNote(retryState.note);
+                if (lastStartRecord) {
+                    lastStartRecord.offload = Object.assign({}, lastStartRecord.offload,
+                        { gpuLayers: plan.layers, gpuLayersAuto: false });
+                }
+                return bindTarget(retryState);
+            }
+            throw enrichStartError(err);
+        }
         if (!picked && !cfg.forceCpu && manager.status.backend && manager.status.backend !== "cpu") {
             writeErr("[llmRuntime] GPU backend failed (" + ((err && err.message) || err) + "); retrying on CPU.");
             const state = await manager.start(cfg.tunedModels, { forceCpu: true, defaultId: cfg.targetId });
@@ -562,7 +627,7 @@ async function startLocal(settings) {
             state.note = "GPU backend failed (" + ((err && err.message) || err) + "); running on CPU.";
             return bindTarget(state);
         }
-        throw err;
+        throw enrichStartError(err);
     }
 }
 

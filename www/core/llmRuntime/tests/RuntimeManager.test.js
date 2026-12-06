@@ -4,6 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert");
 const http = require("node:http");
 const { RuntimeManager, buildSpawnEnv, argValue } = require("../lib/RuntimeManager");
+const Offload = require("../lib/Offload");
 const ReasoningCaps = require("../lib/ReasoningCaps");
 const KernelImageFailure = require("../lib/KernelImageFailure");
 const Ports = require("../lib/Ports");
@@ -1211,6 +1212,82 @@ test("a model entirely on the CPU is not given a load mode", async () => {
     try {
         assert.ok(!deps._servers[0].opts.args.includes("--load-mode"));
         assert.deepStrictEqual(state.loadModes, { "big.gguf": { mode: "mmap", auto: true } });
+    } finally {
+        await manager.stop();
+    }
+});
+
+// The placement estimate for an "auto" entry whose load cannot fit the card (see
+// Offload.autoGpuLayers): the first attempt begins at the predicted count instead of letting
+// the engine's fit fail its full placement first, and the caller can report what was applied.
+test("an auto entry too large for the card starts at a predicted layer count", async () => {
+    const logged = [];
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: AMD Radeon RX Vega (8192 MiB, 8192 MiB free)\n",
+        modelBytes: () => 10 * GiB,
+        log: (msg) => logged.push(msg)
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "big.gguf", contextSize: 4096, gpuLayers: "auto", modelPath: "/models/big.gguf", blockCount: 48 }]);
+    try {
+        const expected = Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR) / ((10 * GiB) / 49));
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), String(expected), "the child starts at the predicted count");
+        // A predicted partial offload reads weights from RAM while computing, exactly like a
+        // manual one, so the load mode follows the same rule.
+        assert.strictEqual(argOf(deps._servers[0], "--load-mode"), "none");
+        assert.deepStrictEqual(state.loadModes, {
+            "big.gguf": { mode: "none", auto: true, gpuLayers: expected, gpuLayersAuto: true }
+        });
+        assert.ok(logged.some((m) => m.includes("big.gguf") && m.includes("instead of the automatic fit")),
+            "the decision is logged with its reason");
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("a start the estimate says fits is left to the engine's fit", async () => {
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: AMD Radeon RX Vega (24576 MiB, 24576 MiB free)\n",
+        modelBytes: () => 10 * GiB
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "m.gguf", contextSize: 4096, gpuLayers: "auto", modelPath: "/models/m.gguf", blockCount: 48 }]);
+    try {
+        // "auto" stays the flag's value: no count is invented for a fitting start.
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "auto");
+        assert.deepStrictEqual(state.loadModes, { "m.gguf": { mode: "mmap", auto: true } });
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("an explicit layer count is never replaced by the prediction", async () => {
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: AMD Radeon RX Vega (8192 MiB, 8192 MiB free)\n",
+        modelBytes: () => 10 * GiB
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "m.gguf", contextSize: 4096, gpuLayers: 12, modelPath: "/models/m.gguf", blockCount: 48 }]);
+    try {
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "12");
+        assert.strictEqual(state.loadModes["m.gguf"].gpuLayers, undefined);
+        assert.strictEqual(state.loadModes["m.gguf"].gpuLayersAuto, undefined);
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("the prediction needs a GPU, like the size trigger it extends", async () => {
+    const deps = makeDeps({
+        listDevices: async () => "",
+        modelBytes: () => 10 * GiB,
+        config: { platformKey: "linux-x64", modelsDir: "/models", port: 0, backendPreference: "cpu" }
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "big.gguf", contextSize: 4096, gpuLayers: "auto", modelPath: "/models/big.gguf", blockCount: 48 }]);
+    try {
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "auto", "the CPU path estimates nothing");
+        assert.strictEqual(state.loadModes["big.gguf"].gpuLayers, undefined);
     } finally {
         await manager.stop();
     }

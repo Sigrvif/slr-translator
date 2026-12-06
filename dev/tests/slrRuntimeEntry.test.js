@@ -179,6 +179,36 @@ test("the console start retries without a backend that cannot run on the card", 
     assert.match(entry, /if \(picked \|\| cfg\.forceCpu\) throw/, "an explicitly chosen backend stays strict");
 });
 
+test("the console start retries an out-of-memory death with fewer GPU layers, like the editor", () => {
+    // The editor's start has always had this recovery (AllocFallback); the console used to end
+    // at the first failed attempt - a model larger than the card either hard-failed or, in
+    // automatic mode, silently sank to a CPU start that no one would call working.
+    const entry = read(TOOLS_DIR, "slr-runtime.js");
+    assert.match(entry, /AllocFallback\.isAllocFailure\(failedTail\)/, "must gate the retry on the child's own error signature");
+    assert.match(entry, /AllocFallback\.computeFallbackGpuLayers\(failedTail, lastEntry/, "must derive the count from the failed start's log");
+    assert.match(entry, /AllocFallback\.failureAdvice\(/, "must tell the user which setting to lower");
+    assert.match(entry, /throw enrichStartError\(err2\)/, "a failed retry is a hard error carrying the advice");
+    assert.match(entry, /throw enrichStartError\(err\)/, "an underivable allocation failure is a hard error too");
+    // The allocation branch must end the start (retry or hard error) before the generic CPU
+    // fallback is reached - no silent downgrade for exactly this failure.
+    const allocBranch = entry.slice(
+        entry.indexOf("AllocFallback.isAllocFailure(failedTail)"),
+        entry.indexOf('if (!picked && !cfg.forceCpu && manager.status.backend')
+    );
+    assert.ok(allocBranch.length > 0, "the allocation branch must exist before the CPU fallback");
+    assert.ok(!/forceCpu: true/.test(allocBranch), "the allocation branch must not fall through to the CPU fallback");
+});
+
+test("the console folds the manager's predicted placement into its status record", () => {
+    // The manager estimates a starting count for an "auto" entry too large for the card; the
+    // console must fold what was applied into its status record and say so once, exactly like
+    // the editor's start.
+    const entry = read(TOOLS_DIR, "slr-runtime.js");
+    assert.match(entry, /offloadFold\.gpuLayersAuto = record\.gpuLayersAuto === true/,
+        "the applied count must reach the status record");
+    assert.match(entry, /does not fit the GPU by file size/, "the prediction must be visible on the status line");
+});
+
 test("the console start path applies per-model profiles and the same detection as the editor", () => {
     const entry = read(TOOLS_DIR, "slr-runtime.js");
     // The recorded profiles must reach the shared mapping: the entry composes the start config

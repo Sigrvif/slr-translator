@@ -338,3 +338,86 @@ test("the size trigger counts the draft, the projector and the KV estimate", () 
         { gpuActive: true, vramMiB: 8192, modelBytes: 7 * GiB, draftBytes: null, mmprojBytes: null }
     ), undefined);
 });
+
+// The starting count for an "auto" entry whose load cannot fit the card: the fit's trial
+// measurements can come out wrong, and the failed child then costs a whole model read before
+// the retry derives what this estimate already knew. undefined always means "let the fit
+// decide" - it is returned for every fit, every unknown, and every explicit placement.
+test("autoGpuLayers sizes a partial offload for a clear non-fit", () => {
+    // 10 GiB over 49 -ngl units (48 blocks + output) against a budget of 0.9 x 8 GiB: a count
+    // well below the full placement, derived here independently of the implementation.
+    const layers = Offload.autoGpuLayers(
+        { id: "m.gguf", gpuLayers: "auto", blockCount: 48 },
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB }
+    );
+    const expected = Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR) / (10 * GiB / 49));
+    assert.strictEqual(layers, expected);
+    assert.ok(layers > 0 && layers < 49, `a partial count, got ${layers}`);
+    // An absent key means the same "auto" default as the explicit word.
+    assert.strictEqual(
+        Offload.autoGpuLayers({ id: "m.gguf", blockCount: 48 }, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB }),
+        layers
+    );
+});
+
+test("autoGpuLayers leaves the fit in charge when the start fits or cannot be sized", () => {
+    const entry = { id: "m.gguf", gpuLayers: "auto", blockCount: 48 };
+    // Fits with room for KV and compute beside the weights.
+    assert.strictEqual(Offload.autoGpuLayers(entry, { gpuActive: true, vramMiB: 24576, modelBytes: 10 * GiB }), undefined);
+    // Missing facts: no block count, no file size, no card.
+    assert.strictEqual(Offload.autoGpuLayers({ id: "m.gguf" }, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB }), undefined);
+    assert.strictEqual(Offload.autoGpuLayers({ id: "m.gguf", blockCount: 48 }, { gpuActive: true, vramMiB: 8192 }), undefined);
+    assert.strictEqual(Offload.autoGpuLayers(entry, { gpuActive: false, vramMiB: 8192, modelBytes: 10 * GiB }), undefined);
+    assert.strictEqual(Offload.autoGpuLayers(entry, undefined), undefined);
+});
+
+test("autoGpuLayers never replaces an explicit placement", () => {
+    const ctx = { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB };
+    assert.strictEqual(Offload.autoGpuLayers({ id: "m.gguf", gpuLayers: 12, blockCount: 48 }, ctx), undefined);
+    assert.strictEqual(Offload.autoGpuLayers({ id: "m.gguf", gpuLayers: "all", blockCount: 48 }, ctx), undefined);
+    assert.strictEqual(Offload.autoGpuLayers({ id: "m.gguf", gpuLayers: 0, blockCount: 48 }, ctx), undefined);
+});
+
+test("autoGpuLayers reserves the KV cache, the projector and the draft", () => {
+    const base = { id: "m.gguf", gpuLayers: "auto", blockCount: 48 };
+    // Without KV facts the estimate is 0, so this is the plain weights-only count.
+    const plain = Offload.autoGpuLayers(base, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB });
+    const kvEntry = Object.assign({}, base, {
+        contextSize: 32768, attnKeyLength: 512, attnValueLength: 512, kvTypeK: "f16", kvTypeV: "f16"
+    });
+    const withKv = Offload.autoGpuLayers(kvEntry, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB });
+    const perUnit = (10 * GiB) / 49;
+    const kvBytes = Offload.estimateKvBytes(kvEntry);
+    assert.strictEqual(withKv, Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR - kvBytes) / perUnit));
+    assert.ok(withKv < plain, "reserving the cache lowers the count");
+    // Flash attention off forces the cache to f32, twice the assumed f16 element size.
+    const noFa = Offload.autoGpuLayers(kvEntry, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, flashAttnOff: true });
+    assert.strictEqual(noFa, Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR - 2 * kvBytes) / perUnit));
+    assert.ok(noFa < withKv, "an f32 cache lowers the count further");
+    // KV offload disabled: the cache stays in RAM and reserves nothing.
+    assert.strictEqual(
+        Offload.autoGpuLayers(kvEntry, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvOffload: false }), plain
+    );
+    // Projector and draft bytes come off the same budget - the draft only when the start
+    // actually pairs one - and a draft kept on the CPU does not.
+    const withOthers = Offload.autoGpuLayers(Object.assign({}, base, { draftPath: "/models/d.gguf" }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, mmprojBytes: 400 * 1024 * 1024, draftBytes: 900 * 1024 * 1024 });
+    assert.strictEqual(withOthers,
+        Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR - 1300 * 1024 * 1024) / perUnit));
+    assert.ok(withOthers < plain, "companions lower the count");
+    const draftOnCpu = Offload.autoGpuLayers(Object.assign({}, base, { draftPath: "/models/d.gguf", draftGpuLayers: 0 }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, draftBytes: 900 * 1024 * 1024 });
+    assert.strictEqual(draftOnCpu, plain, "a CPU draft reserves nothing");
+});
+
+test("autoGpuLayers refuses to empty the GPU", () => {
+    // A 10 GiB model whose KV cache alone outgrows an 8 GiB card would derive a count below 1:
+    // that is a move to the CPU, a decision for the user, so the fit (and the failure advice)
+    // keeps it.
+    const entry = {
+        id: "m.gguf", gpuLayers: "auto", blockCount: 48,
+        contextSize: 262144, attnKeyLength: 512, attnValueLength: 512, kvTypeK: "f16", kvTypeV: "f16"
+    };
+    assert.ok(Offload.estimateKvBytes(entry) > 8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR, "the cache alone overflows");
+    assert.strictEqual(Offload.autoGpuLayers(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB }), undefined);
+});

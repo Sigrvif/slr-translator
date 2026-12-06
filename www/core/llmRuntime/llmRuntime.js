@@ -1202,15 +1202,29 @@ function startLocalInner(opts) {
         state.modelId = cfg.targetId;
         // The manager resolves the recommended load mode once it knows which GPU is in use, so
         // fold what it actually applied into lastStart. Without this the status line would stop
-        // reporting the mode for anything resolved automatically.
+        // reporting the mode for anything resolved automatically. The same fold carries the
+        // placement the manager may have estimated for an "auto" entry (the size-based starting
+        // count): display only - the persisted settings keep "auto", so the next start
+        // re-predicts on whatever card it finds rather than replaying this card's number.
         try {
             var modes = state && state.loadModes;
             var record = modes && modes[cfg.targetId];
             if (record && _rt.lastStart) {
-                _rt.lastStart.offload = Object.assign({}, _rt.lastStart.offload, {
+                var offloadFold = {
                     loadMode: record.mode,
                     loadModeAuto: record.auto === true
-                });
+                };
+                if (record.gpuLayers !== undefined) {
+                    offloadFold.gpuLayers = record.gpuLayers;
+                    offloadFold.gpuLayersAuto = record.gpuLayersAuto === true;
+                }
+                _rt.lastStart.offload = Object.assign({}, _rt.lastStart.offload, offloadFold);
+                // Worth one permanent status line, like the out-of-memory retry's note: it says
+                // why "auto" starts at a count, and names the knob that makes it permanent.
+                if (record.gpuLayersAuto === true && rt.manager.setNote) {
+                    rt.manager.setNote("The model does not fit the GPU by file size; starting with " +
+                        record.gpuLayers + " GPU layers. Set the model's GPU layers to keep this permanently.");
+                }
             }
         } catch (e) { /* status is best-effort */ }
         return state;
@@ -1274,7 +1288,8 @@ function startLocalInner(opts) {
             // note must reach the manager or it exists for nobody.
             rt.manager.setNote(state.note);
             if (_rt.lastStart) {
-                _rt.lastStart.offload = Object.assign({}, _rt.lastStart.offload, { gpuLayers: plan.layers });
+                _rt.lastStart.offload = Object.assign({}, _rt.lastStart.offload,
+                    { gpuLayers: plan.layers, gpuLayersAuto: false });
             }
             return bindTarget(state);
         });

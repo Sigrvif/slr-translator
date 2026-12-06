@@ -382,6 +382,13 @@ an exact count, which is how you <b>partially offload</b> a model that does not 
 that fit stay on the GPU and the rest are computed on the CPU. <b>0</b> keeps the whole model on
 the CPU. If a model is larger than your VRAM, lower this until it starts, then watch the
 throughput line in <b>Runtime Status</b> to find the best split.</p>
+<p>For <b>auto</b> the runtime also sizes the first attempt itself when the model clearly does
+not fit: the model file plus its paired draft and projector and an estimate of the KV cache are
+compared against the selected card, and a start that cannot fit begins at a layer count derived
+from those sizes instead of letting the engine's fit fail a full placement first. Such a count
+shows as <i>(estimated)</i> in the status line, with a note naming the <b>GPU layers</b> setting
+if you want to keep it permanently. A count you set yourself, <b>0</b> and <b>all</b> are always
+used exactly as written, and a start the sizes say fits is left to the engine's fit.</p>
 <p><b>Local runtime VRAM headroom (MiB)</b> is a <b>General setting</b> (it applies to every
 model) that tells llama.cpp how much VRAM to leave free on the GPU when it works out how many
 layers to place (<code>--fit-target</code>). The engine's own default is <b>1024</b> MiB; the app
@@ -572,9 +579,11 @@ assignment count and a large CPU figure belong together. With a manual layer cou
 still shows the loader's assignment.</p>
 <p>Settings left on <b>auto</b> report what they settled on rather than a bare "auto":
 <code>GPU layers: auto (6.3 GiB on GPU, 12.1 GiB on CPU)</code> is where the model actually
-ended up, and <code>load mode: none (auto)</code> is the mode the runtime chose. The
-<code>(auto)</code> marker is there so a runtime decision is never mistaken for one you made; a
-value you set yourself is shown without it.</p>
+ended up, and <code>load mode: none (auto)</code> is the mode the runtime chose. A layer count
+the runtime derived from the file sizes for an auto start shows as
+<code>GPU layers: 24 (estimated)</code>. The <code>(auto)</code> and <code>(estimated)</code>
+markers are there so a runtime decision is never mistaken for one you made; a
+value you set yourself is shown without them.</p>
 <p>The split is read from llama.cpp's own per-buffer sizes, which it prints at debug verbosity -
 the runtime always asks for that report, so the split is shown whether the layer count was left
 on <b>auto</b> or set by hand. That is also how you verify a manual choice did what you
@@ -927,6 +936,10 @@ plus its paired draft and projector and an estimate of the KV cache against the 
 A start that only just fits the files counts as not fitting, because the KV cache and compute
 buffers need room too.</li>
 </ul>
+<p>When that estimate says a start will not fit, the runtime also sizes the first attempt itself:
+it begins at a GPU layer count derived from the same sizes instead of letting the engine's fit
+fail a full placement first - a mis-measured fit used to cost one failed load before the retry
+below could run. The status line marks such a count as <i>(estimated)</i>.</p>
 <p>If such a start fails anyway because the GPU ran out of memory during loading, the runtime
 derives a lower GPU layer count from what the failed load itself reported (how much memory it
 needed to free and how the model was placed) and retries once, saying so in the status line; a

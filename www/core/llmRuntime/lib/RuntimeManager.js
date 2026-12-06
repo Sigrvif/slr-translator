@@ -336,36 +336,70 @@ class RuntimeManager {
         }
     }
 
-    // Resolve the size-based half of the load-mode recommendation. The tuning pass in the
-    // caller cannot know which GPU will be selected, so this runs here, where the device and
-    // the models are both known. An entry that already carries a mode - an explicit choice, or
-    // a tuning-time recommendation (experts kept on the CPU, or a manual partial layer count) -
-    // is left exactly as it is.
+    // Resolve the size-based half of the placement decisions. The tuning pass in the caller
+    // cannot know which GPU will be selected, so this runs here, where the device and the
+    // models are both known. Two resolutions per entry:
+    //   - autoGpuLayers replaces the engine's fit with a size-derived starting layer count when
+    //     the files plus KV cache clearly cannot fit the card. The fit's trial measurements can
+    //     come out wrong (it has measured placing every layer right after printing how much to
+    //     reduce by), and the failed child then costs a whole model read before the caller's
+    //     retry derives what this estimate already knew. Only "auto" placements are replaced;
+    //     an explicit count, "all" or 0 is the user's word.
+    //   - resolveLoadMode keeps its existing role, judging the entry as adjusted: a predicted
+    //     partial offload lands on load-mode none exactly like a manual one. An entry that
+    //     already carries a mode - an explicit choice, or a tuning-time recommendation - is
+    //     left exactly as it is.
+    // What was applied is recorded per model id (mode, and the layers when predicted), so the
+    // callers can report the real placement rather than the requested one.
     _applyLoadModeForFit(models, selection, device) {
         const list = Array.isArray(models) ? models : [];
         const vramMiB = device ? device.memoryMiB : null;
         const gpuActive = selection.backend !== "cpu" && !!device;
+        const bytesOf = (p) => (p ? this.modelBytes(p) : null);
+        const kvOffload = this.config.kvOffload !== false;
+        const flashAttnOff = this.config.flashAttn === "off" || this.config.flashAttn === false;
         const applied = {};
         const out = list.map((entry) => {
             if (!entry) return entry;
-            if (entry.loadMode) {
+            let resolved = entry;
+            const predicted = Offload.autoGpuLayers(entry, {
+                gpuActive: gpuActive, vramMiB: vramMiB,
+                modelBytes: bytesOf(entry.modelPath),
+                draftBytes: bytesOf(entry.draftPath),
+                mmprojBytes: bytesOf(entry.mmprojPath),
+                kvOffload: kvOffload, flashAttnOff: flashAttnOff
+            });
+            if (predicted !== undefined) {
+                this.log(entry.id + ": the model plus its KV cache and companions do not fit " +
+                    (device && device.name ? device.name : "the selected GPU") + " (" + vramMiB +
+                    " MiB) by file size; starting with " + predicted + " of " + (entry.blockCount + 1) +
+                    " GPU layers instead of the automatic fit");
+                resolved = Object.assign({}, entry, { gpuLayers: predicted });
+            }
+            if (resolved.loadMode) {
                 // Already decided during tuning: either the user's own choice, or the
                 // expert/partial-offload recommendation. Keep whichever it was.
-                applied[entry.id] = { mode: entry.loadMode, auto: entry.loadModeAuto === true };
-                return entry;
+                applied[entry.id] = { mode: resolved.loadMode, auto: resolved.loadModeAuto === true };
+            } else {
+                // Every file the start reads - the target, the paired draft, the projector - plus
+                // the KV cache it will allocate: the fit heuristic must see the whole load, not
+                // just the model file, or a start with a big draft and context reads as "fits".
+                const mode = Offload.resolveLoadMode(undefined, resolved, {
+                    gpuActive: gpuActive, vramMiB: vramMiB,
+                    modelBytes: bytesOf(resolved.modelPath),
+                    draftBytes: bytesOf(resolved.draftPath),
+                    mmprojBytes: bytesOf(resolved.mmprojPath)
+                });
+                // Nothing emitted means llama.cpp's own default, which is mmap. Recording it makes
+                // the status line able to say what auto settled on rather than showing nothing.
+                applied[entry.id] = { mode: mode || "mmap", auto: true };
+                if (mode) resolved = Object.assign({}, resolved, { loadMode: mode, loadModeAuto: true });
             }
-            // Every file the start reads - the target, the paired draft, the projector - plus
-            // the KV cache it will allocate: the fit heuristic must see the whole load, not
-            // just the model file, or a start with a big draft and context reads as "fits".
-            const bytesOf = (p) => (p ? this.modelBytes(p) : null);
-            const modelBytes = bytesOf(entry.modelPath);
-            const draftBytes = bytesOf(entry.draftPath);
-            const mmprojBytes = bytesOf(entry.mmprojPath);
-            const mode = Offload.resolveLoadMode(undefined, entry, { gpuActive, vramMiB, modelBytes, draftBytes, mmprojBytes });
-            // Nothing emitted means llama.cpp's own default, which is mmap. Recording it makes
-            // the status line able to say what auto settled on rather than showing nothing.
-            applied[entry.id] = { mode: mode || "mmap", auto: true };
-            return mode ? Object.assign({}, entry, { loadMode: mode, loadModeAuto: true }) : entry;
+            if (predicted !== undefined) {
+                applied[entry.id].gpuLayers = predicted;
+                applied[entry.id].gpuLayersAuto = true;
+            }
+            return resolved;
         });
         this._pendingLoadModes = applied;
         return out;

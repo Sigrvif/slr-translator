@@ -196,6 +196,12 @@ test("describeOffload names only the settings the entry carries", () => {
         RuntimeStatus.describeOffload({ id: "m.gguf", cpuMoe: true }),
         "Offload: GPU layers: auto, MoE experts: all on CPU"
     );
+    // A count the runtime derived from the file sizes for an auto entry is marked, so it is
+    // never mistaken for one the user picked.
+    assert.strictEqual(
+        RuntimeStatus.describeOffload({ id: "m.gguf", gpuLayers: 35, gpuLayersAuto: true }),
+        "Offload: GPU layers: 35 (estimated)"
+    );
 });
 
 test("describe includes the offload line", () => {

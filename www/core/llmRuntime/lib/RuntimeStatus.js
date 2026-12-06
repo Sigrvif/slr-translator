@@ -93,7 +93,10 @@ function summariseSlots(slots) {
 function describeOffload(entry, buffers) {
     const e = entry || {};
     const parts = [];
-    const requested = (e.gpuLayers === undefined || e.gpuLayers === null) ? "auto" : e.gpuLayers;
+    // " (estimated)" marks a count the runtime derived from the file sizes for an auto entry
+    // (see Offload.autoGpuLayers), so it is never mistaken for one the user picked.
+    const requested = ((e.gpuLayers === undefined || e.gpuLayers === null) ? "auto" : e.gpuLayers) +
+        (e.gpuLayersAuto === true ? " (estimated)" : "");
     // Where the model actually ended up, for an auto choice AND a manual one. For auto the
     // breakdown is what "settled on" means; for a manual count it is the only proof the count
     // did what the user expected. The loader's "offloaded N/M layers to GPU" line is not used:

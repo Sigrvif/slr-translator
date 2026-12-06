@@ -228,6 +228,47 @@ function resolveAutoLoadMode(entry, ctx) {
     return "none";
 }
 
+// The layer count a start should BEGIN with when the placement would otherwise be the engine's
+// own fit ("auto", or the key absent, which is the same default). The fit decides from trial
+// measurements, and those can come out wrong - measured: it printed "need to reduce device
+// memory by 1075 MiB" and still placed every layer, and the child died on the allocation. For a
+// model whose files plus KV cache clearly exceed the selected card the outcome is known before
+// the first byte is read, so the same numbers the load-mode recommendation uses also size an
+// initial partial offload: the file's bytes per -ngl unit (the blocks plus the output weights)
+// against the card minus everything else that must fit beside the weights. undefined leaves the
+// fit in charge - when the estimate says it fits, when the facts to size it are missing, or when
+// the entry names an explicit placement (a count, "all", 0), which is the user's word and is
+// never replaced. A derived count below 1 layer is undefined for the same reason the retry
+// refuses to empty the GPU: that is a move to the CPU, a decision for the user.
+// `ctx` carries what the entry alone cannot: the selected card (gpuActive, vramMiB), the file
+// sizes, and the two server-level choices that change what fits beside the weights (kvOffload
+// false keeps the cache in RAM; flash-attn off forces the cache to f32, twice the estimate's
+// assumed f16 element size).
+function autoGpuLayers(entry, ctx) {
+    const e = entry || {};
+    const c = ctx || {};
+    if (!c.gpuActive || !(Number(c.vramMiB) > 0)) return undefined;
+    if (e.gpuLayers !== undefined && e.gpuLayers !== null && e.gpuLayers !== "auto") return undefined;
+    const blocks = typeof e.blockCount === "number" && e.blockCount > 0 ? e.blockCount : null;
+    const bytes = Number(c.modelBytes);
+    if (!blocks || !isFinite(bytes) || bytes <= 0) return undefined;
+    const units = blocks + 1;
+    const perUnit = bytes / units;
+    if (!isFinite(perUnit) || perUnit <= 0) return undefined;
+    // The same fraction of the card `fitsInVram` judges against: KV cache and compute buffers
+    // need room too, so a start that only just fits the file would still offload.
+    let reserved = estimateKvBytes(e);
+    if (reserved > 0 && c.flashAttnOff === true) reserved *= 2;
+    if (c.kvOffload === false) reserved = 0;
+    if (Number(c.mmprojBytes) > 0) reserved += Number(c.mmprojBytes);
+    // The draft is a second placement the same child makes; while its own choice is also the
+    // fit's, reserving its whole file keeps the target's count honest about sharing the card.
+    if (e.draftPath && e.draftGpuLayers !== 0 && Number(c.draftBytes) > 0) reserved += Number(c.draftBytes);
+    const layers = Math.floor((c.vramMiB * 1024 * 1024 * VRAM_FIT_FACTOR - reserved) / perUnit);
+    if (!isFinite(layers) || layers < 1 || layers >= units) return undefined;
+    return layers;
+}
+
 // The load mode actually used when the caller did not name one. An explicit mode always wins,
 // so choosing 'mmap' is the opt-out. Otherwise the recommendation applies: weights read from
 // system RAM while the file is mapped are what the loader warns about and what costs
@@ -311,6 +352,7 @@ module.exports = {
     resolveLoadMode,
     resolveAutoLoadMode,
     fitsInVram,
+    autoGpuLayers,
     estimateKvBytes,
     isExplicitPartialOffload,
     totalStartBytes,
