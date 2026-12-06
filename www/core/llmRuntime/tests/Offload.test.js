@@ -421,3 +421,95 @@ test("autoGpuLayers refuses to empty the GPU", () => {
     assert.ok(Offload.estimateKvBytes(entry) > 8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR, "the cache alone overflows");
     assert.strictEqual(Offload.autoGpuLayers(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB }), undefined);
 });
+
+// The fit's balancing can trim layers a card could hold when the KV cache lives in system RAM
+// (measured on the shipped build: a start whose weights fit with room to spare was placed at
+// about two thirds of the model while the same start with an explicit full count ran fine).
+// A weights-only card is exactly computable, so the estimate takes the whole placement there.
+test("autoGpuLayers takes the full placement when the KV cache lives in system RAM", () => {
+    const entry = { id: "m.gguf", gpuLayers: "auto", blockCount: 36 };
+    // Weights fit with room to spare, cache in RAM: the full 37 units replace the fit.
+    assert.strictEqual(
+        Offload.autoGpuLayers(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 5 * GiB, kvOffload: false }), 37
+    );
+    // With the cache in VRAM the fit has a real trade to make: it stays in charge.
+    assert.strictEqual(
+        Offload.autoGpuLayers(entry, { gpuActive: true, vramMiB: 24576, modelBytes: 5 * GiB }), undefined
+    );
+    assert.strictEqual(
+        Offload.autoGpuLayers(entry, { gpuActive: true, vramMiB: 24576, modelBytes: 5 * GiB, kvOffload: true }), undefined
+    );
+    // Companions that cannot sit beside the weights still yield the partial count, not the full one.
+    const paired = Object.assign({}, entry, { draftPath: "/m/d.gguf" });
+    const partial = Offload.autoGpuLayers(paired,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, draftBytes: 2 * GiB, kvOffload: false });
+    const perUnit = (10 * GiB) / 37;
+    assert.strictEqual(partial, Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR - 2 * GiB) / perUnit));
+    assert.ok(partial > 0 && partial < 37, "a partial count, got " + partial);
+});
+
+test("totalStartBytes skips the KV estimate when the cache lives in system RAM", () => {
+    const entry = {
+        id: "m.gguf", contextSize: 524288, blockCount: 36,
+        attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    };
+    const kv = Offload.estimateKvBytes(entry);
+    assert.ok(kv > 0, "the entry must have a KV estimate");
+    // In VRAM the cache counts; in system RAM it contends with nothing the load mode cares
+    // about, so a fully-placed model with a huge RAM cache keeps mmap instead of "none".
+    assert.strictEqual(Offload.totalStartBytes(entry, { modelBytes: 5 * GiB }), 5 * GiB + kv);
+    assert.strictEqual(Offload.totalStartBytes(entry, { modelBytes: 5 * GiB, kvOffload: false }), 5 * GiB);
+    assert.strictEqual(Offload.resolveAutoLoadMode(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 5 * GiB, kvOffload: false }), undefined);
+    assert.strictEqual(Offload.resolveAutoLoadMode(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 5 * GiB }), "none");
+});
+
+// The "auto" cache setting resolves per model, from the placement the start will use: the
+// cache rides in VRAM when it fits beside the layers and goes to system RAM when it does not,
+// because the layers always come first - with the cache forced into VRAM the fit was measured
+// trading layers for it.
+test("autoKvOffload keeps the cache in VRAM while it fits beside the placement", () => {
+    const entry = { id: "m.gguf", blockCount: 36 };
+    // 5 GiB weights fully placed + 512 MiB cache on an 8 GiB card at the 90% budget: fits.
+    assert.strictEqual(
+        Offload.autoKvOffload(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 5 * GiB, gpuLayers: 37 }), true
+    );
+});
+
+test("autoKvOffload sends an oversized cache to system RAM", () => {
+    // The reported case: 4.1 GiB model fully placed, ~18 GiB cache at the long context.
+    const entry = {
+        id: "m.gguf", blockCount: 36,
+        contextSize: 524288, attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    };
+    const kv = Offload.kvBytesFor(entry, false);
+    assert.ok(kv > 8192 * 1024 * 1024, "the cache alone must exceed the card");
+    assert.strictEqual(
+        Offload.autoKvOffload(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 4375023328, gpuLayers: 37 }), false
+    );
+    // A partial placement frees room: a cache that fits beside 20 layers stays in VRAM.
+    const smallCache = {
+        id: "m.gguf", blockCount: 36,
+        contextSize: 8192, attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    };
+    assert.strictEqual(
+        Offload.autoKvOffload(smallCache, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, gpuLayers: 20 }), true
+    );
+    // "all" means the full placement: 37 units of a 6.8 GiB model (6957 MiB) plus the 288 MiB
+    // cache sits under the 7372.8 MiB budget.
+    assert.strictEqual(
+        Offload.autoKvOffload(smallCache, { gpuActive: true, vramMiB: 8192, modelBytes: 6.8 * GiB, gpuLayers: "all" }), true
+    );
+    // Flash-attention off doubles the cache (f32, 576 MiB) and tips that start over.
+    assert.strictEqual(
+        Offload.autoKvOffload(smallCache, { gpuActive: true, vramMiB: 8192, modelBytes: 6.8 * GiB, gpuLayers: "all", flashAttnOff: true }), false
+    );
+});
+
+test("autoKvOffload keeps the engine default when it cannot size the start", () => {
+    const entry = { id: "m.gguf", blockCount: 36 };
+    // No GPU: the flag is inert there. No facts: nothing to size. Unknown placement: ditto.
+    assert.strictEqual(Offload.autoKvOffload(entry, { gpuActive: false, vramMiB: 8192, modelBytes: 5 * GiB, gpuLayers: 37 }), true);
+    assert.strictEqual(Offload.autoKvOffload(entry, { gpuActive: true, vramMiB: 8192, gpuLayers: 37 }), true);
+    assert.strictEqual(Offload.autoKvOffload(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 5 * GiB }), true);
+    assert.strictEqual(Offload.autoKvOffload({}, { gpuActive: true, vramMiB: 8192, modelBytes: 5 * GiB, gpuLayers: 37 }), true);
+});

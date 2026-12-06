@@ -515,6 +515,12 @@ async function startLocal(settings) {
                     offloadFold.gpuLayersAuto = record.gpuLayersAuto === true;
                 }
                 lastStartRecord.offload = Object.assign({}, lastStartRecord.offload, offloadFold);
+                // The cache placement the "auto" setting resolved for this model: display only,
+                // like the predicted layers - the recorded settings keep "auto", so the next
+                // start re-resolves on whatever card and model it finds.
+                if (record.kvOffload !== undefined && lastStartRecord) {
+                    lastStartRecord.kvOffload = record.kvOffload;
+                }
                 if (record.gpuLayersAuto === true) {
                     manager.setNote("The model does not fit the GPU by file size; starting with " +
                         record.gpuLayers + " GPU layers. Set the model's GPU layers to keep this permanently.");

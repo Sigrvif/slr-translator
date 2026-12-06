@@ -1293,6 +1293,82 @@ test("the prediction needs a GPU, like the size trigger it extends", async () =>
     }
 });
 
+// A weights-only card (the KV cache kept in system RAM) is exactly computable, and the engine's
+// fit has been measured under-placing such a start - trimming layers of a model whose weights
+// fit with room to spare, where the same start with an explicit full count ran fine. When the
+// estimate says the whole placement fits, auto starts at the full count instead.
+test("an auto entry with the KV cache in system RAM starts at the full count when the weights fit", async () => {
+    const logged = [];
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: NVIDIA GeForce GTX 1080 (8192 MiB, 8192 MiB free)\n",
+        modelBytes: () => 5 * GiB,
+        config: { platformKey: "linux-x64", modelsDir: "/models", port: 0, kvOffload: false },
+        log: (msg) => logged.push(msg)
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "m.gguf", contextSize: 524288, gpuLayers: "auto", modelPath: "/models/m.gguf", blockCount: 36 }]);
+    try {
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "37", "the full count replaces the fit");
+        assert.deepStrictEqual(state.loadModes, {
+            "m.gguf": { mode: "mmap", auto: true, gpuLayers: 37, gpuLayersAuto: true }
+        });
+        assert.ok(logged.some((m) => m.includes("m.gguf") && m.includes("lives in system RAM") && m.includes("all 37 GPU layers")),
+            "the takeover is logged with its reason");
+    } finally {
+        await manager.stop();
+    }
+});
+
+// The "auto" cache setting resolves per model once the card and the placement are known: the
+// cache rides in VRAM when it fits beside the layers, and goes to system RAM when it does not,
+// so no layer ever makes room for it.
+test("an auto cache setting rides in VRAM when it fits and goes to RAM when it does not", async () => {
+    const logged = [];
+    const makeEntry = (ctxSize) => ({
+        id: "m.gguf", contextSize: ctxSize, gpuLayers: "auto",
+        modelPath: "/models/m.gguf", blockCount: 36,
+        attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    });
+    // The reported shape: weights that fit, a cache that cannot - auto keeps the full
+    // placement and sends the cache to system RAM.
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: NVIDIA GeForce GTX 1080 (8192 MiB, 8192 MiB free)\n",
+        modelBytes: () => 4375023328,
+        config: { platformKey: "linux-x64", modelsDir: "/models", port: 0, kvOffload: "auto" },
+        log: (msg) => logged.push(msg)
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([makeEntry(524288)]);
+    try {
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "37", "the layers come first");
+        assert.ok(deps._servers[0].opts.args.includes("--no-kv-offload"), "the oversized cache goes to system RAM");
+        assert.strictEqual(deps._servers[0].opts.args.includes("--kv-offload"), false, "no --kv-offload beside it");
+        assert.strictEqual(state.loadModes["m.gguf"].kvOffload, false, "the decision reaches the record");
+        assert.ok(logged.some((m) => m.includes("m.gguf") && m.includes("keeping it in system RAM")),
+            "the fallback is logged with its reason");
+    } finally {
+        await manager.stop();
+    }
+    // A short context's cache fits beside the full placement, so it stays in VRAM.
+    const deps2 = makeDeps({
+        listDevices: async () => "  Vulkan0: NVIDIA GeForce GTX 1080 (8192 MiB, 8192 MiB free)\n",
+        modelBytes: () => 4375023328,
+        config: { platformKey: "linux-x64", modelsDir: "/models", port: 0, kvOffload: "auto" },
+        log: (msg) => logged.push(msg)
+    });
+    const manager2 = new RuntimeManager(deps2);
+    const state2 = await manager2.start([makeEntry(8192)]);
+    try {
+        assert.strictEqual(argOf(deps2._servers[0], "-ngl"), "37");
+        assert.ok(deps2._servers[0].opts.args.includes("--kv-offload"), "the fitting cache stays in VRAM");
+        assert.strictEqual(deps2._servers[0].opts.args.includes("--no-kv-offload"), false);
+        assert.strictEqual(state2.loadModes["m.gguf"].kvOffload, true);
+        assert.ok(logged.some((m) => m.includes("keeping it in VRAM")), "the keep is logged too");
+    } finally {
+        await manager2.stop();
+    }
+});
+
 // The caller sanity-checks any placement it reads back from the server against this, so a
 // buffer name it did not expect cannot be reported as VRAM.
 test("the selected device's memory is reported for placement sanity checks", async () => {

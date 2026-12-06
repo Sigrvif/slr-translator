@@ -294,3 +294,9 @@ test("the console modelBuffers path calls the module-level sanitiseBuffers, not 
     // The class is still needed for construction, so the fix must not remove it.
     assert.match(entry, /new ServerProcess\(/, "must still construct the class");
 });
+
+test("the console folds the manager's cache decision into its status record", () => {
+    const entry = read(TOOLS_DIR, "slr-runtime.js");
+    assert.match(entry, /lastStartRecord\.kvOffload = record\.kvOffload;/,
+        "the resolved cache placement must reach the console's status record");
+});

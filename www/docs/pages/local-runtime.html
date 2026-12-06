@@ -185,9 +185,15 @@ across requests, which cuts prompt processing dramatically: measured on the bund
 repeated 714-token prompt went from about 44 seconds to about 1.8 seconds, because 695 of the
 714 tokens came straight from the cache. Turning it off gives each slot its own cache, which
 uses more memory but can isolate very long concurrent requests.</p>
-<p><b>Local runtime KV cache in VRAM</b> (on by default) keeps the cache in VRAM next to the
-offloaded layers. Turn it off to keep the cache in system RAM, which frees VRAM for more model
-layers but makes every token slower, because the cache has to be read over the bus.</p>
+<p><b>Local runtime KV cache in VRAM</b> decides where the KV cache lives, per model the
+runtime serves. <b>auto</b> (the shipped default) keeps the cache in VRAM when it fits beside
+the model's layers, and keeps it in system RAM when it does not - the layers always come first,
+so a cache that does not fit never costs model layers (a cache forced into VRAM makes the
+engine's fit trade layers for it). <b>on</b> keeps the cache in VRAM unconditionally, which is
+faster as long as everything fits; <b>off</b> keeps it in system RAM unconditionally, which
+frees the most VRAM for layers but makes every token slower, because the cache has to be read
+over the bus. Installs that stored the older checkbox keep their choice: it appears as
+<b>on</b> or <b>off</b>.</p>
 <p>Three further <b>General settings</b> bound the memory the cache may use. They apply to every
 model the runtime serves, and group with the two settings above. <b>Local runtime prompt cache RAM
 (MiB)</b> caps the RAM the prompt cache may use (llama.cpp <code>--cache-ram</code>) and defaults
@@ -382,13 +388,20 @@ an exact count, which is how you <b>partially offload</b> a model that does not 
 that fit stay on the GPU and the rest are computed on the CPU. <b>0</b> keeps the whole model on
 the CPU. If a model is larger than your VRAM, lower this until it starts, then watch the
 throughput line in <b>Runtime Status</b> to find the best split.</p>
-<p>For <b>auto</b> the runtime also sizes the first attempt itself when the model clearly does
-not fit: the model file plus its paired draft and projector and an estimate of the KV cache are
-compared against the selected card, and a start that cannot fit begins at a layer count derived
-from those sizes instead of letting the engine's fit fail a full placement first. Such a count
-shows as <i>(estimated)</i> in the status line, with a note naming the <b>GPU layers</b> setting
-if you want to keep it permanently. A count you set yourself, <b>0</b> and <b>all</b> are always
-used exactly as written, and a start the sizes say fits is left to the engine's fit.</p>
+<p>For <b>auto</b> the runtime also sizes the first attempt itself in two situations. When the
+model plus its paired draft and projector and an estimate of the KV cache cannot fit the selected
+card, the start begins at a layer count derived from those sizes instead of letting the engine's
+fit fail a full placement first. And when the KV cache will live in system RAM - because
+<b>KV cache in VRAM</b> is <b>off</b>, or its <b>auto</b> decided the cache does not fit beside
+the layers - the card only holds the weights and the compute buffers, exactly what the sizes can
+measure, so a model whose weights fit starts at the full layer count directly: the engine's fit
+has been observed to trim such a start (balancing the paired draft or the desktop's share of the
+card against the model) where the same start with an exact count runs the whole model fine.
+Either way the count shows as <i>(estimated)</i> in the status line, with a note naming the
+<b>GPU layers</b> setting if you want to keep it permanently. A count you set yourself, <b>0</b>
+and <b>all</b> (every layer plus the output weights; the Models panel accepts the word) are
+always used exactly as written. With the cache in VRAM, a start the sizes say fits is left to
+the engine's fit, which trades layers against that cache.</p>
 <p><b>Local runtime VRAM headroom (MiB)</b> is a <b>General setting</b> (it applies to every
 model) that tells llama.cpp how much VRAM to leave free on the GPU when it works out how many
 layers to place (<code>--fit-target</code>). The engine's own default is <b>1024</b> MiB; the app
@@ -939,7 +952,10 @@ buffers need room too.</li>
 <p>When that estimate says a start will not fit, the runtime also sizes the first attempt itself:
 it begins at a GPU layer count derived from the same sizes instead of letting the engine's fit
 fail a full placement first - a mis-measured fit used to cost one failed load before the retry
-below could run. The status line marks such a count as <i>(estimated)</i>.</p>
+below could run. And when the KV cache lives in system RAM, the same sizes decide the whole
+placement: a model whose weights fit the card starts at the full count directly, because the
+fit has been observed to trim exactly such starts. The status line marks a count the runtime
+chose this way as <i>(estimated)</i>.</p>
 <p>If such a start fails anyway because the GPU ran out of memory during loading, the runtime
 derives a lower GPU layer count from what the failed load itself reported (how much memory it
 needed to free and how the model was placed) and retries once, saying so in the status line; a

@@ -1060,6 +1060,24 @@ test("runtimeProfilePatch coerces integer fields and omits a cleared or invalid 
     }
 });
 
+test("runtimeProfilePatch accepts the engine's 'all' for the GPU layer fields", () => {
+    // The panel's own description names 'all' ("N or 'all' places the whole model"); the parser
+    // used to store null for it, so the advertised word silently fell back to auto and never
+    // reached the server. The shipped build honours -ngl all (measured).
+    assert.deepStrictEqual(runtimeProfilePatch("gpuLayers", "all"), { gpuLayers: "all" });
+    assert.deepStrictEqual(runtimeProfilePatch("gpuLayers", " ALL "), { gpuLayers: "all" });
+    assert.deepStrictEqual(runtimeProfilePatch("draftGpuLayers", "All"), { draftGpuLayers: "all" });
+    // auto, a count, a cleared field and junk keep their existing behaviour.
+    assert.deepStrictEqual(runtimeProfilePatch("gpuLayers", "auto"), { gpuLayers: "auto" });
+    assert.deepStrictEqual(runtimeProfilePatch("gpuLayers", "37"), { gpuLayers: 37 });
+    assert.deepStrictEqual(runtimeProfilePatch("gpuLayers", ""), { gpuLayers: null });
+    assert.deepStrictEqual(runtimeProfilePatch("gpuLayers", "junk"), { gpuLayers: null });
+    // A stored "all" survives the profile round-trip like every other value.
+    const ModelProfiles = require(path.join(__dirname, "..", "..", "..", "..", "llmRuntime", "lib", "ModelProfiles.js"));
+    const map = ModelProfiles.setProfile({}, "m.gguf", runtimeProfilePatch("gpuLayers", "all"));
+    assert.strictEqual(ModelProfiles.resolveProfile(map, "m.gguf").gpuLayers, "all");
+});
+
 test("a cleared numeric field persists an explicit null so a stored override cannot survive", () => {
     const ModelProfiles = require(path.join(__dirname, "..", "..", "..", "..", "llmRuntime", "lib", "ModelProfiles.js"));
     let map = ModelProfiles.setProfile({}, "m.gguf", { contextLength: 8192, draftMax: 4, kvType: "q4_0" });
@@ -1830,4 +1848,18 @@ test("'None' is the bottom of the effort ladder, and it turns thinking off inste
     const budget = src.match(/id: 'runtimeReasoningBudget',[\s\S]*?\}\);/);
     assert.match(budget[0], /0: no thinking at all/);
     assert.match(budget[0], /barred from opening a thinking block/);
+});
+
+test("the KV cache option is a three-way select with a legacy-checkbox self-heal", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    assert.match(src, /id: 'runtimeKvOffload',[\s\S]{0,1200}?schemaOptions: \{ enum: \['auto', 'on', 'off'\] \}/,
+        "the setting must offer auto, on and off");
+    assert.match(src, /legacyKvOffload === true\) this\.optionRuntimeKvOffload\.setValue\('on'\)/,
+        "a stored checkbox true must map to the matching word");
+    assert.match(src, /legacyKvOffload === false\) this\.optionRuntimeKvOffload\.setValue\('off'\)/,
+        "a stored checkbox false must map to the matching word");
+    // The start passes the raw value through; StartConfig is the single place that maps the
+    // spellings, so a replay of an older record normalizes the same way a fresh start does.
+    assert.match(src, /readOption\(wrapper, 'optionRuntimeKvOffload', 'auto'\)/,
+        "the start read must pass the raw value through");
 });

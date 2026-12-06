@@ -978,3 +978,12 @@ test("the effort default and the thinking budget round-trip through laststart.js
         assert.strictEqual(replay.managerConfigPatch.reasoningBudget, 0);
     });
 });
+
+// The "auto" cache setting resolves per model at start; like the predicted layers, the resolved
+// placement is display-only - the persisted settings keep the word, so the next start
+// re-resolves on whatever card and model it finds.
+test("a resolved cache placement reaches the status record", () => {
+    const src = fs.readFileSync(ENTRY, "utf8");
+    assert.match(src, /_rt\.lastStart\.kvOffload = record\.kvOffload;/,
+        "the manager's cache decision must be folded into the status record");
+});

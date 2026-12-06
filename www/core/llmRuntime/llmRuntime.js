@@ -1219,6 +1219,12 @@ function startLocalInner(opts) {
                     offloadFold.gpuLayersAuto = record.gpuLayersAuto === true;
                 }
                 _rt.lastStart.offload = Object.assign({}, _rt.lastStart.offload, offloadFold);
+                // The cache placement the "auto" setting resolved for this model: display only,
+                // like the predicted layers - the persisted settings keep "auto", so the next
+                // start re-resolves on whatever card and model it finds.
+                if (record.kvOffload !== undefined && _rt.lastStart) {
+                    _rt.lastStart.kvOffload = record.kvOffload;
+                }
                 // Worth one permanent status line, like the out-of-memory retry's note: it says
                 // why "auto" starts at a count, and names the knob that makes it permanent.
                 if (record.gpuLayersAuto === true && rt.manager.setNote) {

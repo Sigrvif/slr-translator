@@ -282,3 +282,31 @@ test("--reasoning-effort and --reasoning-budget are emitted only where the serve
     assert.strictEqual(bare.indexOf("--reasoning-effort"), -1);
     assert.strictEqual(bare.indexOf("--reasoning-budget"), -1);
 });
+
+test("emits the engine's 'all' spelling verbatim for the GPU and draft layer counts", () => {
+    // -ngl all is the engine's own "every layer plus the output weights" (its --help names it);
+    // the shipped build honours it (measured: full model buffer on the GPU).
+    const a = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, { gpuLayers: "all" }), GLOBALS);
+    assert.ok(has(a, "-ngl", "all"));
+    const d = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, {
+        gpuLayers: "all", draftPath: "/models/draft.gguf", draftGpuLayers: "all", specType: "draft-dflash"
+    }), GLOBALS);
+    assert.ok(has(d, "--spec-draft-ngl", "all"));
+});
+
+test("a per-model cache placement overrides the server-level switch", () => {
+    // The "auto" setting is resolved per model at start and stamped on the entry; the stamp
+    // wins over the globals, which may still carry the unresolved word.
+    const off = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, { kvOffload: false }),
+        Object.assign({}, GLOBALS, { kvOffload: "auto" }));
+    assert.ok(off.includes("--no-kv-offload") && !off.includes("--kv-offload"));
+    const on = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, { kvOffload: true }),
+        Object.assign({}, GLOBALS, { kvOffload: "auto" }));
+    assert.ok(on.includes("--kv-offload") && !on.includes("--no-kv-offload"));
+    // Without a stamp the globals decide, and an unresolved "auto" falls to the engine's own
+    // default (offload on).
+    const globalOff = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { kvOffload: false }));
+    assert.ok(globalOff.includes("--no-kv-offload"));
+    const globalAuto = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { kvOffload: "auto" }));
+    assert.ok(globalAuto.includes("--kv-offload"));
+});

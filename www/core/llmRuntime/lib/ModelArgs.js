@@ -126,7 +126,12 @@ function buildModelArgs(entry, globals) {
     push(args, "--ctx-checkpoints", g.ctxCheckpoints);
     push(args, "--slot-save-path", g.slotSavePath);
     args.push(g.kvUnified === false ? "--no-kv-unified" : "--kv-unified");
-    args.push(g.kvOffload === false ? "--no-kv-offload" : "--kv-offload");
+    // The KV cache's placement. A per-model resolution wins: the "auto" setting is resolved at
+    // start, when the manager knows the card and the placement, and is stamped on the entry.
+    // Without one, the server-level switch stands, and the engine's own default (offload on)
+    // covers everything else - including an unresolved "auto" in the globals.
+    const kvOffload = model.kvOffload === undefined ? g.kvOffload !== false : model.kvOffload === true;
+    args.push(kvOffload ? "--kv-offload" : "--no-kv-offload");
     return args;
 }
 

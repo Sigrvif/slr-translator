@@ -260,7 +260,9 @@ function expertOverrideForEntry(entry, expertCount, fs, strict) {
 //   opts          - the settings object (startLocal opts, or the recorded settings from
 //                   laststart.json); every key the editor records is consumed:
 //                   modelId, draftMax, draftMin, contextLength, kvType (legacy single value,
-//                   split into kvTypeK/kvTypeV on the entries), kvUnified, kvOffload,
+//                   split into kvTypeK/kvTypeV on the entries), kvUnified, kvOffload (true,
+//                   false, or "auto" - booleans and 'on'/'off' are the explicit placements),
+
 //                   backend, gpuLayers, cpuMoe, cpuMoeLayers, splitMode, tensorSplit, mainGpu,
 //                   overrideTensor, expertCount, libDir, loadMode, modelsMax, sleepIdleSeconds,
 //                   threads, threadsBatch, cacheRam, ctxCheckpoints, cacheReuse,
@@ -384,9 +386,16 @@ function buildStartConfig(opts) {
     if (VALID_KV_TYPES.indexOf(kvType) === -1) {
         kvType = DEFAULT_KV_TYPE;
     }
-    // Unified KV and KV offload are on unless explicitly turned off.
+    // Unified KV and KV offload are on unless explicitly turned off. The cache placement
+    // carries one more value: "auto" (the select's middle choice, and the fallback for anything
+    // unrecognised). A stored boolean is the checkbox era's explicit choice and the select's
+    // 'on'/'off' mean the same; "auto" is resolved per model by the manager once it knows the
+    // card and the placement - the cache rides in VRAM when it fits beside the layers and goes
+    // to system RAM when it does not (see Offload.autoKvOffload).
     const kvUnified = !(settings.kvUnified === false);
-    const kvOffload = !(settings.kvOffload === false);
+    const kvOffload = settings.kvOffload === "off" || settings.kvOffload === false ? false
+        : settings.kvOffload === "on" || settings.kvOffload === true ? true
+        : "auto";
     patch.kvUnified = kvUnified;
     patch.kvOffload = kvOffload;
     // Reasoning is a server-side default, not a lock: a request that explicitly asks for

@@ -243,6 +243,11 @@ function runtimeProfilePatch(field, raw) {
         if (raw !== undefined && raw !== null) {
             var gtext = String(raw).trim();
             if (gtext.toLowerCase() === "auto") { patch[key] = "auto"; return patch; }
+            // "all" is the engine's own spelling for every layer plus the output weights, and
+            // the panel's own description names it; storing null here silently fell back to
+            // auto, so the advertised word never reached the server (-ngl all is honoured by
+            // the shipped build; measured).
+            if (gtext.toLowerCase() === "all") { patch[key] = "all"; return patch; }
             var gl = _profileInteger(gtext);
             if (gl !== undefined) { patch[key] = gl; return patch; }
         }
@@ -1517,12 +1522,29 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
         this.optionRuntimeKvOffload = new TranslationEngineOption_1.TranslationEngineOption({
             wrapper: this,
             id: 'runtimeKvOffload',
-            default: true,
-            description: "Keeps the KV cache in VRAM next to the offloaded layers (llama.cpp --kv-offload, the default). Turn this off to keep the cache in system RAM, which frees VRAM for more model layers but makes every token slower because the cache has to be read over the bus.",
+            default: 'auto',
+            description: "Where the KV cache lives.\n\nauto (the shipped default) puts the cache in VRAM when it fits beside the model's layers, and keeps it in system RAM when it does not - the layers always come first, so a cache that does not fit never costs model layers. on keeps the cache in VRAM unconditionally: for a cache larger than what is left of the card, the engine's fit then trades model layers for it. off keeps the cache in system RAM unconditionally, which frees the most VRAM for layers but makes every token slower because the cache has to be read over the bus.",
             name: 'Local runtime KV cache in VRAM',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
-            formType: 'checkbox'
+            formType: 'select',
+            schemaOptions: { enum: ['auto', 'on', 'off'] },
+            formOptions: {
+                titleMap: {
+                    'auto': 'auto (in VRAM when it fits beside the layers)',
+                    'on': 'on (always in VRAM)',
+                    'off': 'off (always in system RAM)'
+                }
+            }
         });
+        // The setting grew 'auto' out of a checkbox: a stored boolean from an older install is
+        // mapped to the matching word once, at construction, so the form and every read see one
+        // vocabulary and the next save persists the word. The config backend is a plain global
+        // object by the time engines construct; a read failure (tests without it) tolerates.
+        try {
+            var legacyKvOffload = this.optionRuntimeKvOffload.getValue();
+            if (legacyKvOffload === true) this.optionRuntimeKvOffload.setValue('on');
+            else if (legacyKvOffload === false) this.optionRuntimeKvOffload.setValue('off');
+        } catch (e) { /* no config backend here: the reads normalize booleans anyway */ }
 
         // Server-level KV cache limits. They apply to every model the runtime serves, because
         // they sit in the runtime's shared globals rather than on one model entry. The shipped
@@ -1748,7 +1770,10 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 if (isNaN(expertCount)) expertCount = undefined;
                                 var libDir = readOption(wrapper, 'optionRuntimeLibDir', '');
                                 var kvUnified = readOption(wrapper, 'optionRuntimeKvUnified', true) !== false;
-                                var kvOffload = readOption(wrapper, 'optionRuntimeKvOffload', true) !== false;
+                                // Passed raw: the select stores 'auto'/'on'/'off' and an older
+                                // install may still store a checkbox boolean. StartConfig maps
+                                // every spelling to the canonical value.
+                                var kvOffload = readOption(wrapper, 'optionRuntimeKvOffload', 'auto');
                                 // Server-level KV cache limits, applied to every child. Passed raw:
                                 // StartConfig parses and range-checks them, and a cleared field
                                 // falls back to the runtime's shipped default.
@@ -4774,7 +4799,7 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "kvTypeV", key: "rtProfile_kvTypeV", type: "select", title: "V cache type", desc: "Quantization of the attention value cache. Quantized V needs flash attention, which the bundled runtime always enables.", options: selectOptionsFrom(this.optionRuntimeKvType), value: fieldValue(profile.kvTypeV) },
             { field: "batchSize", key: "rtProfile_batchSize", type: "number", title: "Logical batch size", desc: "Prompt tokens processed per pass (llama.cpp --batch-size). Empty uses the runtime's default of 2048.", value: fieldValue(profile.batchSize) },
             { field: "ubatchSize", key: "rtProfile_ubatchSize", type: "number", title: "Physical batch size", desc: "Tokens in one compute step (llama.cpp --ubatch-size). Empty uses the default of 512; larger values raise peak memory, so keep it at or below the logical batch size.", value: fieldValue(profile.ubatchSize) },
-            { field: "gpuLayers", key: "rtProfile_gpuLayers", type: "text", title: "GPU layers", desc: "Layers to keep in VRAM, or auto.", placeholder: "auto", value: fieldValue(profile.gpuLayers) },
+            { field: "gpuLayers", key: "rtProfile_gpuLayers", type: "text", title: "GPU layers", desc: "Layers to keep in VRAM: auto, a count, or all (every layer plus the output weights). Clearing the field falls back to auto.", placeholder: "auto", value: fieldValue(profile.gpuLayers) },
             { field: "cpuMoe", key: "rtProfile_cpuMoe", type: "checkbox", title: "All MoE experts on CPU", desc: "Keep every MoE expert weight in system RAM for this model.", value: profile.cpuMoe === true },
             { field: "cpuMoeLayers", key: "rtProfile_cpuMoeLayers", type: "number", title: "MoE layers on CPU", desc: "Keep the first N layers' experts in system RAM. Empty lets llama.cpp decide.", value: fieldValue(profile.cpuMoeLayers) },
             { field: "moeCacheMib", key: "rtProfile_moeCacheMib", type: "number", title: "MoE GPU cache (MiB)", desc: "A cache in VRAM for the MoE expert weights that are kept in system RAM (llama.cpp --moe-cache-mib). Experts that fire often are mirrored onto the GPU instead of being re-read from RAM for every token, which can win back much of the speed the CPU placement costs. It only does anything while experts are on the CPU (MoE layers on CPU, or all MoE experts on CPU) and is ignored otherwise. Empty or 0 keeps the cache off. With several GPUs the cache is split between them like the layers (Tensor split).", value: fieldValue(profile.moeCacheMib) },

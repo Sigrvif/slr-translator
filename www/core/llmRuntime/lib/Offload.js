@@ -192,12 +192,23 @@ function isExplicitPartialOffload(entry) {
     return e.gpuLayers < e.blockCount + 1;
 }
 
+// The KV-cache estimate with the one server-level choice that changes its size applied:
+// without flash attention the cache is f32 regardless of the chosen type, twice the
+// estimate's assumed f16 element size.
+function kvBytesFor(entry, flashAttnOff) {
+    let kv = estimateKvBytes(entry);
+    if (kv > 0 && flashAttnOff === true) kv *= 2;
+    return kv;
+}
+
 // Everything a start reads into memory before the first request: the target file, the paired
-// draft and projector files, and the KV cache it will allocate. The caller's ctx carries the
-// file sizes it can measure; anything unknown contributes nothing.
+// draft and projector files, and the KV cache it will allocate. The cache term counts only
+// while it will actually live in VRAM (ctx.kvOffload false keeps it in system RAM, where it
+// contends with nothing the load mode cares about). The caller's ctx carries the file sizes it
+// can measure; anything unknown contributes nothing.
 function totalStartBytes(entry, ctx) {
     const c = ctx || {};
-    let total = estimateKvBytes(entry);
+    let total = c.kvOffload === false ? 0 : kvBytesFor(entry, c.flashAttnOff);
     const sizes = [c.modelBytes, c.draftBytes, c.mmprojBytes];
     for (let i = 0; i < sizes.length; i++) {
         const n = Number(sizes[i]);
@@ -236,10 +247,12 @@ function resolveAutoLoadMode(entry, ctx) {
 // the first byte is read, so the same numbers the load-mode recommendation uses also size an
 // initial partial offload: the file's bytes per -ngl unit (the blocks plus the output weights)
 // against the card minus everything else that must fit beside the weights. undefined leaves the
-// fit in charge - when the estimate says it fits, when the facts to size it are missing, or when
-// the entry names an explicit placement (a count, "all", 0), which is the user's word and is
-// never replaced. A derived count below 1 layer is undefined for the same reason the retry
-// refuses to empty the GPU: that is a move to the CPU, a decision for the user.
+// fit in charge - when the estimate says it fits (except when the KV cache lives in system RAM:
+// there the card holds only the weights, the estimate sizes that exactly, and the fit has been
+// measured under-placing such starts, so the full count is taken), when the facts to size it are
+// missing, or when the entry names an explicit placement (a count, "all", 0), which is the
+// user's word and is never replaced. A derived count below 1 layer is undefined for the same
+// reason the retry refuses to empty the GPU: that is a move to the CPU, a decision for the user.
 // `ctx` carries what the entry alone cannot: the selected card (gpuActive, vramMiB), the file
 // sizes, and the two server-level choices that change what fits beside the weights (kvOffload
 // false keeps the cache in RAM; flash-attn off forces the cache to f32, twice the estimate's
@@ -257,16 +270,55 @@ function autoGpuLayers(entry, ctx) {
     if (!isFinite(perUnit) || perUnit <= 0) return undefined;
     // The same fraction of the card `fitsInVram` judges against: KV cache and compute buffers
     // need room too, so a start that only just fits the file would still offload.
-    let reserved = estimateKvBytes(e);
-    if (reserved > 0 && c.flashAttnOff === true) reserved *= 2;
+    let reserved = kvBytesFor(e, c.flashAttnOff);
     if (c.kvOffload === false) reserved = 0;
     if (Number(c.mmprojBytes) > 0) reserved += Number(c.mmprojBytes);
     // The draft is a second placement the same child makes; while its own choice is also the
     // fit's, reserving its whole file keeps the target's count honest about sharing the card.
     if (e.draftPath && e.draftGpuLayers !== 0 && Number(c.draftBytes) > 0) reserved += Number(c.draftBytes);
     const layers = Math.floor((c.vramMiB * 1024 * 1024 * VRAM_FIT_FACTOR - reserved) / perUnit);
-    if (!isFinite(layers) || layers < 1 || layers >= units) return undefined;
+    if (!isFinite(layers) || layers < 1 || layers >= units) {
+        // When the whole placement fits and the KV cache lives in system RAM, take it: the card
+        // then holds only the weights and the compute buffers, which this estimate sizes
+        // exactly, and the engine's fit has been measured under-placing such a start - it
+        // balances its companions (a paired draft, the desktop's share of the card) against the
+        // target and trims layers the card could hold, where a manual full count starts and
+        // runs fine. With the cache in VRAM the fit has a real trade to make (layers against
+        // the cache), so it stays in charge.
+        if (c.kvOffload === false && isFinite(layers) && layers >= units) return units;
+        return undefined;
+    }
     return layers;
+}
+
+// The KV-cache placement for one model under the "auto" setting, decided from the placement
+// the start will use (`ctx.gpuLayers`: a count, "all" for every unit, or undefined when the
+// placement could not be sized): the cache rides in VRAM when it fits beside those layers, and
+// goes to system RAM when it does not. The layers are never trimmed to make room for the cache
+// - that priority is the reason the setting exists; with the cache forced into VRAM the
+// engine's fit was measured trading layers for it (25 of 37 units assigned on a start whose
+// weights fit with room to spare, where the same start with an explicit full count and the
+// cache in RAM ran the whole model fine). true means VRAM, false means system RAM. Unsizable
+// starts - no GPU (where the flag is inert), a missing file size or block count, an unknown
+// placement, a model without the cache facts - keep the engine's own default (true) rather
+// than guessing.
+function autoKvOffload(entry, ctx) {
+    const e = entry || {};
+    const c = ctx || {};
+    if (!c.gpuActive || !(Number(c.vramMiB) > 0)) return true;
+    const kvBytes = kvBytesFor(e, c.flashAttnOff);
+    if (!(kvBytes > 0)) return true;
+    const blocks = typeof e.blockCount === "number" && e.blockCount > 0 ? e.blockCount : null;
+    const bytes = Number(c.modelBytes);
+    if (!blocks || !isFinite(bytes) || bytes <= 0) return true;
+    const units = blocks + 1;
+    const placed = c.gpuLayers === "all" ? units
+        : (typeof c.gpuLayers === "number" && Number.isInteger(c.gpuLayers) && c.gpuLayers > 0 && c.gpuLayers <= units ? c.gpuLayers : null);
+    if (placed === null) return true;
+    let reserved = placed * (bytes / units);
+    if (Number(c.mmprojBytes) > 0) reserved += Number(c.mmprojBytes);
+    if (e.draftPath && e.draftGpuLayers !== 0 && Number(c.draftBytes) > 0) reserved += Number(c.draftBytes);
+    return reserved + kvBytes <= c.vramMiB * 1024 * 1024 * VRAM_FIT_FACTOR;
 }
 
 // The load mode actually used when the caller did not name one. An explicit mode always wins,
@@ -353,6 +405,8 @@ module.exports = {
     resolveAutoLoadMode,
     fitsInVram,
     autoGpuLayers,
+    autoKvOffload,
+    kvBytesFor,
     estimateKvBytes,
     isExplicitPartialOffload,
     totalStartBytes,

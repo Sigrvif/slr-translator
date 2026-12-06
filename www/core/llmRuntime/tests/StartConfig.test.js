@@ -68,7 +68,10 @@ test("maps the recorded settings onto a manager config patch without touching an
 test("an empty settings object produces the shipped defaults", () => {
     const cfg = build({});
     assert.strictEqual(cfg.managerConfigPatch.kvUnified, true);
-    assert.strictEqual(cfg.managerConfigPatch.kvOffload, true);
+    // The shipped cache placement is "auto": the manager resolves it per model once it knows
+    // the card and the placement (in VRAM when it fits beside the layers, system RAM when it
+    // does not). An explicit boolean or 'on'/'off' stays exactly as given.
+    assert.strictEqual(cfg.managerConfigPatch.kvOffload, "auto");
     assert.strictEqual(cfg.managerConfigPatch.modelsMax, DEFAULT_CONFIG.modelsMax);
     assert.strictEqual(cfg.managerConfigPatch.sleepIdleSeconds, 0);
     assert.strictEqual(cfg.managerConfigPatch.threads, 0);
@@ -823,4 +826,18 @@ test("an effort default of none is kept as the level it is", () => {
     const cfg = build({ opts: { modelId: "m1.gguf", reasoning: "on", reasoningEffort: "none" } });
     assert.strictEqual(cfg.managerConfigPatch.reasoningEffort, "none",
         "the bottom of the ladder the model offers; the front door enforces it, so no flag is needed for it");
+});
+
+test("the KV cache placement accepts every spelling and maps to the canonical three", () => {
+    // The select's words and the checkbox era's booleans are the explicit placements; the
+    // select's "auto" - and anything unrecognised, including an absent key - is the layers-first
+    // resolution the manager runs once it knows the card.
+    assert.strictEqual(build({ opts: { kvOffload: true } }).managerConfigPatch.kvOffload, true);
+    assert.strictEqual(build({ opts: { kvOffload: false } }).managerConfigPatch.kvOffload, false);
+    assert.strictEqual(build({ opts: { kvOffload: "on" } }).managerConfigPatch.kvOffload, true);
+    assert.strictEqual(build({ opts: { kvOffload: "off" } }).managerConfigPatch.kvOffload, false);
+    assert.strictEqual(build({ opts: { kvOffload: "auto" } }).managerConfigPatch.kvOffload, "auto");
+    assert.strictEqual(build({ opts: { kvOffload: "junk" } }).managerConfigPatch.kvOffload, "auto");
+    assert.strictEqual(build({}).managerConfigPatch.kvOffload, "auto");
+    assert.strictEqual(build({}).kvOffload, "auto", "the resolved word travels for the status and the record");
 });

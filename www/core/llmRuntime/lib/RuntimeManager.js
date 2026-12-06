@@ -338,25 +338,27 @@ class RuntimeManager {
 
     // Resolve the size-based half of the placement decisions. The tuning pass in the caller
     // cannot know which GPU will be selected, so this runs here, where the device and the
-    // models are both known. Two resolutions per entry:
+    // models are both known. Three resolutions per entry:
     //   - autoGpuLayers replaces the engine's fit with a size-derived starting layer count when
-    //     the files plus KV cache clearly cannot fit the card. The fit's trial measurements can
-    //     come out wrong (it has measured placing every layer right after printing how much to
-    //     reduce by), and the failed child then costs a whole model read before the caller's
-    //     retry derives what this estimate already knew. Only "auto" placements are replaced;
-    //     an explicit count, "all" or 0 is the user's word.
-    //   - resolveLoadMode keeps its existing role, judging the entry as adjusted: a predicted
-    //     partial offload lands on load-mode none exactly like a manual one. An entry that
-    //     already carries a mode - an explicit choice, or a tuning-time recommendation - is
-    //     left exactly as it is.
-    // What was applied is recorded per model id (mode, and the layers when predicted), so the
-    // callers can report the real placement rather than the requested one.
+    //     the files plus KV cache clearly cannot fit the card, and takes the full placement when
+    //     the cache lives in system RAM and the weights fit (the fit has been measured
+    //     under-placing such starts). Under the "auto" cache setting the estimate always works
+    //     with the cache out of VRAM - the layers are never trimmed for the cache. Only "auto"
+    //     placements are replaced; an explicit count, "all" or 0 is the user's word.
+    //   - autoKvOffload resolves the "auto" cache setting per model: the cache rides in VRAM
+    //     when it fits beside the placement, and goes to system RAM when it does not. Explicit
+    //     choices pass through untouched.
+    //   - resolveLoadMode judges the entry as adjusted (a predicted partial offload lands on
+    //     load-mode none exactly like a manual one), against the effective cache placement.
+    // What was applied is recorded per model id (mode, and the layers and cache placement when
+    // resolved), so the callers can report the real placement rather than the requested one.
     _applyLoadModeForFit(models, selection, device) {
         const list = Array.isArray(models) ? models : [];
         const vramMiB = device ? device.memoryMiB : null;
         const gpuActive = selection.backend !== "cpu" && !!device;
         const bytesOf = (p) => (p ? this.modelBytes(p) : null);
-        const kvOffload = this.config.kvOffload !== false;
+        const kvAuto = this.config.kvOffload === "auto";
+        const kvSetting = kvAuto ? null : this.config.kvOffload !== false;
         const flashAttnOff = this.config.flashAttn === "off" || this.config.flashAttn === false;
         const applied = {};
         const out = list.map((entry) => {
@@ -367,14 +369,38 @@ class RuntimeManager {
                 modelBytes: bytesOf(entry.modelPath),
                 draftBytes: bytesOf(entry.draftPath),
                 mmprojBytes: bytesOf(entry.mmprojPath),
-                kvOffload: kvOffload, flashAttnOff: flashAttnOff
+                kvOffload: kvAuto ? false : kvSetting, flashAttnOff: flashAttnOff
             });
             if (predicted !== undefined) {
-                this.log(entry.id + ": the model plus its KV cache and companions do not fit " +
-                    (device && device.name ? device.name : "the selected GPU") + " (" + vramMiB +
-                    " MiB) by file size; starting with " + predicted + " of " + (entry.blockCount + 1) +
-                    " GPU layers instead of the automatic fit");
+                this.log(entry.id + ": " + (predicted === entry.blockCount + 1
+                    ? "the KV cache lives in system RAM and the whole model fits " +
+                        (device && device.name ? device.name : "the selected GPU") + " (" + vramMiB +
+                        " MiB); starting with all " + predicted + " GPU layers instead of the automatic fit"
+                    : "the model plus its KV cache and companions do not fit " +
+                        (device && device.name ? device.name : "the selected GPU") + " (" + vramMiB +
+                        " MiB) by file size; starting with " + predicted + " of " + (entry.blockCount + 1) +
+                        " GPU layers instead of the automatic fit"));
                 resolved = Object.assign({}, entry, { gpuLayers: predicted });
+            }
+            // The "auto" cache setting resolves per model now: against the placement this start
+            // will use (the predicted count, or the user's own), so the cache goes to system RAM
+            // whenever it cannot sit beside the layers.
+            if (kvAuto) {
+                const kvDecision = Offload.autoKvOffload(resolved, {
+                    gpuActive: gpuActive, vramMiB: vramMiB,
+                    modelBytes: bytesOf(resolved.modelPath),
+                    draftBytes: bytesOf(resolved.draftPath),
+                    mmprojBytes: bytesOf(resolved.mmprojPath),
+                    flashAttnOff: flashAttnOff,
+                    gpuLayers: resolved.gpuLayers
+                });
+                if (gpuActive) {
+                    const kvMiB = Math.round(Offload.kvBytesFor(resolved, flashAttnOff) / 1048576);
+                    this.log(entry.id + ": the KV cache (" + kvMiB + " MiB) " + (kvDecision
+                        ? "fits beside the model on " + (device && device.name ? device.name : "the GPU") + "; keeping it in VRAM"
+                        : "does not fit beside the model on " + (device && device.name ? device.name : "the GPU") + "; keeping it in system RAM so no layer has to make room for it"));
+                }
+                resolved = Object.assign({}, resolved, { kvOffload: kvDecision });
             }
             if (resolved.loadMode) {
                 // Already decided during tuning: either the user's own choice, or the
@@ -388,7 +414,8 @@ class RuntimeManager {
                     gpuActive: gpuActive, vramMiB: vramMiB,
                     modelBytes: bytesOf(resolved.modelPath),
                     draftBytes: bytesOf(resolved.draftPath),
-                    mmprojBytes: bytesOf(resolved.mmprojPath)
+                    mmprojBytes: bytesOf(resolved.mmprojPath),
+                    kvOffload: kvAuto ? resolved.kvOffload : kvSetting
                 });
                 // Nothing emitted means llama.cpp's own default, which is mmap. Recording it makes
                 // the status line able to say what auto settled on rather than showing nothing.
@@ -399,6 +426,7 @@ class RuntimeManager {
                 applied[entry.id].gpuLayers = predicted;
                 applied[entry.id].gpuLayersAuto = true;
             }
+            if (kvAuto) applied[entry.id].kvOffload = resolved.kvOffload;
             return resolved;
         });
         this._pendingLoadModes = applied;
