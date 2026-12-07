@@ -37,7 +37,7 @@ function lib(name) { return require(nodePath.join(libDir, name)); }
 
 // Pinned deliberately - must match RUNTIME_VERSION in www/core/llmRuntime/llmRuntime.js.
 // Updating the runtime means shipping a new llama/<version>/ dir and bumping both.
-const RUNTIME_VERSION = "b12855-mix-86f7dbf";
+const RUNTIME_VERSION = "b13029-mix-3d14997";
 
 // Matches RuntimeManager.DEFAULT_CONFIG.port: a blank recorded port means the shipped
 // default, never "pick one".
@@ -430,7 +430,7 @@ function offloadOfEntry(entry) {
     if (!entry) return {};
     const out = {};
     if (entry.gpuLayers !== undefined) out.gpuLayers = entry.gpuLayers;
-    const keys = ["cpuMoe", "cpuMoeLayers", "splitMode", "tensorSplit", "mainGpu", "overrideTensor", "loadMode", "loadModeAuto",
+    const keys = ["cpuMoe", "cpuMoeLayers", "moeCacheMib", "splitMode", "tensorSplit", "mainGpu", "overrideTensor", "loadMode", "loadModeAuto",
         "draftGpuLayers", "draftCpuMoe", "draftCpuMoeLayers", "fitTarget"];
     for (let i = 0; i < keys.length; i++) {
         if (entry[keys[i]] !== undefined) out[keys[i]] = entry[keys[i]];
@@ -514,6 +514,11 @@ async function startLocal(settings) {
                     offloadFold.gpuLayers = record.gpuLayers;
                     offloadFold.gpuLayersAuto = record.gpuLayersAuto === true;
                 }
+                // The MoE strategy's placement (experts on CPU, the MoE GPU cache size): display
+                // only, like the predicted layers - the persisted settings keep unset, so the
+                // next start re-resolves.
+                if (record.cpuMoe === true) offloadFold.cpuMoe = true;
+                if (record.moeCacheMib !== undefined) offloadFold.moeCacheMib = record.moeCacheMib;
                 lastStartRecord.offload = Object.assign({}, lastStartRecord.offload, offloadFold);
                 // The cache placement the "auto" setting resolved for this model: display only,
                 // like the predicted layers - the recorded settings keep "auto", so the next
@@ -521,10 +526,10 @@ async function startLocal(settings) {
                 if (record.kvOffload !== undefined && lastStartRecord) {
                     lastStartRecord.kvOffload = record.kvOffload;
                 }
-                if (record.gpuLayersAuto === true) {
-                    manager.setNote("The model does not fit the GPU by file size; starting with " +
-                        record.gpuLayers + " GPU layers. Set the model's GPU layers to keep this permanently.");
-                }
+                // The placement note's wording follows what the estimate decided (does not fit,
+                // or the weights-only takeover where the model fits) - see RuntimeStatus.placementNote.
+                const placementNote = RuntimeStatus.placementNote(record, lastEntry);
+                if (placementNote) manager.setNote(placementNote);
             }
         } catch (err) { /* status is best-effort */ }
         return state;

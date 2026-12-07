@@ -3,7 +3,9 @@
 SLR Translator ships a llama.cpp build under `runtime/<tag>/` (the CPU and Vulkan backends) and
 offers CUDA and ROCm as optional drop-in packs. `dev/update-llama-runtime.js` performs the
 refresh. This page explains what it does, what the machine needs, how to read its output, and
-which decisions stay with a person.
+which decisions stay with a person. It is written to be followable by hand: every command an
+operator (human or agent) needs is in here, so a user who wants the newest build before a
+release ships it can run the update themselves from an unpacked app copy.
 
 ## What the updater does
 
@@ -54,6 +56,48 @@ anything (and reports when the release has moved on from the installed build —
   archive: re-run the updater there, or extract the release's Linux tarball over
   `runtime/<tag>/linux-x64` with `tar`. The host-dependent choices are covered by
   `dev/tests/hostPlatform.test.js`; a complete run on Windows has not been done yet.
+
+### Symlink privilege on Windows
+
+Creating symbolic links needs the `SeCreateSymbolicLinkPrivilege` right, which a normal Windows
+process does not hold. Without it the extractors cannot create the payload's `lib*.so →
+lib*.so.<version>` links: they leave zero-byte stubs, which the fetch script then resolves to a
+byte-identical copy of each link's target. Everything still verifies and runs, but every
+symlinked library is archived several times over, and the Linux packs grow about 1.4× (measured
+on b13029: the nine Linux packs 1.80 GB → 2.49 GB; a ROCm pack 60 MB → 161 MB).
+
+The right can be granted three ways, best first:
+
+1. **Developer Mode** — Settings → Update & Security → For developers → Developer Mode on.
+   Since Windows 10 1703 this lets any process create symlinks without elevation. One toggle,
+   and it is a machine-wide (mild) security relaxation: unprivileged processes can plant
+   symlinks, which is a classic DLL-redirect vector. On a build machine that is fine; on a
+   daily machine, toggle it for the update session and back off afterwards.
+2. **An elevated console** — start the console that runs the updater with "Run as
+   administrator". Administrators hold the right in their elevated token; no toggle needed.
+3. **Local Security Policy** (Pro editions) — `secpol.msc` → Local Policies → User Rights
+   Assignment → *Create symbolic links*, add the account, sign out and in. Windows Home has no
+   `secpol.msc`.
+
+Inside WSL none of this applies: symlinks and permission bits work natively there, which is why
+WSL produces the cleanest Windows-hosted cuts.
+
+What privilege **cannot** fix: 7-Zip on Windows cannot store POSIX permission bits, because
+Windows files have none — archives cut there record no mode bits and extract as 644 on Linux.
+That matters less than it sounds. The optional packs contain no executables at all (only
+backend libraries, the pack descriptor and `INSTALL.txt`), and shared libraries load without
+the bit; the base payload's executables ship inside the release archives, which
+`dev/pack-release.sh` builds on Linux, and the app's launcher self-repair re-executes every ELF
+in the tree at the first app or SLR Runtime launch anyway.
+
+**Agents running this update must make the choice visible to the user.** Turning Developer Mode
+on, or running an elevated console, is the user's decision and a user action — the updater
+cannot do it for them. Before cutting the Linux payload or packs on Windows, check whether
+symlinks work (the fetch script's log says when it resolves stubs) and tell the user: say that
+symlink creation failed or will fail, that enabling Developer Mode or running the console
+elevated makes the packs smaller and cleaner, and that the update also works without it. The
+same applies to the HIP SDK step of the ROCm 6 build below: it needs a user-downloaded installer
+and a user-chosen directory.
 - **Both app copies** under one workspace root — `SLR Translator` and `SLR Translator Linux` —
   each with its `node_modules` (the `7za` that extracts and packs comes from `7zip-bin`). The
   root is the parent of the tree the updater runs from; `--root` overrides it.
@@ -131,7 +175,23 @@ The app knows both failure lines (`www/core/llmRuntime/lib/KernelImageFailure.js
 driver version needed instead of the raw CUDA message; on `auto` it starts on the next backend.
 The driver versions in the packs' `INSTALL.txt` (`installText()` in the updater: 570.65 on
 Windows, 570.26 on Linux for the CUDA 12.8 generation) follow from the release's PTX version. When
-that changes, change them there and in the sentence in `www/docs/pages/local-runtime.html`.
+that changes, change them there and in the sentence in `www/docs/pages/local-runtime.html`. Note
+these driver floors apply to *PTX translation only* — a pack whose kernels are all compiled (the
+legacy pack after the precompile above) runs on any driver of the same CUDA major generation.
+
+The Windows packs also swap the CUDA runtime itself. The ggml-org companion for Windows is the
+CUDA **12.4** runtime (`cudart-llama-bin-win-cuda-12.4-x64.zip` — no 12.8 companion exists), but
+the CUDA 12.8-built backend imports an entry that the 12.4 `cudart64_12.dll` does not export
+(`cudaMemcpyBatchAsync`): the DLL fails to load with `ERROR_PROC_NOT_FOUND`, the backend silently
+drops, and `--list-devices` reports only Vulkan — measured on a Pascal box with driver 560.94,
+where the identical 12.4 companion of the previous build had worked. For the Windows CUDA packs
+the updater therefore replaces the companion's `cudart64_12.dll` with NVIDIA's own 12.8
+redistribution (`PackPlan.NVIDIA_CUDART_REDIST`: URL, archive hash and DLL hash are pinned, and a
+mismatch aborts the cut). `cublas64_12.dll` / `cublasLt64_12.dll` stay from the companion and
+resolve. The Linux companion comes from the same unsloth build as the backend and needs none of
+this. When a future build moves to CUDA 13, the pin moves to the matching NVIDIA redist — and the
+minimum driver moves with it (13.x needs driver 580+, past what Pascal boxes can run; the legacy
+pack is exactly what keeps those working).
 
 ### Reading what a release really covers
 
@@ -161,6 +221,27 @@ HIP SDK 7.x runs on Windows 11 only, and nobody publishes HIP-6 Windows assets.
 on any Windows machine with that SDK (`-HipPath`; installed or carved out of its MSI, the SDK is
 relocatable) and Visual Studio's C++ toolchain; no AMD GPU is needed to build — which also means
 the build cannot prove that the kernels run.
+
+Where the HIP SDK actually comes from — this is the part that is not obvious, and the reason an
+update run on Windows stalls until a human helps:
+
+- AMD publishes no standalone SDK download for HIP 6.4.2 on Windows. The only source is the
+  driver-size bundle `AMD-Software-PRO-Edition-25.Q3-Win10-Win11-For-HIP.exe` (about 1.6 GB) on
+  AMD's ROCm/HIP SDK pages. Downloading it is a user step (account, license click-through).
+- A complete, relocatable SDK tree can be carved out of that bundle without installing the
+  driver: let the installer unpack its payload (or extract it), then run an administrative
+  image extraction of the payload MSI, `msiexec /a <payload.msi> TARGETDIR=<dir>` — the
+  result is a full `6.4` tree with the whole toolchain, every DLL, the
+  `rocblas\library` kernel packages (851 files) and `hipblaslt\library` (1176 files),
+  and the CMake configs. Point `-HipPath` at it.
+- Two things have been measured to go wrong with shortcuts. The slim "SDK Core" option of the
+  normal installer **lacks the BLAS libraries** the build needs (it has the toolchain and
+  headers, but no `rocblas`/`hipblaslt` kernel packages), so a build against it fails late;
+  and a SDK tree left under the installer's default location can carry restrictive ACLs —
+  copy the carved tree somewhere writable before building.
+- The build also needs Visual Studio's C++ workload (MSVC, `cmake`, `ninja` come with it) and,
+  for unpacking the source archive, Python 3 with `pip install zstd` when the interpreter is
+  older than 3.14.
 
 - Five of the seven families — gfx103X, gfx110X, gfx1150, gfx1151, gfx120X — because the 6.4 SDK
   ships BLAS kernels for only those. An arch without kernels is left out on purpose: the backend

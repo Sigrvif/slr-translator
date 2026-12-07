@@ -202,6 +202,20 @@ function readModelFile({ filePath, fs, readMetadata, readTensorNames }) {
     info.id = nodePath.basename(filePath);
     info.path = filePath;
     info.bytes = bytes;
+    // The bytes carried by the expert tensors (the "…exps" weights). Together with the file
+    // size this splits an MoE model into the part that has to sit beside the compute buffers
+    // and the part `--cpu-moe` can keep in system RAM, which the auto placement's MoE strategy
+    // sizes. null for a dense model or when the tensor directory cannot be read; stored with
+    // the other facts like the expert counts.
+    info.expertBytes = null;
+    if (info.expertCount !== null && info.expertCount > 0 && bytes !== null) {
+        const layout = GgufMeta.readTensorLayout({ filePath: filePath, fs: fs });
+        if (layout) {
+            let sum = 0;
+            for (const t of layout.tensors) if (t.name.indexOf("exps") !== -1) sum += t.bytes;
+            if (sum > 0 && sum < bytes) info.expertBytes = sum;
+        }
+    }
     return info;
 }
 

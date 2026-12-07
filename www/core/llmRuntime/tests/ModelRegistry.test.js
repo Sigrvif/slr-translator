@@ -73,6 +73,35 @@ test("buildModelEntries carries the KV-sizing facts and the draft's expert count
     assert.strictEqual(target.draftExpertCount, 64);
 });
 
+test("buildModelEntries carries the expert-byte split the MoE auto placement sizes", () => {
+    const dir = tmpDir();
+    const modelsDir = path.join(dir, "models");
+    fs.mkdirSync(modelsDir, { recursive: true });
+    writeFile(path.join(modelsDir, "Moe.gguf"), "moe");
+    const bytes = 14 * 1024 * 1024 * 1024, expertBytes = 12 * 1024 * 1024 * 1024;
+    const entries = ModelRegistry.buildModelEntries({
+        modelsDir,
+        registryPath: path.join(dir, "drafts.json"),
+        fs,
+        onError: () => {},
+        readInfo: (filePath) => stubReadInfo(filePath, {
+            expertCount: 128, bytes: bytes, expertBytes: expertBytes
+        })
+    });
+    const target = entries.find((e) => e.id === "Moe.gguf");
+    assert.strictEqual(target.bytes, bytes);
+    assert.strictEqual(target.expertBytes, expertBytes);
+    // A dense model carries no split, mirroring its expert count.
+    const dense = ModelRegistry.buildModelEntries({
+        modelsDir,
+        registryPath: path.join(dir, "drafts.json"),
+        fs,
+        onError: () => {},
+        readInfo: (filePath) => stubReadInfo(filePath, { expertCount: null, bytes: bytes })
+    });
+    assert.strictEqual(dense.find((e) => e.id === "Moe.gguf").expertBytes, null);
+});
+
 test("buildModelEntries reports a null draft expert count for a dense draft", () => {
     const dir = tmpDir();
     const modelsDir = path.join(dir, "models");

@@ -202,6 +202,16 @@ test("describeOffload names only the settings the entry carries", () => {
         RuntimeStatus.describeOffload({ id: "m.gguf", gpuLayers: 35, gpuLayersAuto: true }),
         "Offload: GPU layers: 35 (estimated)"
     );
+    // The MoE strategy's placement reads as one line: experts on CPU, the cache size beside it.
+    assert.strictEqual(
+        RuntimeStatus.describeOffload({ id: "m.gguf", gpuLayers: 37, cpuMoe: true, moeCacheMib: 5324 }),
+        "Offload: GPU layers: 37, MoE experts: all on CPU, MoE GPU cache: 5324 MiB"
+    );
+    // An unset or zero cache is not named.
+    assert.strictEqual(
+        RuntimeStatus.describeOffload({ id: "m.gguf", cpuMoe: true, moeCacheMib: 0 }),
+        "Offload: GPU layers: auto, MoE experts: all on CPU"
+    );
 });
 
 test("describe includes the offload line", () => {
@@ -769,4 +779,37 @@ test("describeSpec reports an explicitly disabled speculation instead of a missi
         RuntimeStatus.describeSpec({ id: "m.gguf", draftPath: null, specType: null }),
         "Speculative decoding: none (no draft model detected for this model)"
     );
+});
+
+// The note for a runtime-chosen placement must follow what the estimate decided: a partial
+// count is a model that does not fit by file size, but the full count is the weights-only
+// takeover - there the model fits and everything is offloaded, and "does not fit" would
+// contradict the placement line above it.
+test("placementNote names the takeover for a full count and the fit for a partial one", () => {
+    const entry = { id: "m.gguf", blockCount: 36 };
+    assert.strictEqual(
+        RuntimeStatus.placementNote({ gpuLayers: 37, gpuLayersAuto: true }, entry),
+        "The KV cache lives in system RAM and the whole model fits the GPU; starting with " +
+        "all 37 GPU layers (estimated). Set the model's GPU layers to keep this permanently."
+    );
+    // The MoE strategy takes the whole placement with the cache wherever the KV placement put
+    // it, so the note names the strategy without claiming where the cache lives.
+    assert.strictEqual(
+        RuntimeStatus.placementNote({ gpuLayers: 37, gpuLayersAuto: true, cpuMoe: true, moeCacheMib: 5431 }, entry),
+        "MoE placement: every layer is assigned to the GPU and the expert weights live in " +
+        "system RAM; starting with all 37 GPU layers (estimated). Set the model's GPU layers " +
+        "to keep this permanently."
+    );
+    assert.strictEqual(
+        RuntimeStatus.placementNote({ gpuLayers: 24, gpuLayersAuto: true }, entry),
+        "The model does not fit the GPU by file size; starting with 24 of 37 GPU layers. " +
+        "Set the model's GPU layers to keep this permanently."
+    );
+    // Without the block count the partial wording keeps just the count.
+    assert.match(RuntimeStatus.placementNote({ gpuLayers: 24, gpuLayersAuto: true }, { id: "m.gguf" }),
+        /^The model does not fit the GPU by file size; starting with 24 GPU layers\./);
+    // Nothing to say without an estimated placement.
+    assert.strictEqual(RuntimeStatus.placementNote({ gpuLayers: 12 }, entry), null);
+    assert.strictEqual(RuntimeStatus.placementNote({ gpuLayers: 37, gpuLayersAuto: false }, entry), null);
+    assert.strictEqual(RuntimeStatus.placementNote(null, entry), null);
 });

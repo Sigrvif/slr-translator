@@ -112,6 +112,25 @@ function assetName(tag, platformKey, backend, remote, gfx, sub) {
 // The CUDA runtime archive. Its name carries no release tag on Windows and is downloaded in
 // addition to the backend build; the Linux one carries the tag. Without it a CUDA pack would
 // depend on a system CUDA install, which the pack must never do.
+// NVIDIA's own redistribution of the CUDA runtime the Windows backend needs. The ggml-org
+// Windows companion (cudart-llama-bin-win-cuda-12.4-x64.zip) carries the CUDA 12.4
+// cudart64_12.dll, but the CUDA 12.8-built backend imports an entry that DLL does not export
+// (cudaMemcpyBatchAsync): LoadLibrary fails with ERROR_PROC_NOT_FOUND and the CUDA backend
+// silently drops, leaving Vulkan only - measured on a Pascal box with driver 560.94, where the
+// identical 12.4 companion of the previous build had worked. The updater therefore replaces
+// the companion's cudart with NVIDIA's 12.8 redistribution; cublas/cublasLt stay from the
+// companion and resolve. Version, archive hash and the DLL's hash are pinned: a re-uploaded
+// archive cannot pass unnoticed, and an update to a newer backend build means bumping this pin
+// to the matching NVIDIA redist version.
+const NVIDIA_CUDART_REDIST = {
+    version: "12.8.90",
+    url: "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip",
+    sha256: "4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b",
+    entry: "cuda_cudart-windows-x86_64-12.8.90-archive/bin/cudart64_12.dll",
+    dll: "cudart64_12.dll",
+    dllSha256: "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+};
+
 function cudartAssetName(platformKey, backend, tag) {
     const entry = backendAsset(platformKey, backend);
     if (!entry.cudart) {
@@ -262,6 +281,7 @@ function planExtraFiles({ platformKey, vcruntimeDir, fs, path }) {
 }
 
 module.exports = {
+    NVIDIA_CUDART_REDIST,
     assetName, cudartAssetName, availableBackends, backendAsset, pickAsset,
     shouldKeep, buildManifest, buildPackDescriptor, runtimeExtraFiles, planExtraFiles,
     remoteRepo, UNSLOTH_ROCM_GFX

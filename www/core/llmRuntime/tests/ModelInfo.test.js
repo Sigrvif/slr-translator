@@ -425,3 +425,47 @@ test("classifyModel exposes the GGUF general.file_type enum", () => {
     // Absent -> null, so the registry can emit "".
     assert.strictEqual(ModelInfo.classifyModel(PLAIN, 381).fileType, null);
 });
+
+// readTensorLayout splits the file by tensor offsets so the auto placement can size the MoE
+// strategy: the "…exps" tensors are the part --cpu-moe can keep in system RAM; everything else
+// has to sit beside the compute buffers.
+test("readModelFile splits an MoE file into expert and non-expert bytes", () => {
+    // A small builder for a GGUF with a real tensor directory: header, metadata, the tensor
+    // records, padding to the 32-byte alignment, then tensor data to the end of the file.
+    function writeGguf(filePath, kvs, records) {
+        const parts = [Buffer.from("GGUF", "ascii"), u32(3), u64(records.length), u64(kvs.length)];
+        for (const kv of kvs) parts.push(kv[0], kv[1], kv[2]);
+        for (const [name, offset] of records) parts.push(str(name), u32(2), u64(4), u64(8), u32(1), u64(offset));
+        const headSize = Buffer.concat(parts).length;
+        parts.push(Buffer.alloc(Math.ceil(headSize / 32) * 32 - headSize));
+        parts.push(Buffer.alloc(2048)); // data to the end of the file, past the last offset
+        fs.writeFileSync(filePath, Buffer.concat(parts));
+    }
+    const base = [
+        [str("general.architecture"), u32(8), str("qwen35moe")],
+        [str("general.name"), u32(8), str("Qwen3.6 35B A3B")],
+        [str("qwen35moe.block_count"), u32(4), u32(41)],
+        [str("qwen35moe.context_length"), u32(4), u32(262144)]
+    ];
+    const records = [
+        ["tok_embd.weight", 0],
+        ["blk.0.ffn_gate_exps.weight", 128],
+        ["blk.0.ffn_down_exps.weight", 640],
+        ["output.weight", 1152]
+    ];
+    const file = tmpFile("moe-tensors.gguf");
+    writeGguf(file, base.concat([
+        [str("qwen35moe.expert_count"), u32(4), u32(256)],
+        [str("qwen35moe.expert_used_count"), u32(4), u32(8)]
+    ]), records);
+    const info = ModelInfo.readModelFile({ filePath: file, fs });
+    assert.strictEqual(info.expertCount, 256);
+    // Both exps tensors span 128..1152; tok_embd and output are the non-expert rest.
+    assert.strictEqual(info.expertBytes, 1024);
+    // The same shape without an expert count is dense and carries no split.
+    const denseFile = tmpFile("dense-tensors.gguf");
+    writeGguf(denseFile, base, records);
+    const denseInfo = ModelInfo.readModelFile({ filePath: denseFile, fs });
+    assert.strictEqual(denseInfo.expertCount, null);
+    assert.strictEqual(denseInfo.expertBytes, null);
+});

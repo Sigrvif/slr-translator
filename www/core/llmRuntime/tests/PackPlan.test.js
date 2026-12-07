@@ -249,3 +249,21 @@ test("the manifest carries unsloth provenance without touching the app-read keys
     const g = PackPlan.buildManifest({ tag: "b11429", commit: "d81235049384", platformKey: "win-x64", backends: ["cpu"], hashes: {} });
     assert.deepStrictEqual(Object.keys(g), ["version", "commit", "platforms"]);
 });
+
+// NVIDIA's 12.8 redistribution replaces the ggml-org companion's CUDA 12.4 cudart in the
+// Windows CUDA packs: the 12.8-built backend imports an entry (cudaMemcpyBatchAsync) the 12.4
+// DLL does not export, which made the backend silently drop and left Vulkan only. Version,
+// archive hash and DLL hash are pinned so a re-uploaded file cannot pass unnoticed.
+test("the NVIDIA cudart redist pin is complete and matches the companion's DLL name", () => {
+    const redist = PackPlan.NVIDIA_CUDART_REDIST;
+    assert.strictEqual(redist.version, "12.8.90");
+    assert.ok(redist.url.startsWith("https://developer.download.nvidia.com/compute/cuda/redist/"),
+        "must come from NVIDIA's own redistribution host");
+    assert.match(redist.url, /cuda_cudart-windows-x86_64-12\.8\.90-archive\.zip$/);
+    assert.match(redist.sha256, /^[0-9a-f]{64}$/);
+    assert.match(redist.dllSha256, /^[0-9a-f]{64}$/);
+    assert.ok(redist.entry.endsWith("/bin/" + redist.dll), "the entry path points at the DLL");
+    assert.strictEqual(redist.dll, "cudart64_12.dll", "the SONAME the backend imports");
+    // The win CUDA profiles keep their companion (cublas/cublasLt); the pin replaces one file.
+    assert.strictEqual(PackPlan.backendAsset("win-x64", "cuda", "unsloth").cudart, "cuda-12.4");
+});

@@ -321,6 +321,88 @@ function autoKvOffload(entry, ctx) {
     return reserved + kvBytes <= c.vramMiB * 1024 * 1024 * VRAM_FIT_FACTOR;
 }
 
+// The smallest MoE GPU cache the auto placement keeps for an expert model, in MiB. Hot experts
+// mirrored into this cache recover much of the speed the CPU placement costs, and a cache that
+// starts at zero measures as no benefit at all.
+const MIN_MOE_CACHE_MIB = 2048;
+
+// The placement for an expert model (MoE) under the automatic settings. The dense logic above
+// splits layers blindly: a partial -ngl puts whichever tensors fall inside the placed layers on
+// the GPU - expert tensors included - while the one thing an MoE gives up cheaply is the
+// experts themselves, which is exactly what --cpu-moe does, and --moe-cache-mib then mirrors
+// the hot ones back into the VRAM that is left. The tiers, in order:
+//   1. the whole model plus the KV cache fits the card: everything in VRAM. Not handled here -
+//      returning null lets the dense path take it (full layers, cache per its own decision);
+//   2. not everything fits: all experts in system RAM, every layer assigned to the GPU, the KV
+//      cache in VRAM, and the MoE GPU cache at least MIN_MOE_CACHE_MIB, expanded to whatever
+//      room is left on the card;
+//   3. even that does not fit: experts in system RAM, every layer on the GPU, the KV cache in
+//      system RAM, and the MoE GPU cache fills the remaining VRAM.
+// A MoE GPU cache size the user entered is honoured instead of the automatic size in both
+// tiers (it decides the tier it fits into, and is trimmed to the remaining room in tier 3);
+// the expert placement itself is still the strategy's. The strategy also runs under an
+// explicit KV choice, restricted to the tier that honours it: cache-in-VRAM selected means
+// tier 2 only, cache-in-RAM selected means tier 3 only, and a tier that does not fit falls
+// through to the dense logic rather than overriding the choice. Returns { tier, fields } -
+// fields stamped onto the entry (cpuMoe, gpuLayers, kvOffload, moeCacheMib) - or null when
+// the strategy does not apply: no GPU, not an MoE with a usable expert-byte split, an
+// explicit placement or expert setting (the user's word), an explicit KV choice whose tier
+// does not fit, or tier 1. `ctx` needs gpuActive, vramMiB, modelBytes, expertBytes
+// (ModelInfo's split of the file), draftBytes, mmprojBytes, flashAttnOff, kvAuto (true when
+// the cache setting is "auto"), and kvSetting (the explicit choice - true or false - when
+// kvAuto is false).
+function autoMoePlacement(entry, ctx) {
+    const e = entry || {};
+    const c = ctx || {};
+    if (!c.gpuActive || !(Number(c.vramMiB) > 0)) return null;
+    if (!(e.expertCount > 0) || !(Number(e.expertBytes) > 0)) return null;
+    const blocks = typeof e.blockCount === "number" && e.blockCount > 0 ? e.blockCount : null;
+    const bytes = Number(c.modelBytes);
+    if (!blocks || !isFinite(bytes) || bytes <= 0) return null;
+    // Only the fit's own placements are replaced; an explicit count is the user's.
+    if (e.gpuLayers !== undefined && e.gpuLayers !== null && e.gpuLayers !== "auto") return null;
+    // The expert placement is the user's word when they named it; a MoE GPU cache size is not -
+    // it only sizes the cache, so it is honoured instead of the automatic expansion.
+    if (e.cpuMoe === true) return null;
+    if (normalizeCpuMoeLayers(e.cpuMoeLayers) !== undefined) return null;
+    const userCache = (Number.isInteger(e.moeCacheMib) && e.moeCacheMib > 0) ? e.moeCacheMib : null;
+    const budget = c.vramMiB * 1048576 * VRAM_FIT_FACTOR;
+    const kv = kvBytesFor(e, c.flashAttnOff);
+    let companions = Number(c.mmprojBytes) > 0 ? Number(c.mmprojBytes) : 0;
+    if (e.draftPath && e.draftGpuLayers !== 0 && Number(c.draftBytes) > 0) companions += Number(c.draftBytes);
+    // Tier 1: the whole model plus the cache fits - the dense path handles it.
+    if (bytes + kv + companions <= budget) return null;
+    const noe = Math.max(0, bytes - Number(e.expertBytes));
+    if (!(noe > 0) || !isFinite(kv)) return null;
+    const cacheBytes = (userCache !== null ? userCache : MIN_MOE_CACHE_MIB) * 1048576;
+    // Tier 2 keeps the cache in VRAM: under "auto", or when the user chose cache-in-VRAM.
+    if (noe + kv + companions + cacheBytes <= budget && (c.kvAuto === true || c.kvSetting === true)) {
+        return {
+            tier: 2,
+            fields: {
+                cpuMoe: true, gpuLayers: blocks + 1, kvOffload: true,
+                moeCacheMib: userCache !== null ? userCache
+                    : Math.floor((budget - noe - kv - companions) / 1048576)
+            }
+        };
+    }
+    // Tier 3 keeps the cache in system RAM: under "auto", or when the user chose cache-in-RAM.
+    if (noe + companions <= budget && (c.kvAuto === true || c.kvSetting === false)) {
+        // The user's cache size is trimmed to the remaining room; the automatic size fills it.
+        const remaining = Math.floor((budget - noe - companions) / 1048576);
+        return {
+            tier: 3,
+            fields: {
+                cpuMoe: true, gpuLayers: blocks + 1, kvOffload: false,
+                moeCacheMib: userCache !== null ? Math.min(userCache, remaining) : remaining
+            }
+        };
+    }
+    // Even the experts-on-CPU start does not fit, or the KV choice excludes every tier that
+    // fits: the dense partial-offload logic is the only shape left.
+    return null;
+}
+
 // The load mode actually used when the caller did not name one. An explicit mode always wins,
 // so choosing 'mmap' is the opt-out. Otherwise the recommendation applies: weights read from
 // system RAM while the file is mapped are what the loader warns about and what costs
@@ -406,6 +488,8 @@ module.exports = {
     fitsInVram,
     autoGpuLayers,
     autoKvOffload,
+    autoMoePlacement,
+    MIN_MOE_CACHE_MIB,
     kvBytesFor,
     estimateKvBytes,
     isExplicitPartialOffload,

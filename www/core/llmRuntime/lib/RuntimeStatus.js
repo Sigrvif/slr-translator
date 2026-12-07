@@ -114,6 +114,9 @@ function describeOffload(entry, buffers) {
     else if (e.cpuMoeLayers !== undefined && e.cpuMoeLayers !== null) {
         parts.push("MoE experts: first " + e.cpuMoeLayers + " layer(s) on CPU");
     }
+    // The VRAM-side mirror of the CPU-kept experts (--moe-cache-mib). Named like every other
+    // placement fact the entry carries; absent (0 or unset) means the cache is off.
+    if (Number(e.moeCacheMib) > 0) parts.push("MoE GPU cache: " + e.moeCacheMib + " MiB");
     if (e.splitMode) parts.push("split: " + e.splitMode);
     if (e.tensorSplit) parts.push("tensor-split: " + e.tensorSplit);
     if (e.mainGpu !== undefined && e.mainGpu !== null) parts.push("main GPU: " + e.mainGpu);
@@ -366,4 +369,33 @@ function describe(opts) {
     return lines.join("\n");
 }
 
-module.exports = { describe, describeSpec, describeOffload, describeDraftOffload, describeKv, describeServer, summariseSlots };
+// The one-line status note for a placement the runtime chose for an auto entry (the estimated
+// count, recorded with gpuLayersAuto). The wording depends on what the estimate decided: a
+// count below the full height means the model does not fit the card by file size; the full
+// count is the weights-only takeover - the model fits and every layer is offloaded, only the
+// fit's judgment was not trusted - so saying "does not fit" there would contradict the
+// placement line above it. null when there is nothing to say (not an estimated placement).
+function placementNote(record, entry) {
+    const r = record || {};
+    if (r.gpuLayersAuto !== true || typeof r.gpuLayers !== "number") return null;
+    const e = entry || {};
+    const units = (typeof e.blockCount === "number" && e.blockCount > 0) ? e.blockCount + 1 : null;
+    if (units != null && r.gpuLayers >= units) {
+        // Two shapes take the whole placement: the weights-only takeover (the cache lives in
+        // system RAM and the model fits beside nothing) and the MoE strategy (every layer
+        // assigned, the experts in system RAM). The cache's own location is the KV placement
+        // line's business — the note must not claim it either way.
+        if (r.cpuMoe === true) {
+            return "MoE placement: every layer is assigned to the GPU and the expert weights " +
+                "live in system RAM; starting with all " + r.gpuLayers + " GPU layers (estimated). " +
+                "Set the model's GPU layers to keep this permanently.";
+        }
+        return "The KV cache lives in system RAM and the whole model fits the GPU; starting with " +
+            "all " + r.gpuLayers + " GPU layers (estimated). Set the model's GPU layers to keep this permanently.";
+    }
+    return "The model does not fit the GPU by file size; starting with " + r.gpuLayers +
+        (units != null ? " of " + units : "") +
+        " GPU layers. Set the model's GPU layers to keep this permanently.";
+}
+
+module.exports = { describe, describeSpec, describeOffload, describeDraftOffload, describeKv, describeServer, summariseSlots, placementNote };

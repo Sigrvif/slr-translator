@@ -513,3 +513,123 @@ test("autoKvOffload keeps the engine default when it cannot size the start", () 
     assert.strictEqual(Offload.autoKvOffload(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 5 * GiB }), true);
     assert.strictEqual(Offload.autoKvOffload({}, { gpuActive: true, vramMiB: 8192, modelBytes: 5 * GiB, gpuLayers: 37 }), true);
 });
+
+// The MoE auto placement: for an expert model a partial -ngl puts expert tensors on the GPU,
+// which is the one thing an MoE gives up cheaply. The tiers: everything fits -> null (the dense
+// path takes it); otherwise experts on RAM, every layer on the GPU, and the MoE GPU cache (at
+// least 2 GiB) with the KV cache in VRAM - then, if even that overflows, the KV cache in RAM
+// and the MoE cache filling the remaining VRAM.
+const MOE_ENTRY = {
+    id: "moe.gguf", gpuLayers: "auto", blockCount: 36, expertCount: 128,
+    contextSize: 8192, attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+};
+
+test("autoMoePlacement stays out when everything fits or the facts are missing", () => {
+    // 3.5 GiB model + small cache on a big card: tier 1, the dense path handles it.
+    assert.strictEqual(Offload.autoMoePlacement(
+        Object.assign({}, MOE_ENTRY, { expertBytes: 3 * GiB }),
+        { gpuActive: true, vramMiB: 24576, modelBytes: 3.5 * GiB, kvAuto: true }), null);
+    // Not an MoE, or no expert-byte split to size the strategy with.
+    assert.strictEqual(Offload.autoMoePlacement(
+        Object.assign({}, MOE_ENTRY, { expertCount: null }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true }), null);
+    assert.strictEqual(Offload.autoMoePlacement(
+        Object.assign({}, MOE_ENTRY, { expertBytes: null }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true }), null);
+    // No GPU: nothing to place.
+    assert.strictEqual(Offload.autoMoePlacement(
+        Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB }),
+        { gpuActive: false, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true }), null);
+    assert.strictEqual(Offload.autoMoePlacement(MOE_ENTRY,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true }), null);
+});
+
+test("autoMoePlacement never overrides an explicit placement or expert setting", () => {
+    const ctx = { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, expertBytes: 8 * GiB, kvAuto: true };
+    assert.strictEqual(Offload.autoMoePlacement(Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB, gpuLayers: 20 }), ctx), null);
+    assert.strictEqual(Offload.autoMoePlacement(Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB, gpuLayers: "all" }), ctx), null);
+    assert.strictEqual(Offload.autoMoePlacement(Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB, cpuMoe: true }), ctx), null);
+    assert.strictEqual(Offload.autoMoePlacement(Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB, cpuMoeLayers: 8 }), ctx), null);
+    // A MoE GPU cache size is not a placement word: the strategy applies and honours the size.
+    const withCache = Offload.autoMoePlacement(
+        Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB, moeCacheMib: 4096 }), ctx);
+    assert.strictEqual(withCache.tier, 2);
+    assert.strictEqual(withCache.fields.moeCacheMib, 4096);
+    // In tier 3 a cache larger than the remaining room is trimmed to what fits.
+    const bigCache = Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB, moeCacheMib: 6000, contextSize: 524288 });
+    const r3 = Offload.autoMoePlacement(bigCache, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true });
+    assert.strictEqual(r3.tier, 3);
+    assert.strictEqual(r3.fields.moeCacheMib,
+        Math.min(6000, Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR - 2 * GiB) / 1048576)));
+});
+
+// An explicit KV choice restricts the strategy to the tier that honours it: cache-in-VRAM
+// selected keeps tier 2 (KV beside the layers, as chosen), cache-in-RAM selected keeps tier 3.
+test("an explicit KV choice restricts the MoE tiers instead of disabling the strategy", () => {
+    const entry = Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB });
+    // Cache-in-VRAM chosen: tier 2 when it fits, dense fallback when it does not.
+    const on = Offload.autoMoePlacement(entry,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: false, kvSetting: true });
+    assert.strictEqual(on.tier, 2);
+    assert.strictEqual(on.fields.kvOffload, true);
+    assert.strictEqual(Offload.autoMoePlacement(
+        Object.assign({}, entry, { contextSize: 524288 }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: false, kvSetting: true }), null,
+        "tier 2 does not fit beside a long-context cache, and tier 3 would break the choice");
+    // Cache-in-RAM chosen: tier 3 when it fits, dense fallback when it does not.
+    const off = Offload.autoMoePlacement(
+        Object.assign({}, entry, { contextSize: 524288 }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: false, kvSetting: false });
+    assert.strictEqual(off.tier, 3);
+    assert.strictEqual(off.fields.kvOffload, false);
+    // With a short context the cache-in-RAM tier fits easily and honours the choice.
+    const offShort = Offload.autoMoePlacement(entry,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: false, kvSetting: false });
+    assert.strictEqual(offShort.tier, 3);
+    assert.strictEqual(offShort.fields.kvOffload, false);
+});
+
+test("autoMoePlacement tier 2: experts on CPU, KV in VRAM, cache expanded to the room left", () => {
+    // 10 GiB model of which 8 GiB are experts: 2 GiB of non-expert weights, small cache - the
+    // card holds those plus the 2 GiB cache floor, and the rest of the budget becomes cache.
+    const r = Offload.autoMoePlacement(Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true });
+    assert.strictEqual(r.tier, 2);
+    assert.strictEqual(r.fields.cpuMoe, true);
+    assert.strictEqual(r.fields.gpuLayers, 37, "every layer assigned; the experts ride in RAM");
+    assert.strictEqual(r.fields.kvOffload, true);
+    assert.strictEqual(r.fields.moeCacheMib,
+        Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR - 2 * GiB - Offload.estimateKvBytes(MOE_ENTRY)) / 1048576));
+    assert.ok(r.fields.moeCacheMib >= Offload.MIN_MOE_CACHE_MIB, "the cache starts at its floor or above");
+    assert.strictEqual(Offload.MIN_MOE_CACHE_MIB, 2048);
+});
+
+test("autoMoePlacement tier 3: a cache that does not fit beside the KV cache sends the cache to RAM", () => {
+    // The reported shape: a long context's cache (18.4 GiB) cannot sit beside anything - tier 3
+    // keeps every layer on the GPU, puts the cache in system RAM and fills the card with the
+    // MoE GPU cache.
+    const entry = Object.assign({}, MOE_ENTRY, {
+        expertBytes: 8 * GiB, contextSize: 524288, blockCount: 36
+    });
+    const kv = Offload.kvBytesFor(entry, false);
+    assert.ok(kv > 8 * GiB, "the cache must dwarf the card for this tier");
+    const r = Offload.autoMoePlacement(entry, { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true });
+    assert.strictEqual(r.tier, 3);
+    assert.strictEqual(r.fields.cpuMoe, true);
+    assert.strictEqual(r.fields.gpuLayers, 37);
+    assert.strictEqual(r.fields.kvOffload, false);
+    assert.strictEqual(r.fields.moeCacheMib,
+        Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR - 2 * GiB) / 1048576));
+    // A model without experts is not an MoE, whatever its file size.
+    assert.strictEqual(Offload.autoMoePlacement(
+        { id: "dense.gguf", gpuLayers: "auto", blockCount: 36, expertCount: null },
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true }), null);
+});
+
+test("autoMoePlacement falls back to the dense logic when the non-expert side alone overflows", () => {
+    // 12 GiB of non-expert weights on an 8 GiB card: even experts-on-CPU cannot fit - the dense
+    // partial-offload split is the only shape left.
+    assert.strictEqual(Offload.autoMoePlacement(
+        Object.assign({}, MOE_ENTRY, { expertBytes: 2 * GiB }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 12 * GiB, kvAuto: true }), null);
+});

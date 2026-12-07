@@ -1348,8 +1348,11 @@ test("runtimeFieldHints states a MoE model's own numbers and the effective value
     assert.strictEqual(hints.gpuLayers,
         "This model has 41 layer blocks, plus its output weights as one more unit, so 42 or 'all' places the whole model. auto lets llama.cpp fit as many as your VRAM allows; 0 keeps it all on the CPU.");
     assert.strictEqual(hints.cpuMoe,
-        "This model has 41 layers; keeps the first N layers' experts in system RAM. Empty lets llama.cpp decide.");
-    assert.strictEqual(hints.cpuMoeLayers, hints.cpuMoe);
+        "This model has 256 experts. Left unchecked, the automatic placement decides: everything in VRAM when the model fits the card, otherwise all experts in system RAM with every layer on the GPU. Checked, that split is forced regardless of size.");
+    assert.strictEqual(hints.cpuMoeLayers,
+        "This model has 256 experts; keeps the first N layers' experts in system RAM. Empty leaves the split to the automatic placement, which keeps either all experts on the CPU or none.");
+    assert.strictEqual(hints.moeCacheMib,
+        "This model has 256 experts, so a cache pays off whenever they sit on the CPU. Empty lets the automatic placement size it (at least 2048 MiB, expanded to the room left on the card); a number overrides that size.");
     assert.strictEqual(hints.expertCount,
         "This model has 256 experts and activates 8 per token by default. Lower is faster; empty keeps 8.");
     assert.strictEqual(hints.mainGpu, "Empty uses the first GPU.");

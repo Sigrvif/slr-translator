@@ -206,7 +206,10 @@ test("the console folds the manager's predicted placement into its status record
     const entry = read(TOOLS_DIR, "slr-runtime.js");
     assert.match(entry, /offloadFold\.gpuLayersAuto = record\.gpuLayersAuto === true/,
         "the applied count must reach the status record");
-    assert.match(entry, /does not fit the GPU by file size/, "the prediction must be visible on the status line");
+    // The wording lives in the shared RuntimeStatus.placementNote (does not fit vs the
+    // weights-only takeover), so both hosts say the same thing in the same situations.
+    assert.match(entry, /RuntimeStatus\.placementNote\(record, lastEntry\)/,
+        "the note must come from the shared wording helper");
 });
 
 test("the console start path applies per-model profiles and the same detection as the editor", () => {

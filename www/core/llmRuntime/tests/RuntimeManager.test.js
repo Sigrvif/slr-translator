@@ -2517,3 +2517,86 @@ test("a child that cannot render, or whose marker is several tokens, leaves off 
         }
     }
 });
+
+// The MoE auto placement through start(): an expert model that cannot fit whole gets the
+// experts-on-CPU strategy (tier 2: every layer assigned, KV cache in VRAM, the MoE GPU cache
+// expanded to the room left), and when even that overflows (tier 3: the long-context cache
+// case) the KV cache goes to system RAM and the MoE cache fills the card. A dense model is
+// never touched by it.
+const MOE_CTX = { platformKey: "linux-x64", modelsDir: "/models", port: 0, kvOffload: "auto" };
+
+test("an MoE model takes the experts-on-CPU placement with the KV cache in VRAM", async () => {
+    const logged = [];
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: AMD Radeon RX Vega (8192 MiB, 8192 MiB free)\n",
+        modelBytes: () => 10 * GiB,
+        config: Object.assign({}, MOE_CTX),
+        log: (m) => logged.push(m)
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{
+        id: "moe.gguf", contextSize: 8192, gpuLayers: "auto", modelPath: "/models/moe.gguf",
+        blockCount: 36, expertCount: 128, expertBytes: 8 * GiB,
+        attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    }]);
+    try {
+        const args = deps._servers[0].opts.args;
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "37", "every layer assigned");
+        assert.ok(args.includes("--cpu-moe"), "the experts go to system RAM");
+        assert.strictEqual(argOf(deps._servers[0], "--moe-cache-mib") !== null, true, "the MoE cache is set");
+        assert.ok(deps._servers[0].opts.args.includes("--kv-offload"), "the cache fits, so it stays in VRAM");
+        const record = state.loadModes["moe.gguf"];
+        assert.strictEqual(record.cpuMoe, true);
+        assert.strictEqual(record.moeCacheMib, Number(argOf(deps._servers[0], "--moe-cache-mib")));
+        assert.strictEqual(record.kvOffload, true);
+        assert.strictEqual(record.gpuLayers, 37);
+        assert.ok(logged.some((m) => m.includes("moe.gguf") && m.includes("MoE placement (tier 2)")),
+            "the tier is logged with what it decided");
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("an MoE model whose KV cache cannot sit beside anything goes to tier 3", async () => {
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: NVIDIA GeForce GTX 1080 (8192 MiB, 8192 MiB free)\n",
+        modelBytes: () => 10 * GiB,
+        config: Object.assign({}, MOE_CTX)
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{
+        id: "moe.gguf", contextSize: 524288, gpuLayers: "auto", modelPath: "/models/moe.gguf",
+        blockCount: 36, expertCount: 128, expertBytes: 8 * GiB,
+        attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    }]);
+    try {
+        const args = deps._servers[0].opts.args;
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "37");
+        assert.ok(args.includes("--cpu-moe"));
+        assert.ok(args.includes("--no-kv-offload"), "the long-context cache goes to system RAM");
+        assert.strictEqual(state.loadModes["moe.gguf"].kvOffload, false);
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("a dense model never takes the MoE placement", async () => {
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: NVIDIA GeForce GTX 1080 (8192 MiB, 8192 MiB free)\n",
+        modelBytes: () => 10 * GiB,
+        config: Object.assign({}, MOE_CTX)
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{
+        id: "dense.gguf", contextSize: 8192, gpuLayers: "auto", modelPath: "/models/dense.gguf",
+        blockCount: 36
+    }]);
+    try {
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "26", "the dense partial split, not the MoE strategy");
+        assert.ok(!deps._servers[0].opts.args.includes("--cpu-moe"));
+        assert.strictEqual(state.loadModes["dense.gguf"].cpuMoe, undefined);
+        assert.strictEqual(state.loadModes["dense.gguf"].gpuLayers, 26);
+    } finally {
+        await manager.stop();
+    }
+});

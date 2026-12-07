@@ -9,7 +9,7 @@ function lib(name) { return require(nwPath.join(addonDir, "lib", name)); }
 
 // Pinned deliberately. Updating the runtime means shipping a new runtime/<version>/ dir
 // and bumping this constant, never editing the payload in place.
-var RUNTIME_VERSION = "b12855-mix-86f7dbf";
+var RUNTIME_VERSION = "b13029-mix-3d14997";
 
 // Matches RuntimeManager.DEFAULT_CONFIG.port. Kept here so a blank option restores the shipped
 // default explicitly instead of leaving a previous start's port in place. The settings mapping
@@ -851,7 +851,7 @@ function offloadOfEntry(entry) {
     // The draft's placement and the fit margin travel with the tuned entry too, so the status
     // line (describeDraftOffload reads draftGpuLayers) and the auto-start replay report what the
     // server was actually told rather than the option defaults.
-    var keys = ["cpuMoe", "cpuMoeLayers", "splitMode", "tensorSplit", "mainGpu", "overrideTensor", "loadMode", "loadModeAuto",
+    var keys = ["cpuMoe", "cpuMoeLayers", "moeCacheMib", "splitMode", "tensorSplit", "mainGpu", "overrideTensor", "loadMode", "loadModeAuto",
         "draftGpuLayers", "draftCpuMoe", "draftCpuMoeLayers", "fitTarget"];
     for (var i = 0; i < keys.length; i++) {
         if (entry[keys[i]] !== undefined) out[keys[i]] = entry[keys[i]];
@@ -1218,6 +1218,11 @@ function startLocalInner(opts) {
                     offloadFold.gpuLayers = record.gpuLayers;
                     offloadFold.gpuLayersAuto = record.gpuLayersAuto === true;
                 }
+                // The MoE strategy's placement (experts on CPU, the MoE GPU cache size): display
+                // only, like the predicted layers - the persisted settings keep unset, so the
+                // next start re-resolves.
+                if (record.cpuMoe === true) offloadFold.cpuMoe = true;
+                if (record.moeCacheMib !== undefined) offloadFold.moeCacheMib = record.moeCacheMib;
                 _rt.lastStart.offload = Object.assign({}, _rt.lastStart.offload, offloadFold);
                 // The cache placement the "auto" setting resolved for this model: display only,
                 // like the predicted layers - the persisted settings keep "auto", so the next
@@ -1226,11 +1231,11 @@ function startLocalInner(opts) {
                     _rt.lastStart.kvOffload = record.kvOffload;
                 }
                 // Worth one permanent status line, like the out-of-memory retry's note: it says
-                // why "auto" starts at a count, and names the knob that makes it permanent.
-                if (record.gpuLayersAuto === true && rt.manager.setNote) {
-                    rt.manager.setNote("The model does not fit the GPU by file size; starting with " +
-                        record.gpuLayers + " GPU layers. Set the model's GPU layers to keep this permanently.");
-                }
+                // why "auto" starts at a count, and names the knob that makes it permanent. The
+                // wording follows what the estimate decided (a model that does not fit, or the
+                // weights-only takeover where it does - see RuntimeStatus.placementNote).
+                var placementNote = lib("RuntimeStatus.js").placementNote(record, tunedTarget);
+                if (placementNote && rt.manager.setNote) rt.manager.setNote(placementNote);
             }
         } catch (e) { /* status is best-effort */ }
         return state;

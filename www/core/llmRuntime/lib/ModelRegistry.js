@@ -124,6 +124,11 @@ function buildModelEntries({ modelsDir, registryPath, fs, onError, readInfo }) {
             // not invented: the GGUF does not expose a parameter count this reader collects.
             contextLengthTrain: info.contextLength == null ? null : info.contextLength,
             bytes: info.bytes == null ? null : info.bytes,
+            // The expert tensors' share of the file (see ModelInfo): with the total size this
+            // splits an MoE model for the auto placement — the experts that --cpu-moe keeps in
+            // system RAM versus the weights that must sit beside the compute buffers. Absent
+            // (null) for dense models, mirroring expertCount.
+            expertBytes: info.expertBytes == null ? null : info.expertBytes,
             hasVision: info.vision === true,
             // The raw general.file_type enum, as a string (RuntimeInfo's shape), or "" when the
             // model does not declare it.

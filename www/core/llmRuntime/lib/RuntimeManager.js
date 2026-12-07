@@ -364,48 +364,80 @@ class RuntimeManager {
         const out = list.map((entry) => {
             if (!entry) return entry;
             let resolved = entry;
-            const predicted = Offload.autoGpuLayers(entry, {
+            // An MoE model gets the experts-on-CPU strategy before the dense layer split: a
+            // partial -ngl would put expert tensors on the GPU, which is the one thing an MoE
+            // gives up cheaply - --cpu-moe keeps them in system RAM and --moe-cache-mib mirrors
+            // the hot ones back into the VRAM that is left. Decided only under the "auto" cache
+            // setting and only for auto placements; an explicit count or MoE setting is the
+            // user's word. null means the dense logic below applies.
+            const moe = Offload.autoMoePlacement(entry, {
                 gpuActive: gpuActive, vramMiB: vramMiB,
                 modelBytes: bytesOf(entry.modelPath),
+                expertBytes: entry.expertBytes,
                 draftBytes: bytesOf(entry.draftPath),
                 mmprojBytes: bytesOf(entry.mmprojPath),
-                kvOffload: kvAuto ? false : kvSetting, flashAttnOff: flashAttnOff
+                flashAttnOff: flashAttnOff,
+                kvAuto: kvAuto,
+                kvSetting: kvAuto ? undefined : kvSetting
             });
-            if (predicted !== undefined) {
-                this.log(entry.id + ": " + (predicted === entry.blockCount + 1
-                    ? "the KV cache lives in system RAM and the whole model fits " +
-                        (device && device.name ? device.name : "the selected GPU") + " (" + vramMiB +
-                        " MiB); starting with all " + predicted + " GPU layers instead of the automatic fit"
-                    : "the model plus its KV cache and companions do not fit " +
-                        (device && device.name ? device.name : "the selected GPU") + " (" + vramMiB +
-                        " MiB) by file size; starting with " + predicted + " of " + (entry.blockCount + 1) +
-                        " GPU layers instead of the automatic fit"));
-                resolved = Object.assign({}, entry, { gpuLayers: predicted });
-            }
-            // The "auto" cache setting resolves per model now: against the placement this start
-            // will use (the predicted count, or the user's own), so the cache goes to system RAM
-            // whenever it cannot sit beside the layers.
-            if (kvAuto) {
-                const kvDecision = Offload.autoKvOffload(resolved, {
+            let predicted;
+            if (moe) {
+                const dev = device && device.name ? device.name : "the GPU";
+                const cache = moe.fields.moeCacheMib;
+                this.log(entry.id + ": MoE placement (tier " + moe.tier + "): " + (moe.tier === 2
+                    ? "all expert weights in system RAM, every layer on " + dev + ", the KV cache in VRAM, and a " +
+                      cache + " MiB MoE GPU cache for the hot experts"
+                    : "the experts-on-CPU start with the KV cache in VRAM does not fit either: the KV cache goes to " +
+                      "system RAM, every layer stays on " + dev + ", and the " + cache +
+                      " MiB MoE GPU cache fills the remaining VRAM"));
+                resolved = Object.assign({}, entry, moe.fields);
+                applied[entry.id] = { gpuLayers: moe.fields.gpuLayers, gpuLayersAuto: true,
+                    kvOffload: moe.fields.kvOffload, cpuMoe: true, moeCacheMib: cache };
+            } else {
+                predicted = Offload.autoGpuLayers(entry, {
                     gpuActive: gpuActive, vramMiB: vramMiB,
-                    modelBytes: bytesOf(resolved.modelPath),
-                    draftBytes: bytesOf(resolved.draftPath),
-                    mmprojBytes: bytesOf(resolved.mmprojPath),
-                    flashAttnOff: flashAttnOff,
-                    gpuLayers: resolved.gpuLayers
+                    modelBytes: bytesOf(entry.modelPath),
+                    draftBytes: bytesOf(entry.draftPath),
+                    mmprojBytes: bytesOf(entry.mmprojPath),
+                    kvOffload: kvAuto ? false : kvSetting, flashAttnOff: flashAttnOff
                 });
-                if (gpuActive) {
-                    const kvMiB = Math.round(Offload.kvBytesFor(resolved, flashAttnOff) / 1048576);
-                    this.log(entry.id + ": the KV cache (" + kvMiB + " MiB) " + (kvDecision
-                        ? "fits beside the model on " + (device && device.name ? device.name : "the GPU") + "; keeping it in VRAM"
-                        : "does not fit beside the model on " + (device && device.name ? device.name : "the GPU") + "; keeping it in system RAM so no layer has to make room for it"));
+                if (predicted !== undefined) {
+                    this.log(entry.id + ": " + (predicted === entry.blockCount + 1
+                        ? "the KV cache lives in system RAM and the whole model fits " +
+                            (device && device.name ? device.name : "the selected GPU") + " (" + vramMiB +
+                            " MiB); starting with all " + predicted + " GPU layers instead of the automatic fit"
+                        : "the model plus its KV cache and companions do not fit " +
+                            (device && device.name ? device.name : "the selected GPU") + " (" + vramMiB +
+                            " MiB) by file size; starting with " + predicted + " of " + (entry.blockCount + 1) +
+                            " GPU layers instead of the automatic fit"));
+                    resolved = Object.assign({}, entry, { gpuLayers: predicted });
                 }
-                resolved = Object.assign({}, resolved, { kvOffload: kvDecision });
+                // The "auto" cache setting resolves per model now: against the placement this start
+                // will use (the predicted count, or the user's own), so the cache goes to system RAM
+                // whenever it cannot sit beside the layers.
+                if (kvAuto) {
+                    const kvDecision = Offload.autoKvOffload(resolved, {
+                        gpuActive: gpuActive, vramMiB: vramMiB,
+                        modelBytes: bytesOf(resolved.modelPath),
+                        draftBytes: bytesOf(resolved.draftPath),
+                        mmprojBytes: bytesOf(resolved.mmprojPath),
+                        flashAttnOff: flashAttnOff,
+                        gpuLayers: resolved.gpuLayers
+                    });
+                    if (gpuActive) {
+                        const kvMiB = Math.round(Offload.kvBytesFor(resolved, flashAttnOff) / 1048576);
+                        this.log(entry.id + ": the KV cache (" + kvMiB + " MiB) " + (kvDecision
+                            ? "fits beside the model on " + (device && device.name ? device.name : "the GPU") + "; keeping it in VRAM"
+                            : "does not fit beside the model on " + (device && device.name ? device.name : "the GPU") + "; keeping it in system RAM so no layer has to make room for it"));
+                    }
+                    resolved = Object.assign({}, resolved, { kvOffload: kvDecision });
+                }
             }
             if (resolved.loadMode) {
                 // Already decided during tuning: either the user's own choice, or the
                 // expert/partial-offload recommendation. Keep whichever it was.
-                applied[entry.id] = { mode: resolved.loadMode, auto: resolved.loadModeAuto === true };
+                applied[entry.id] = applied[entry.id] ||
+                    { mode: resolved.loadMode, auto: resolved.loadModeAuto === true };
             } else {
                 // Every file the start reads - the target, the paired draft, the projector - plus
                 // the KV cache it will allocate: the fit heuristic must see the whole load, not
@@ -419,14 +451,15 @@ class RuntimeManager {
                 });
                 // Nothing emitted means llama.cpp's own default, which is mmap. Recording it makes
                 // the status line able to say what auto settled on rather than showing nothing.
-                applied[entry.id] = { mode: mode || "mmap", auto: true };
+                applied[entry.id] = Object.assign(applied[entry.id] || {},
+                    { mode: mode || "mmap", auto: true });
                 if (mode) resolved = Object.assign({}, resolved, { loadMode: mode, loadModeAuto: true });
             }
-            if (predicted !== undefined) {
+            if (!moe && predicted !== undefined) {
                 applied[entry.id].gpuLayers = predicted;
                 applied[entry.id].gpuLayersAuto = true;
             }
-            if (kvAuto) applied[entry.id].kvOffload = resolved.kvOffload;
+            if (!moe && kvAuto) applied[entry.id].kvOffload = resolved.kvOffload;
             return resolved;
         });
         this._pendingLoadModes = applied;

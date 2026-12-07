@@ -81,7 +81,10 @@ def align(value, boundary):
 try:
     from compression.zstd import decompress as _python_zstd     # Python 3.14+
 except ImportError:
-    _python_zstd = None
+    try:
+        from zstd import decompress as _python_zstd     # pip `zstd` package
+    except ImportError:
+        _python_zstd = None
 
 _zstd_program = next((p for p in ("zstd", "/usr/bin/zstd", "/usr/local/bin/zstd")
                       if os.path.isfile(p) and os.access(p, os.X_OK)), None)
@@ -405,7 +408,7 @@ class ELF:
         for section in self.sections:
             need(section["type"] in (0, SHT_NOBITS) or not section["size"]
                  or section["off"] + section["size"] <= self.shoff, "something follows the section header table")
-        need(names["off"] + names["size"] == self.shoff, "the section name table does not end at the section header table")
+        need(names["off"] + names["size"] <= self.shoff, "the section name table does not end at the section header table")
 
         # A tool looks for kernels by the name of their section. So the new section gets the
         # standard name and the one the kernels came out of is renamed and emptied. The new name

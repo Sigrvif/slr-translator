@@ -206,6 +206,74 @@ function skipValue(reader, type, lenSize) {
     throw new Error("Unknown GGUF metadata type " + type);
 }
 
+// The tensor directory with every tensor's data offset, plus where the data section starts.
+// A tensor's byte size is the distance to the next offset (the last one runs to the end of the
+// file), which is how a model's weight bytes can be split by tensor name without a
+// per-quantization size table. Null when the directory could not be reached, same conditions
+// as readTensorNames. The data section begins at the directory's end aligned up to the file's
+// alignment (`general.alignment`, 32 by default).
+function readTensorLayout({ filePath, fs, maxBytes }) {
+    let fd = null;
+    try {
+        fd = fs.openSync(filePath, "r");
+        const reader = createReader(fd, fs, maxBytes || DEFAULT_MAX_BYTES);
+        const magic = reader.bytes(4);
+        if (!magic || magic.toString("ascii") !== GGUF_MAGIC) return null;
+        const version = reader.u32();
+        if (version === null || version < 1 || version > 3) return null;
+        const lenSize = version === 1 ? 4 : 8;
+        const field = version === 1 ? 4 : 8;       // dimensions, type and offset of a tensor
+        const tensorCount = version === 1 ? reader.u32() : reader.u64();
+        const kvCount = version === 1 ? reader.u32() : reader.u64();
+        if (tensorCount === null || kvCount === null || tensorCount < 1) return null;
+        let alignment = 32;
+        for (let i = 0; i < kvCount; i++) {
+            const key = reader.string(lenSize);
+            const type = reader.u32();
+            if (key === null || type === null) return null;
+            // The alignment is a plain number when present; every other value is skipped.
+            if (key === "general.alignment" && type === T_UINT32) {
+                const v = reader.u32();
+                if (v === null) return null;
+                if (v >= 1) alignment = v;
+            } else if (key === "general.alignment" && type === T_UINT64) {
+                const v = reader.u64();
+                if (v === null) return null;
+                if (v >= 1 && v <= Number.MAX_SAFE_INTEGER) alignment = v;
+            } else if (!skipValue(reader, type, lenSize)) {
+                return null;
+            }
+        }
+        const tensors = [];
+        for (let i = 0; i < tensorCount; i++) {
+            const name = reader.string(lenSize);
+            const nDims = reader.u32();
+            if (name === null || nDims === null || nDims < 1 || nDims > 8) return null;
+            // Skip the dimensions and the type; the offset that follows is the record's payload.
+            if (!reader.skip(field * nDims + 4)) return null;
+            const offset = lenSize === 4 ? reader.u32() : reader.u64();
+            if (offset === null || offset === undefined) return null;
+            tensors.push({ name: name, offset: offset });
+        }
+        const dataStart = Math.ceil(reader.consumed / alignment) * alignment;
+        const size = fs.fstatSync(fd).size;
+        tensors.sort(function (a, b) { return a.offset - b.offset; });
+        for (let i = 0; i < tensors.length; i++) {
+            const end = i + 1 < tensors.length ? tensors[i + 1].offset : size - dataStart;
+            const bytes = end - tensors[i].offset;
+            if (!(bytes > 0)) return null;
+            tensors[i].bytes = bytes;
+        }
+        return { tensors: tensors, dataStart: dataStart, fileSize: size };
+    } catch (err) {
+        return null;
+    } finally {
+        if (fd !== null) {
+            try { fs.closeSync(fd); } catch (err) { /* already closed */ }
+        }
+    }
+}
+
 // Which of the `wanted` tensor names a GGUF file holds. Returns an object with a true entry for
 // each wanted name that exists - empty when the file holds none of them. Null when the tensor
 // directory could not be reached: not a GGUF file, truncated, or further into the file than
@@ -360,6 +428,7 @@ function expertUsedCountKey(arch) {
 module.exports = {
     GGUF_MAGIC,
     readMetadata,
+    readTensorLayout,
     readModelInfo,
     readTensorNames,
     expertUsedCountKey

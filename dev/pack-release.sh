@@ -91,7 +91,9 @@ pack() { # pack <src-dir>
     esac
     arch="$OUT/$name"
     rm -f "$arch"
-    7za a -t7z -mx=9 "$arch" "$src" "${NEVER_SHIP[@]}" >/dev/null
+    # -snl keeps the runtime payload's symbolic links as links: without it the archives
+    # grow (every lib*.so stored several times over) and the payload tree extracts heavier.
+    7za a -t7z -mx=9 -snl "$arch" "$src" "${NEVER_SHIP[@]}" >/dev/null
     ARCHIVES+=("$name")
     printf '   %s  (%s bytes)\n' "$name" "$(stat -c%s "$arch")"
 }

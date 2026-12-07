@@ -380,6 +380,45 @@ load; those systems should use Vulkan. glibc is only forward-compatible - a bina
 a newer glibc will not run on an older one - so this is a build-environment floor, not a
 limitation of the hardware.</p>
 
+<h2 id="updating">Updating the bundled runtime yourself</h2>
+<p>The runtime can be updated without waiting for a release: every full install ships the updater
+(<code>dev/update-llama-runtime.js</code>) and its walkthrough
+(<code>dev/docs/runtime-update.md</code>) inside the app folder. An update cuts the newest
+Unsloth "mix" build from its release downloads into <code>runtime/&lt;version&gt;/</code>,
+re-cuts the optional GPU packs for that same version, bumps the version the app pins, verifies
+every file against its manifest, and removes the previous runtime. The app only ever loads the
+pinned version, and a base and its packs must always match - never install a pack cut for a
+different version.</p>
+<p>What the machine needs: <b>Node</b> and <b>Python 3</b> (any current versions), <b>both app
+copies</b> under one folder (<code>SLR Translator</code> and <code>SLR Translator Linux</code>),
+and - for the CUDA packs - NVIDIA's <code>ptxas</code>/<code>cuobjdump</code> from a CUDA 12.x
+toolkit. Several GB of disk and network bandwidth for the release downloads. Run it from a
+console in the app copy's folder: <code>node dev/update-llama-runtime.js</code> (add
+<code>--tag &lt;release&gt;</code> to pin a build instead of taking the newest). The walkthrough
+explains every step, what its output means, and which decisions stay with a person.</p>
+<p>Two things on Windows are <b>user</b> steps the updater cannot do:</p>
+<ul>
+<li><b>Symlink permission.</b> The runtime's Linux libraries are symbolic links, and a normal
+Windows process may not create them. Without permission the update still works - the libraries
+are stored as identical copies and everything verifies - but the Linux packs come out about
+40% larger. Turning on <b>Developer Mode</b> (Settings → Update & Security → For developers)
+before the update, or running the console as administrator, produces the small clean packs.
+Developer Mode is a machine-wide setting with a mild security trade-off, so it is your call;
+toggle it off again afterwards if you prefer.</li>
+<li><b>The ROCm 6 packs</b> (AMD cards on Windows 10) are compiled, not downloaded: building
+them needs AMD's HIP SDK 6.4.2, which AMD ships only inside its large
+<code>AMD-Software-PRO-Edition ... For-HIP</code> driver bundle, plus Visual Studio's C++
+toolchain. The walkthrough describes how to carve a complete SDK out of that bundle without
+installing the driver (<code>msiexec /a</code>), and why the slim "SDK Core" install is not
+enough. Without these packs, Windows 10 AMD cards use the bundled Vulkan backend, which needs
+none of this.</li>
+</ul>
+<p>After the update: review the new build's release notes between the old and new version, start
+the app once (this also repairs file permissions on Linux if the copy lost them in transit),
+and try your usual model on real hardware before relying on the new runtime. The optional packs
+of the previous version keep working; installing a pack means extracting its archive into the
+app folder, as its <code>INSTALL.txt</code> describes.</p>
+
 <h2 id="offload">Device placement and MoE models</h2>
 <p><b>GPU layers</b>, a per-model field in the Models panel, controls how many of the selected
 model's layers live in VRAM (llama.cpp's <code>-ngl</code>). <b>auto</b> lets llama.cpp fit as
@@ -427,11 +466,22 @@ back some of the speed that keeping experts on the CPU costs (llama.cpp
 <code>--moe-cache-mib</code>). It reserves a cache of the given size in VRAM where the expert
 weights that fire most often are mirrored, so their rows are not re-read from system RAM for
 every token. It only does anything while experts are actually on the CPU (through either of the
-two settings above); on a dense model, or with all experts in VRAM, it is ignored. Leave it empty
-or <b>0</b> to keep the cache off, which is the default. With several GPUs the cache is divided
-between them like the layers themselves (see <b>Tensor split</b> below). A reasonable starting
-value is a few GiB (2048-4096) on a card that still has room after the model's layers are
-placed; watch the token rate in Runtime Status to judge whether it pays off.</p>
+two settings above); on a dense model, or with all experts in VRAM, it is ignored. With several
+GPUs the cache is divided
+between them like the layers themselves (see <b>Tensor split</b> below). Left empty the
+automatic placement sizes it on its own whenever it keeps experts in RAM - at least 2048 MiB,
+expanded to the room left on the card - so the cache is no longer off by default for a model
+that takes that placement; a number you enter overrides that size, trimmed to what fits if it
+does not. Watch the token rate in Runtime Status to judge whether the cache pays off.</p>
+<p>With all three left on their defaults, <b>auto</b> placement handles MoE models by this
+priority: if the whole model and the KV cache fit the card, everything goes to VRAM. If they do
+not, all expert weights go to system RAM, every layer stays assigned to the GPU, the KV cache
+stays in VRAM, and the MoE GPU cache is set to at least 2048 MiB and expanded to whatever room
+is left - the hot experts are mirrored from RAM instead of the model being split blindly
+through its expert tensors. If even that does not fit, the KV cache moves to system RAM too and
+the MoE GPU cache fills the remaining VRAM. Any of the three settings set by hand is used
+exactly as written, and the placement is logged and shown in the status line
+(<code>MoE experts: all on CPU, MoE GPU cache: …</code>).</p>
 <p>The remaining placement settings are per model too, for multi-GPU machines and unusual layouts.
 <b>Split mode</b> chooses how the model is divided across cards
 (<code>none</code> uses a single GPU, <code>layer</code>, <code>row</code>, or <code>tensor</code>,
@@ -942,6 +992,8 @@ a tensor override) on a model that actually has experts. On a dense model those 
 nothing, and the load mode is not changed either.</li>
 <li>A <b>GPU layers</b> setting that is a number below the model's full height: those layers
 live in system RAM by design.</li>
+<li>The automatic MoE placement (experts on CPU), for the same reason: the expert weights are
+read from system RAM while the rest of the model computes on the GPU.</li>
 <li>A start that will not fit in the selected GPU's memory, which llama.cpp resolves by
 offloading part of the model on its own. This is the common case for a large model on a small
 card, and nothing in the options reveals it, so the runtime works it out from the model file

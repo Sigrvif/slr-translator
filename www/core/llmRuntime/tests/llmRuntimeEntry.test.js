@@ -948,8 +948,11 @@ test("a predicted placement reaches the status record and says it was estimated"
     const src = fs.readFileSync(ENTRY, "utf8");
     assert.match(src, /offloadFold\.gpuLayersAuto = record\.gpuLayersAuto === true/,
         "the manager's applied count must be folded into the status record");
-    assert.match(src, /does not fit the GPU by file size/,
-        "the prediction must be visible on the status line, like the retry's note");
+    // The wording lives in the shared RuntimeStatus.placementNote, which says "does not fit"
+    // for a partial count and the takeover wording for a full one (a full placement that says
+    // "does not fit" would contradict the placement line above it).
+    assert.match(src, /placementNote\(record, tunedTarget\)/,
+        "the note must come from the shared wording helper");
 });
 
 // The effort default and the thinking budget are server-level options like reasoning, so a

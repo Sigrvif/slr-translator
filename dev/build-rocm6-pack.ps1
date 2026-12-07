@@ -122,8 +122,12 @@ if (-not $commit) { $commit = "unknown" }
 # built, and it has to be the one for the commit the app's runtime manifest names. The tree is
 # cached PER COMMIT; the old cache name (llama.cpp-<tag>) holds a wrong-source tree on any
 # machine that ran the previous version of this script and is never looked at again.
-$sevenZip = Join-Path $appRoot "node_modules\7zip-bin\win\x64\7za.exe"
-if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+$vendored7za = Join-Path $appRoot "3rdParty\7zip\win-x64\7za.exe"
+if (Test-Path $vendored7za) { $sevenZip = $vendored7za }
+else {
+    $sevenZip = Join-Path $appRoot "node_modules\7zip-bin\win\x64\7za.exe"
+    if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+}
 $src = Join-Path $work "llama.cpp-$Tag-$commit"
 if (-not (Test-Path $src)) {
     if ($Tag -match '^b\d+$') {
@@ -559,8 +563,12 @@ HOW TO REMOVE
     }
 
     # --- pack --------------------------------------------------------------------------------
-    $sevenZip = Join-Path $appRoot "node_modules\7zip-bin\win\x64\7za.exe"
-    if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+    $vendored7za = Join-Path $appRoot "3rdParty\7zip\win-x64\7za.exe"
+    if (Test-Path $vendored7za) { $sevenZip = $vendored7za }
+    else {
+        $sevenZip = Join-Path $appRoot "node_modules\7zip-bin\win\x64\7za.exe"
+        if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+    }
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $archive = Join-Path $OutDir "SLR-Translator-ROCm6-$fid-pack-$Tag-win-x64.7z"
     if (Test-Path $archive) { Remove-Item $archive }

@@ -42,21 +42,45 @@ function resolveDirName(appRoot) {
     return "runtime";
 }
 
-function download(url, dest) {
+// GitHub's asset server drops long transfers on a poor link (measured: ECONNRESET part-way
+// through a 580 MB tarball, repeatedly on the same file). Resume instead of restart: a partial
+// file is continued with a Range request and appended to; a server that ignores the range (a
+// 200 for a non-empty partial) restarts from scratch. Five attempts with a short back-off,
+// then the error travels to the caller.
+function download(url, dest, attempt) {
+    attempt = attempt || 1;
     return new Promise((resolve, reject) => {
-        const file = fs.createWriteStream(dest);
-        https.get(url, { headers: { "user-agent": "slr-runtime-fetch" } }, (res) => {
+        const start = fs.existsSync(dest) ? fs.statSync(dest).size : 0;
+        const headers = { "user-agent": "slr-runtime-fetch" };
+        if (start > 0) headers.range = "bytes=" + start + "-";
+        const file = fs.createWriteStream(dest, start > 0 ? { flags: "a" } : undefined);
+        https.get(url, { headers: headers }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                 file.close();
-                return download(res.headers.location, dest).then(resolve, reject);
+                // The partial bytes belong to this asset whatever hop serves it, so the resume
+                // position carries across the redirect chain.
+                return download(res.headers.location, dest, attempt).then(resolve, reject);
             }
-            if (res.statusCode !== 200) {
+            if (res.statusCode !== 200 && res.statusCode !== 206) {
                 file.close();
                 return reject(new Error(`Download failed ${res.statusCode}: ${url}`));
             }
+            if (res.statusCode === 200 && start > 0) {
+                // The range was ignored: whatever is on disk cannot be trusted, start over.
+                file.close();
+                fs.rmSync(dest, { force: true });
+                return download(url, dest, attempt).then(resolve, reject);
+            }
             res.pipe(file);
             file.on("finish", () => file.close(resolve));
-        }).on("error", reject);
+            file.on("error", (err) => { file.close(); reject(err); });
+        }).on("error", (err) => { file.close(); reject(err); });
+    }).catch((err) => {
+        if (attempt >= 5) throw err;
+        console.error(`[fetch] download interrupted (${err.code || err.message}); retrying from byte ` +
+            (fs.existsSync(dest) ? fs.statSync(dest).size : 0) + ` (attempt ${attempt + 1} of 5)`);
+        return new Promise((resolve) => setTimeout(resolve, 2000 * attempt))
+            .then(() => download(url, dest, attempt + 1));
     });
 }
 
@@ -82,17 +106,28 @@ function extract(archive, dest) {
     if (/\.(tar\.gz|tgz)$/i.test(archive)) {
         try {
             childProcess.execFileSync("tar", ["--version"], { stdio: "ignore" });
-            childProcess.execFileSync("tar", ["xzf", archive, "-C", dest], { stdio: "inherit" });
-            return;
+            try {
+                childProcess.execFileSync("tar", ["xzf", archive, "-C", dest], { stdio: "inherit" });
+                return;
+            } catch (err) {
+                // tar can fail on symlink creation (no privilege on this filesystem);
+                // the files it extracted stay, but the symlinks are lost - fall through to
+                // 7za, which at least leaves stub files that storeEntry reads back.
+            }
         } catch (err) {
             if (!process.env.SLR_7ZA && childProcess.spawnSync("7za", ["--help"]).status !== 0) {
                 throw new Error(`Extracting ${archive} needs tar or 7za; neither is available`);
             }
-            // fall through to 7za, and post-process the symlink stubs it leaves behind.
         }
     }
     const sevenZip = process.env.SLR_7ZA || "7za";
-    childProcess.execFileSync(sevenZip, ["x", archive, `-o${dest}`, "-y"], { stdio: "inherit" });
+    try {
+        childProcess.execFileSync(sevenZip, ["x", archive, `-o${dest}`, "-y"], { stdio: "inherit" });
+    } catch (err) {
+        // 7za exits non-zero when it cannot create symlinks (no privilege on this
+        // filesystem), but still extracts the files; tolerate that.
+        if (!fs.existsSync(dest) || !fs.readdirSync(dest).length) throw err;
+    }
     // 7-Zip treats .gz as a single-file compressor, so a .tar.gz only yields the inner .tar on
     // the first pass. The second pass is what actually produces the files; without it a Linux
     // payload or pack silently ends up empty (the only entry found is the .tar itself, which
@@ -103,8 +138,29 @@ function extract(archive, dest) {
         if (!fs.existsSync(inner)) {
             throw new Error(`Expected ${innerName} inside ${archive} after the first extraction pass`);
         }
-        childProcess.execFileSync(sevenZip, ["x", inner, `-o${dest}`, "-y"], { stdio: "inherit" });
+        try {
+            childProcess.execFileSync(sevenZip, ["x", inner, `-o${dest}`, "-y"], { stdio: "inherit" });
+        } catch (err) {
+            if (!fs.readdirSync(dest).length) throw err;
+        }
         fs.rmSync(inner, { force: true });
+    }
+    // An extractor that cannot create symlinks (this filesystem: no privilege) leaves
+    // zero-byte stubs behind. Resolve each stub to its real sibling (whose name extends
+    // the stub's name, e.g. libggml.so.1 -> libggml.so.1.2.0) so the payload, the precompile
+    // and the pack all see real bytes.
+    for (const file of walkFiles(dest)) {
+        let st;
+        try { st = fs.statSync(file); } catch (err) { continue; }
+        if (st.size !== 0) continue;
+        const dir = path.dirname(file);
+        const name = path.basename(file);
+        const real = fs.readdirSync(dir)
+            .filter(n => n !== name && n.startsWith(name))
+            .map(n => ({ n, size: fs.statSync(path.join(dir, n)).size }))
+            .filter(r => r.size > 0)
+            .sort((a, b) => a.size - b.size)[0];
+        if (real) fs.copyFileSync(path.join(dir, real.n), file);
     }
 }
 
@@ -128,6 +184,19 @@ function walkFiles(dir) {
 function entryKind(src) {
     const st = fs.lstatSync(src);
     if (st.isSymbolicLink()) return { target: fs.readlinkSync(src) };
+    // An extractor that cannot create symlinks (Windows without Developer Mode) leaves a
+    // zero-byte stub behind. The real file is a sibling whose name extends the stub's name
+    // (libggml.so.1 -> libggml.so.1.2.0); use it as the link's target.
+    if (st.isFile() && st.size === 0) {
+        const dir = path.dirname(src);
+        const name = path.basename(src);
+        const real = fs.readdirSync(dir)
+            .filter(n => n !== name && n.startsWith(name))
+            .map(n => ({ n, size: fs.statSync(path.join(dir, n)).size }))
+            .filter(r => r.size > 0)
+            .sort((a, b) => a.size - b.size)[0];
+        if (real) return { target: real.n };
+    }
     if (st.isFile() && st.size > 0 && st.size <= 1024) {
         let text = "";
         try { text = fs.readFileSync(src, "utf8").trim(); } catch (err) { text = ""; }
@@ -204,6 +273,24 @@ async function fetchUnslothManifest(release, tmp) {
 }
 
 async function main() {
+    // A plain, resumable, hash-checked download of one URL: the pack cut fetches NVIDIA's
+    // CUDA runtime redistribution through this mode (see update-llama-runtime.js), so the
+    // retrying downloader stays the only download path in the tree.
+    if (arg("download")) {
+        const out = arg("out");
+        if (!out) throw new Error("--download needs --out <file>");
+        await download(arg("download"), out);
+        const wanted = arg("sha256");
+        if (wanted) {
+            const got = require("crypto").createHash("sha256").update(fs.readFileSync(out)).digest("hex");
+            if (got !== wanted) {
+                fs.rmSync(out, { force: true });
+                throw new Error(`The downloaded archive does not match its pinned hash:\n  got:    ${got}\n  wanted: ${wanted}`);
+            }
+        }
+        console.log(`downloaded ${out} (${fs.statSync(out).size} bytes)`);
+        return;
+    }
     const tag = arg("tag");
     const commit = arg("commit", "unknown");
     const platform = arg("platform");
@@ -311,4 +398,4 @@ if (require.main === module) {
 }
 
 // Exported so the payload's file handling can be tested without downloading anything.
-module.exports = { storeEntry, entryKind };
+module.exports = { storeEntry, entryKind, download };

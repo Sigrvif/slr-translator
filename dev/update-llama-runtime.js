@@ -367,6 +367,33 @@ function buildPackInto(staging, fetchScript, spec, ctx) {
     if (descriptor.commit && installed.commit && descriptor.commit !== installed.commit) {
         log(archiveLabel(spec), `NOTE: build ${descriptor.commit} differs from the installed runtime's ${installed.commit} (allowed by --allow-commit-mismatch)`);
     }
+    // The ggml-org Windows companion ships the CUDA 12.4 runtime, but this build's backend was
+    // compiled with CUDA 12.8 and imports an entry that DLL does not export
+    // (cudaMemcpyBatchAsync): LoadLibrary fails with ERROR_PROC_NOT_FOUND and the CUDA backend
+    // silently drops, leaving Vulkan only - measured on a Pascal box with driver 560.94, where
+    // the identical 12.4 companion of the previous build had worked. NVIDIA's own 12.8
+    // redistribution of the same DLL is the fix: the archive is pinned by hash, the staged
+    // companion DLL is replaced, and the descriptor's hash is re-pointed before anything is
+    // verified or archived. cublas/cublasLt stay from the companion and resolve.
+    if (spec.os === "win" && spec.backend === "cuda") {
+        const redist = PackPlan.NVIDIA_CUDART_REDIST;
+        const nvidiaArchive = path.join(staging, "nvidia-cudart.zip");
+        run(process.execPath, [fetchScript, "--download", redist.url, "--out", nvidiaArchive,
+            "--sha256", redist.sha256]);
+        const extracted = path.join(staging, "nvidia-cudart");
+        run(sevenZip(), ["x", "-y", nvidiaArchive, `-o${extracted}`, redist.entry]);
+        const dll = path.join(extracted, redist.entry);
+        const got = crypto.createHash("sha256").update(fs.readFileSync(dll)).digest("hex");
+        if (got !== redist.dllSha256) {
+            throw new Error(`${archiveLabel(spec)}: NVIDIA's cudart does not match the pinned hash\n  got:    ${got}\n  wanted: ${redist.dllSha256}`);
+        }
+        fs.copyFileSync(dll, path.join(stagingTagDir, spec.platform, redist.dll));
+        descriptor.files[redist.dll] = redist.dllSha256;
+        fs.writeFileSync(path.join(stagingTagDir, "packs", descriptorFile), JSON.stringify(descriptor, null, 2));
+        fs.rmSync(extracted, { recursive: true, force: true });
+        fs.rmSync(nvidiaArchive, { force: true });
+        log(archiveLabel(spec), `cudart64_12.dll replaced with NVIDIA's CUDA ${redist.version} redistribution (${redist.dllSha256.slice(0, 12)}…)`);
+    }
     if (isLegacyCuda(spec)) precompileLegacyPack(spec, stagingTagDir, descriptor, descriptorFile, ctx);
     const files = Object.keys(descriptor.files).sort();
     const notices = stageNotices(staging, remote, spec);
@@ -382,7 +409,7 @@ function buildPackInto(staging, fetchScript, spec, ctx) {
         `packing ${files.length} files${notices ? " + licenses" : " (NO license notices)"} -> ${archiveName}`);
     const archiveItems = [path.join("runtime", tag), "INSTALL.txt"];
     if (notices) archiveItems.push("licenses");
-    run(sevenZip(), ["a", "-t7z", `-mmt=on`, archive].concat(archiveItems), { cwd: staging });
+    run(sevenZip(), ["a", "-t7z", "-snl", `-mmt=on`, archive].concat(archiveItems), { cwd: staging });
 }
 
 // The folder where the project keeps its CUDA tooling when it keeps any: <root>/bin/cuda-tools,
