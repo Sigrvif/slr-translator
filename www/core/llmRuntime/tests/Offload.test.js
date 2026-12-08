@@ -622,23 +622,64 @@ test("the automatic cache floor is the options card's to shape, and lowering it 
     assert.strictEqual(shipped.tier, 2);
     assert.strictEqual(shipped.fields.kvOffload, true);
     assert.strictEqual(shipped.fields.moeCacheMib, 716);
-    // The old floor, named explicitly, pushes the same start to tier 3: KV cache to system RAM.
+    // The old floor, named explicitly, no longer reaches tier 3 by itself: the squeezed
+    // expert-dominated shape (experts 8 GiB of 10 GiB, KV cache fitting VRAM) takes tier 2.5 -
+    // the KV cache stays in VRAM, the layer placement stays with the fit, and no MoE cache is
+    // named (it would be inert here).
     const oldFloor = Offload.autoMoePlacement(entry,
         { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true, minMoeCacheMib: 2048 });
-    assert.strictEqual(oldFloor.tier, 3);
-    assert.strictEqual(oldFloor.fields.kvOffload, false);
+    assert.strictEqual(oldFloor.tier, 2.5);
+    assert.strictEqual(oldFloor.fields.kvOffload, true);
+    assert.strictEqual(oldFloor.fields.cpuMoe, undefined);
+    assert.strictEqual(oldFloor.fields.gpuLayers, undefined);
+    assert.strictEqual(oldFloor.fields.moeCacheMib, undefined);
+    // The opt-out restores the old shape: tier 3 with the KV cache in system RAM.
+    const optedOut = Offload.autoMoePlacement(entry,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true, minMoeCacheMib: 2048,
+          preferSqueezedKv: false });
+    assert.strictEqual(optedOut.tier, 3);
+    assert.strictEqual(optedOut.fields.kvOffload, false);
+    assert.strictEqual(optedOut.fields.cpuMoe, true);
     // Floor 0 keeps the tier and lets the cache be exactly the room that is left.
     const none = Offload.autoMoePlacement(entry,
         { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true, minMoeCacheMib: 0 });
     assert.strictEqual(none.tier, 2);
     assert.strictEqual(none.fields.kvOffload, true);
     assert.strictEqual(none.fields.moeCacheMib, 716);
-    // Raising the floor reserves more room: a cache bigger than the remaining room defers to
-    // tier 3, where the cache fills the remaining VRAM anyway.
+    // Raising the floor reserves more room: past the remaining room this shape defers to
+    // tier 2.5 (KV cache in VRAM, layers to the fit) unless the opt-out restores tier 3.
     const raised = Offload.autoMoePlacement(entry,
         { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true, minMoeCacheMib: 4096 });
-    assert.strictEqual(raised.tier, 3);
-    assert.strictEqual(raised.fields.kvOffload, false);
+    assert.strictEqual(raised.tier, 2.5);
+    const raisedOff = Offload.autoMoePlacement(entry,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true, minMoeCacheMib: 4096,
+          preferSqueezedKv: false });
+    assert.strictEqual(raisedOff.tier, 3);
+    assert.strictEqual(raisedOff.fields.kvOffload, false);
+    // A user-named cache size too big for tier 2 rides tier 2.5 as their word (it is inert in
+    // this shape, but it is theirs); one that fits beside the KV cache takes tier 2 as before.
+    const named = Offload.autoMoePlacement(Object.assign({}, entry, { moeCacheMib: 4096 }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true, minMoeCacheMib: 2048 });
+    assert.strictEqual(named.tier, 2.5);
+    assert.strictEqual(named.fields.moeCacheMib, 4096);
+    const fitsTier2 = Offload.autoMoePlacement(Object.assign({}, entry, { moeCacheMib: 512 }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true, minMoeCacheMib: 2048 });
+    assert.strictEqual(fitsTier2.tier, 2);
+    assert.strictEqual(fitsTier2.fields.moeCacheMib, 512);
+    // Tier 2.5 does not take models whose dense side dominates: with experts under half the
+    // placeable bytes, the old shape stands (tier 3 - which fits here: 7 GiB of non-expert
+    // weights plus the KV cache just clears the card).
+    const denseSide = Object.assign({}, MOE_ENTRY, { contextSize: 131072, expertBytes: 3 * GiB });
+    assert.strictEqual(Offload.autoMoePlacement(denseSide,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true, minMoeCacheMib: 2048 }).tier, 3);
+    // Nor when the KV cache cannot fit VRAM at all: no layer trim can make that fit.
+    const hugeKv = Object.assign({}, MOE_ENTRY, { contextSize: 524288, expertBytes: 8 * GiB });
+    assert.strictEqual(Offload.autoMoePlacement(hugeKv,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: true, minMoeCacheMib: 2048 }).tier, 3);
+    // Nor on an explicit cache-in-RAM choice: the user's word outranks the tier.
+    assert.strictEqual(Offload.autoMoePlacement(entry,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 10 * GiB, kvAuto: false, kvSetting: false,
+          minMoeCacheMib: 2048 }).tier, 3);
     // A per-model cache size still overrides the automatic sizing entirely, and decides the
     // tier it fits into (512 MiB clears the squeezed start at a size the user named).
     const userSize = Offload.autoMoePlacement(Object.assign({}, entry, { moeCacheMib: 512 }),

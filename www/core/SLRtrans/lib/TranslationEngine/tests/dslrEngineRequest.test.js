@@ -1991,3 +1991,16 @@ test("the MoE cache minimum is a number option whose 0 means no floor and whose 
     assert.match(src, /var moeCacheMin = readOption\(wrapper, 'optionRuntimeMoeCacheMin', ''\)/);
     assert.match(src, /moeCacheMinMib: moeCacheMin,/, "the start settings must carry the floor");
 });
+
+test("the squeezed MoE checkbox rides the start settings as a real boolean", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    assert.match(src, /id: 'runtimeMoeSqueezedKv',[\s\S]{0,300}?default: true,/,
+        "the opt-out ships on (the checkbox unticked is the stored false)");
+    const block = src.match(/id: 'runtimeMoeSqueezedKv',[\s\S]*?\}\);/);
+    assert.match(block[0], /Qwen4-35B-A3B/, "the description must name the measured model");
+    assert.match(block[0], /twice as fast/, "the description must carry the measurement");
+    assert.match(block[0], /large dense side/, "the description must say when the old shape wins");
+    assert.match(src, /var moeSqueezedKv = readOption\(wrapper, 'optionRuntimeMoeSqueezedKv', true\) !== false/,
+        "the start read normalises everything but a stored false to on");
+    assert.match(src, /moeSqueezedKv: moeSqueezedKv,/, "the start settings must carry the flag");
+});

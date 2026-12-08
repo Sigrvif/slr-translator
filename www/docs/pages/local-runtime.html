@@ -502,6 +502,20 @@ being split blindly through its expert tensors. If even that does not fit, the K
 to system RAM too and the MoE GPU cache fills the remaining VRAM. Any of the three settings set
 by hand is used exactly as written, and the placement is logged and shown in the status line
 (<code>MoE experts: all on CPU, MoE GPU cache: …</code>).</p>
+<p>One more automatic shape sits between those two, for models whose expert weights dominate
+the file - an A3B-class MoE, where the dense side is tiny and the experts do nearly all the
+work. When the KV cache cannot fit beside the experts-on-CPU full placement but the experts
+dominate the model, <b>auto</b> keeps the <b>KV cache in VRAM</b> and lets the fit trim the
+layers: the layers that end up off the GPU then compute their experts <b>natively on the
+CPU</b> - no per-token gather over the bus. Measured on a Qwen4-35B-A3B with a 262k context on
+an 8 GiB card, that ran generation twice as fast as the other shape (5.2 → 10.5 tok/s) while
+prompt processing stayed identical, because only per-token routing is sparse enough for the
+placement to matter. The <b>Local runtime MoE: prefer the KV cache when squeezed</b> checkbox
+(a <b>General setting</b>, on by default) opts out: unticked, the KV cache moves to system RAM
+and every layer stays assigned - the shape that can win on models with a large dense side,
+where the lost layers' dense compute is not cheap, and on machines where the bus is fast
+relative to RAM. The placement is logged either way
+(<code>MoE placement (tier 2.5): the experts dominate the model …</code>).</p>
 <p>Some architectures carry a <b>cold per-layer embedding table</b> beside the normal weights -
 a large lookup table that is read a few rows at a time, such as the n-gram table (the
 "engram") of <b>Qwen4-35B-A3B</b>, which can be a third of the file by itself. Those tensors

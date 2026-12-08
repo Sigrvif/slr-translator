@@ -1160,6 +1160,9 @@ function startLocalInner(opts) {
         // ("no floor") and survives as 0; StartConfig's normaliser distinguishes it from a
         // cleared field, which restores the shipped default.
         moeCacheMinMib: cfg.moeCacheMinMib,
+        // The squeezed MoE placement opt-out, recorded for the same replay path: a stored
+        // false survives as the opt-out, anything else replays as on.
+        moeSqueezedKv: cfg.moeSqueezedKv,
         // The server-level reasoning choice is recorded like every other server-level option, so
         // an auto-start replay (and the console launcher reading the same file) resolves the
         // user's Auto/On instead of StartConfig's "off" fallback. Without this the choice was

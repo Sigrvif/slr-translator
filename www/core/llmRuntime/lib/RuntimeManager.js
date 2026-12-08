@@ -57,6 +57,12 @@ const DEFAULT_CONFIG = {
     // always supplies a valid value, this default covers a manager started outside the
     // settings path.
     moeCacheMinMib: 256,
+    // When a squeezed expert-dominated model cannot take tier 2, prefer keeping the KV cache
+    // in VRAM with a fit-trimmed layer split (the unplaced layers compute their experts
+    // natively on the CPU) over tier 3's KV-cache-in-system-RAM full assignment - measured
+    // 2x faster on a Qwen4-35B-A3B + GTX 1080. The options card can opt out; StartConfig
+    // always supplies a real boolean.
+    moeSqueezedKv: true,
     slotSavePath: null,
     // Server-level arguments each model's own child receives. flash-attn is on in the shipped
     // settings; prompt caching and idle-slot caching are always requested; cacheReuseChunk is
@@ -403,7 +409,8 @@ class RuntimeManager {
                 flashAttnOff: flashAttnOff,
                 kvAuto: kvAuto,
                 kvSetting: kvAuto ? undefined : kvSetting,
-                minMoeCacheMib: moeCacheMinMib
+                minMoeCacheMib: moeCacheMinMib,
+                preferSqueezedKv: this.config.moeSqueezedKv !== false
             });
             let predicted;
             if (moe) {
@@ -412,12 +419,21 @@ class RuntimeManager {
                 this.log(entry.id + ": MoE placement (tier " + moe.tier + "): " + (moe.tier === 2
                     ? "all expert weights in system RAM, every layer on " + dev + ", the KV cache in VRAM, and a " +
                       cache + " MiB MoE GPU cache for the hot experts"
+                    : moe.tier === 2.5
+                    ? "the experts dominate the model and the KV cache cannot fit beside a full placement: the KV " +
+                      "cache stays in VRAM and the layer placement stays with the fit, so the layers that end up " +
+                      "off " + dev + " compute their experts natively on the CPU instead of gathering them over the bus"
                     : "the experts-on-CPU start with the KV cache in VRAM does not fit either: the KV cache goes to " +
                       "system RAM, every layer stays on " + dev + ", and the " + cache +
                       " MiB MoE GPU cache fills the remaining VRAM"));
                 resolved = Object.assign({}, entry, moe.fields);
-                applied[entry.id] = { gpuLayers: moe.fields.gpuLayers, gpuLayersAuto: true,
-                    kvOffload: moe.fields.kvOffload, cpuMoe: true, moeCacheMib: cache };
+                // Tier 2.5 stamps no placement of its own: the KV cache placement is the whole
+                // decision, and the layer count stays with the fit.
+                applied[entry.id] = Object.assign({ kvOffload: moe.fields.kvOffload },
+                    moe.fields.gpuLayers !== undefined
+                        ? { gpuLayers: moe.fields.gpuLayers, gpuLayersAuto: true } : {},
+                    moe.fields.cpuMoe === true ? { cpuMoe: true } : {},
+                    moe.fields.moeCacheMib !== undefined ? { moeCacheMib: moe.fields.moeCacheMib } : {});
             } else {
                 predicted = Offload.autoGpuLayers(entry, {
                     gpuActive: gpuActive, vramMiB: vramMiB,

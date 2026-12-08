@@ -418,6 +418,11 @@ function buildStartConfig(opts) {
     const moeCacheMinRaw = Offload.normalizeFitTarget(settings.moeCacheMinMib);
     const moeCacheMinMib = moeCacheMinRaw === undefined ? Offload.MIN_MOE_CACHE_MIB : moeCacheMinRaw;
     patch.moeCacheMinMib = moeCacheMinMib;
+    // The squeezed MoE placement (tier 2.5: KV cache in VRAM, layers trimmed to the fit, the
+    // unplaced layers computing their experts natively on the CPU). On unless explicitly off;
+    // the checkbox's opt-out is the stored false.
+    const moeSqueezedKv = settings.moeSqueezedKv !== false;
+    patch.moeSqueezedKv = moeSqueezedKv;
     // Reasoning is a server-side default, not a lock: a request that explicitly asks for
     // thinking still gets it (measured on the pinned build). Anything outside the three real
     // values - including an unset option from a start that predates it - falls back to the
@@ -612,6 +617,7 @@ function buildStartConfig(opts) {
         kvOffload: kvOffload,
         lazyMode: lazyMode,
         moeCacheMinMib: moeCacheMinMib,
+        moeSqueezedKv: moeSqueezedKv,
         modelsMax: modelsMax,
         sleepIdleSeconds: sleepIdle,
         threads: threads,

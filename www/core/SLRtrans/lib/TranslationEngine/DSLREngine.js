@@ -1349,6 +1349,16 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
         });
 
+        this.optionRuntimeMoeSqueezedKv = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeMoeSqueezedKv',
+            default: true,
+            description: "What wins the card's memory when an expert model cannot fit whole: for a model whose expert weights dominate the file (an A3B-class MoE - a tiny dense side, experts doing nearly all the work), the automatic placement can either keep the KV cache in VRAM and let the fit trim the layers, or assign every layer to the GPU and move the KV cache to system RAM.\n\nTick(ed, the shipped default), the KV cache stays in VRAM and the trimmed layers compute their experts natively on the CPU: no per-token gather over the bus. Measured on a Qwen4-35B-A3B with a 262k context on an 8 GiB card, that ran generation twice as fast as the other shape (5.2 -> 10.5 tok/s) while prompt processing stayed identical, because only then does the routing per token stay sparse enough for the placement to matter.\n\nUntick(ed), every layer is assigned to the GPU and the KV cache moves to system RAM - the shape that can win on models with a large dense side (the lost layers' dense compute is not cheap there) and on machines where the bus is fast relative to RAM. Watch the throughput lines to decide per model; a per-model \"MoE experts\" setting still overrides this either way.",
+            name: 'Local runtime MoE: prefer the KV cache when squeezed',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'checkbox'
+        });
+
         this.optionRuntimeLoadMode = new TranslationEngineOption_1.TranslationEngineOption({
             wrapper: this,
             id: 'runtimeLoadMode',
@@ -1820,6 +1830,9 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 // value ("no floor"), and StartConfig restores the shipped 256 for
                                 // a cleared or junk field.
                                 var moeCacheMin = readOption(wrapper, 'optionRuntimeMoeCacheMin', '');
+                                // The squeezed MoE placement opt-out: the checkbox's off is the
+                                // stored false; everything else is the shipped on.
+                                var moeSqueezedKv = readOption(wrapper, 'optionRuntimeMoeSqueezedKv', true) !== false;
                                 // Server-level KV cache limits, applied to every child. Passed raw:
                                 // StartConfig parses and range-checks them, and a cleared field
                                 // falls back to the runtime's shipped default.
@@ -1922,6 +1935,7 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     kvUnified: kvUnified, kvOffload: kvOffload,
                                     lazyMode: lazyMode,
                                     moeCacheMinMib: moeCacheMin,
+                                    moeSqueezedKv: moeSqueezedKv,
                                     autoStart: autoStart,
                                     profiles: profiles,
                                     // Content detection for the draft/projector pairing, so a

@@ -382,8 +382,18 @@ const MIN_MOE_CACHE_MIB = 256;
 //   2. not everything fits: all experts in system RAM, every layer assigned to the GPU, the KV
 //      cache in VRAM, and the MoE GPU cache at least MIN_MOE_CACHE_MIB, expanded to whatever
 //      room is left on the card;
-//   3. even that does not fit: experts in system RAM, every layer on the GPU, the KV cache in
-//      system RAM, and the MoE GPU cache fills the remaining VRAM.
+//   2.5 the squeezed expert-dominated shape: tier 2 does not fit, the experts dominate the
+//      placeable bytes (more than half - the A3B shape), and the KV cache fits VRAM at all:
+//      the KV cache stays in VRAM and the layer placement stays "auto" (the fit trims it),
+//      so the layers that end up off the GPU compute their experts natively on the CPU.
+//      Measured on a Qwen4-35B-A3B + GTX 1080 at 262k context this beat tier 3 by 2x
+//      (5.2 -> 10.5 tok/s generation, prompt processing identical): tier 3 gathers each
+//      token's experts over the bus for GPU compute, while the trimmed split runs them at
+//      RAM bandwidth with no bus hop, and the tiny dense side makes the lost layers cheap.
+//      The options card can opt out (preferSqueezedKv false restores tier 3), and an
+//      explicit cache-in-RAM choice still lands in tier 3;
+//   3. even that does not fit (or 2.5 did not apply): experts in system RAM, every layer on
+//      the GPU, the KV cache in system RAM, and the MoE GPU cache fills the remaining VRAM.
 // A MoE GPU cache size the user entered is honoured instead of the automatic size in both
 // tiers (it decides the tier it fits into, and is trimmed to the remaining room in tier 3);
 // the expert placement itself is still the strategy's. The strategy also runs under an
@@ -397,7 +407,8 @@ const MIN_MOE_CACHE_MIB = 256;
 // (ModelInfo's split of the file), draftBytes, mmprojBytes, flashAttnOff, kvAuto (true when
 // the cache setting is "auto"), kvSetting (the explicit choice - true or false - when
 // kvAuto is false), and minMoeCacheMib (the options card's automatic floor; absent keeps the
-// shipped MIN_MOE_CACHE_MIB).
+// shipped MIN_MOE_CACHE_MIB), and preferSqueezedKv (false opts out of tier 2.5, restoring
+// tier 3 for squeezed expert-dominated models).
 function autoMoePlacement(entry, ctx) {
     const e = entry || {};
     const c = ctx || {};
@@ -438,6 +449,21 @@ function autoMoePlacement(entry, ctx) {
                     : Math.floor((budget - noe - kv - companions) / 1048576)
             }
         };
+    }
+    // Tier 2.5: the squeezed expert-dominated shape (see the tier list above). Guards beyond
+    // tier 2's failure: the experts must dominate the placeable bytes, the KV cache must fit
+    // VRAM at all (no layer trim can make an oversized cache fit), the KV choice must allow
+    // VRAM, and the options card must not have opted out. The gpuLayers stamp is deliberately
+    // omitted - the fit stays in charge when the cache is in VRAM, which is the regime this
+    // tier lives in - and the automatic MoE GPU cache is deliberately not named: in this
+    // shape it is inert (the unplaced layers compute their experts on the CPU; the placed
+    // ones keep theirs in VRAM), so naming it would only reserve VRAM. A size the user
+    // entered is honoured as their word.
+    if (Number(e.expertBytes) >= noe && kv <= budget &&
+        (c.kvAuto === true || c.kvSetting === true) && c.preferSqueezedKv !== false) {
+        const fields = { kvOffload: true };
+        if (userCache !== null) fields.moeCacheMib = userCache;
+        return { tier: 2.5, fields: fields };
     }
     // Tier 3 keeps the cache in system RAM: under "auto", or when the user chose cache-in-RAM.
     if (noe + companions <= budget && (c.kvAuto === true || c.kvSetting === false)) {

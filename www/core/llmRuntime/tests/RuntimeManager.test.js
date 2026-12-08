@@ -2665,3 +2665,69 @@ test("lazy off keeps the cold table resident and restores the expert load-mode r
         await manager.stop();
     }
 });
+
+// Tier 2.5 through start(): the squeezed expert-dominated shape - tier 2 cannot fit the KV
+// cache, the experts dominate the placeable bytes, and the KV cache fits VRAM - keeps the KV
+// cache in VRAM, stamps no layer count (the fit trims), names no MoE cache (it would be
+// inert), and does not set --cpu-moe: the unplaced layers compute their experts natively on
+// the CPU. The opt-out config restores tier 3.
+const SQUEEZED_CTX = { platformKey: "linux-x64", modelsDir: "/models", port: 0, kvOffload: "auto" };
+
+test("a squeezed expert-dominated model keeps the KV cache in VRAM and leaves the layers to the fit", async () => {
+    const logged = [];
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: NVIDIA GeForce GTX 1080 (8192 MiB, 8192 MiB free)\n",
+        config: Object.assign({}, SQUEEZED_CTX),
+        log: (m) => logged.push(m)
+    });
+    const manager = new RuntimeManager(deps);
+    // 10 GiB of which 8 GiB experts (dominant), a 180k context's KV cache (6.6 GiB): too big
+    // for tier 2 beside the 2 GiB of dense weights and the 256 MiB floor, small enough to fit
+    // VRAM.
+    const state = await manager.start([{
+        id: "squeeze.gguf", contextSize: 180224, gpuLayers: "auto", modelPath: "/models/squeeze.gguf",
+        bytes: 10 * GiB, blockCount: 36, expertCount: 128, expertBytes: 8 * GiB,
+        attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    }]);
+    try {
+        const args = deps._servers[0].opts.args;
+        assert.ok(args.includes("--no-cpu-moe") === false && args.includes("--cpu-moe") === false,
+            "no expert switch: the unplaced layers compute their experts on the CPU");
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "auto", "the layer count stays with the fit");
+        assert.strictEqual(argOf(deps._servers[0], "--moe-cache-mib"), null, "no inert cache is named");
+        assert.ok(args.includes("--kv-offload"), "the KV cache stays in VRAM");
+        assert.strictEqual(argOf(deps._servers[0], "--load-mode"), "none",
+            "a partial offload reads weights from RAM during compute");
+        const record = state.loadModes["squeeze.gguf"];
+        assert.strictEqual(record.kvOffload, true);
+        assert.strictEqual(record.cpuMoe, undefined);
+        assert.strictEqual(record.gpuLayers, undefined, "no estimated count: the fit decides");
+        assert.ok(logged.some((m) => m.includes("squeeze.gguf") && m.includes("tier 2.5") &&
+            m.includes("natively on the CPU")), "the squeezed tier is logged with its reasoning");
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("the squeezed tier opt-out restores tier 3 for the same model", async () => {
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: NVIDIA GeForce GTX 1080 (8192 MiB, 8192 MiB free)\n",
+        config: Object.assign({}, SQUEEZED_CTX, { moeSqueezedKv: false })
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{
+        id: "squeeze.gguf", contextSize: 180224, gpuLayers: "auto", modelPath: "/models/squeeze.gguf",
+        bytes: 10 * GiB, blockCount: 36, expertCount: 128, expertBytes: 8 * GiB,
+        attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    }]);
+    try {
+        const args = deps._servers[0].opts.args;
+        assert.ok(args.includes("--cpu-moe"), "the old shape gathers experts for GPU compute");
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "37", "every layer assigned");
+        assert.ok(args.includes("--no-kv-offload"), "the KV cache goes to system RAM");
+        assert.strictEqual(state.loadModes["squeeze.gguf"].kvOffload, false);
+        assert.strictEqual(state.loadModes["squeeze.gguf"].cpuMoe, true);
+    } finally {
+        await manager.stop();
+    }
+});
