@@ -48,6 +48,14 @@ that model's own settings: its context length, GPU layers and MoE placement, KV 
 expert override, speculative decoding, vision projector and chat template. The runtime no longer
 shares one server configuration across models, so the settings you gave a model are the settings
 its server actually runs with.</p>
+<p><b>If you ran 3.090</b>, check the per-model panel once after updating: that version could
+save <b>All MoE experts on CPU</b> (and <b>Draft: all MoE experts on CPU</b>) as ticked even
+though you never ticked them, whenever the Options window closed with the panel showing a
+model. The ticked switches then silence the automatic MoE placement for that model, and a
+large expert model loads with a partial layer split instead. Untick both fields for any model
+that shows them without your having set them - and after unticking, the automatic placement
+takes over again on the next start. Versions after 3.090 no longer write fields you did not
+touch.</p>
 <p>Nothing changes about where you point clients: the runtime still listens on the <b>same port</b>
 as before (the <b>Local runtime port</b> option, <code>1234</code> by default). The model is
 selected per request exactly as it was, so an existing API URL keeps working.</p>

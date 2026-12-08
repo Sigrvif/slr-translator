@@ -158,6 +158,19 @@ var _INTEGER_PROFILE_FIELDS = {
     draftCpuMoeLayers: true
 };
 var _BOOLEAN_PROFILE_FIELDS = { cpuMoe: true, draftCpuMoe: true };
+
+// The schema default a per-model panel field must render from a resolved profile value.
+// Booleans pass through as real booleans: jsonform's checkbox template draws `checked`
+// whenever the value is truthy, so the string "false" - what String(false) produces - renders
+// a TICKED checkbox for a setting that is off, and the Options window's close-time flush then
+// persists the rendering artifact as a user choice (the 3.090 bug: every window close wrote
+// cpuMoe/draftCpuMoe on, and the explicit switches silenced the automatic MoE placement).
+// Cleared fields stay ""; anything else renders as its string.
+function panelSchemaDefault(value) {
+    if (value === undefined || value === null || value === "") return "";
+    if (value === true || value === false) return value;
+    return String(value);
+}
 var _STRING_PROFILE_FIELDS = {
     kvTypeK: true, kvTypeV: true, loadMode: true, splitMode: true, tensorSplit: true,
     overrideTensor: true
@@ -4607,16 +4620,24 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
         target.rtMmprojMode = (profile.mmprojMode === "off") ? "off" : (profile.mmprojId ? String(profile.mmprojId) : "auto");
         for (var f = 0; f < _PANEL_PROFILE_FIELDS.length; f++) {
             var fieldName = _PANEL_PROFILE_FIELDS[f];
-            var value = profile[fieldName];
-            target["rtProfile_" + fieldName] = (value === undefined || value === null || value === "") ? "" : String(value);
+            target["rtProfile_" + fieldName] = panelSchemaDefault(profile[fieldName]);
         }
         return { modelId: modelId, specValue: target.rtSpecMode, draftId: profile.draftId };
     }
 
     // Close-time commit of the panel's live form values (see applyPanelValuesToProfiles),
-    // called by the Options window on jsonForm.root.getFormValues().
-    applyPanelFlush(values) {
-        return applyPanelValuesToProfiles(this, values);
+    // called by the Options window on jsonForm.root.getFormValues(). `baseline` is the form's
+    // values as rendered (captured by options.js at build time); fields the user did not
+    // change are not committed.
+    applyPanelFlush(values, baseline) {
+        return applyPanelValuesToProfiles(this, values, baseline);
+    }
+
+    // The schema default a panel field renders from a profile value (see panelSchemaDefault).
+    // Bridged onto translatorEngine for options.js's render-time pinning, next to
+    // applyPanelFlush.
+    panelSchemaDefault(value) {
+        return panelSchemaDefault(value);
     }
 
     buildRuntimePanelNodes() {
@@ -13660,20 +13681,30 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
 // even if a field's change event never fired. The two select keys drive their mode+id pair
 // like their own onChange handlers; every "rtProfile_<field>" key is coerced through
 // runtimeProfilePatch; anything else is ignored.
-function applyPanelValuesToProfiles(engine, values) {
+function applyPanelValuesToProfiles(engine, values, baseline) {
     var input = (values && typeof values === "object") ? values : {};
+    // The form's values as they RENDERED (captured at build time by the Options window). Only
+    // fields the user actually changed are committed: a rendering artifact that survives to
+    // the close-time flush unchanged is display, not intent - the 3.090 bug persisted exactly
+    // such an artifact (a checkbox drawn ticked for a stored false) and silenced the
+    // automatic MoE placement for every model it touched.
+    var rendered = (baseline && typeof baseline === "object" && !Array.isArray(baseline)) ? baseline : null;
     if (!engine) return null;
     var modelId = "";
     try { modelId = engine.optionRuntimeModel ? (engine.optionRuntimeModel.getValue() || "") : ""; } catch (e) { modelId = ""; }
     if (!modelId) return null;
+    var untouched = function (key) {
+        return rendered !== null && Object.prototype.hasOwnProperty.call(rendered, key) &&
+            input[key] === rendered[key];
+    };
     var raw = "";
     try { raw = engine.optionRuntimeModelProfiles ? (engine.optionRuntimeModelProfiles.getValue() || "") : ""; } catch (e) { raw = ""; }
     var patch = {};
-    if (typeof input.rtSpecMode !== "undefined") {
+    if (typeof input.rtSpecMode !== "undefined" && !untouched("rtSpecMode")) {
         var specRaw = (input.rtSpecMode === null || input.rtSpecMode === "") ? "auto" : input.rtSpecMode;
         Object.assign(patch, runtimeProfilePatch("specMode", specRaw), runtimeProfilePatch("draftId", specRaw));
     }
-    if (typeof input.rtMmprojMode !== "undefined") {
+    if (typeof input.rtMmprojMode !== "undefined" && !untouched("rtMmprojMode")) {
         var mmRaw = (input.rtMmprojMode === null || input.rtMmprojMode === "") ? "auto" : input.rtMmprojMode;
         Object.assign(patch, runtimeProfilePatch("mmprojMode", mmRaw), runtimeProfilePatch("mmprojId", mmRaw));
     }
@@ -13681,6 +13712,7 @@ function applyPanelValuesToProfiles(engine, values) {
         if (String(key).indexOf("rtProfile_") !== 0) continue;
         var field = String(key).slice("rtProfile_".length);
         if (!field) continue;
+        if (untouched(key)) continue;
         Object.assign(patch, runtimeProfilePatch(field, input[key]));
     }
     if (Object.keys(patch).length === 0) return null;
@@ -13702,8 +13734,7 @@ function applyPanelValuesToProfiles(engine, values) {
             renderTarget.rtMmprojMode = (patch.mmprojMode === "off") ? "off" : (patch.mmprojId ? String(patch.mmprojId) : "auto");
         }
         for (var patchedField in patch) {
-            var patchedValue = patch[patchedField];
-            renderTarget["rtProfile_" + patchedField] = (patchedValue === undefined || patchedValue === null || patchedValue === "") ? "" : String(patchedValue);
+            renderTarget["rtProfile_" + patchedField] = panelSchemaDefault(patch[patchedField]);
         }
     } catch (e) { /* render defaults are best effort */ }
     return { modelId: modelId, patch: patch };
@@ -13712,6 +13743,7 @@ function applyPanelValuesToProfiles(engine, values) {
 exports.DSLREngine = DSLREngine;
 exports.localRuntimeStopDecision = localRuntimeStopDecision;
 exports.localRuntimeModelProfiles = localRuntimeModelProfiles;
+exports.panelSchemaDefault = panelSchemaDefault;
 exports.runtimeChoiceOptions = runtimeChoiceOptions;
 exports.runtimeFieldHints = runtimeFieldHints;
 exports.runtimeHardwareNote = runtimeHardwareNote;

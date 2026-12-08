@@ -1888,3 +1888,91 @@ test("the cold-storage option is a three-way select whose start read passes the 
     assert.match(src, /kvUnified: kvUnified, kvOffload: kvOffload,\n\s*lazyMode: lazyMode,/,
         "the start settings must carry the lazy mode");
 });
+
+test("panelSchemaDefault keeps booleans as booleans so jsonform does not draw a ticked false", () => {
+    const panelSchemaDefault = engineModule.panelSchemaDefault;
+    // The 3.090 bug in one line: String(false) is the truthy string "false", and jsonform's
+    // checkbox template renders `checked` whenever the value is truthy - a stored false was
+    // drawn ticked, and the close-time flush persisted the rendering as the user's choice.
+    assert.strictEqual(panelSchemaDefault(false), false);
+    assert.strictEqual(panelSchemaDefault(true), true);
+    assert.strictEqual(panelSchemaDefault(""), "");
+    assert.strictEqual(panelSchemaDefault(undefined), "");
+    assert.strictEqual(panelSchemaDefault(null), "");
+    assert.strictEqual(panelSchemaDefault(32768), "32768");
+    assert.strictEqual(panelSchemaDefault("auto"), "auto");
+});
+
+function fakePanelEngine() {
+    const engine = {
+        optionRuntimeModel: { getValue: () => "m.gguf" },
+        optionRuntimeModelProfiles: { getValue: () => "", setValue: (v) => { engine.stored = v; } },
+        stored: ""
+    };
+    return engine;
+}
+
+test("a close-time flush with the render baseline commits nothing the user did not change", () => {
+    const apply = engineModule.applyPanelValuesToProfiles;
+    const engine = fakePanelEngine();
+    // The poison shape: the form rendered with both MoE checkboxes ticked for stored false
+    // values, and the close-time flush wrote them through. With a baseline that IS the
+    // rendered artifact, an unchanged close must commit nothing at all.
+    const rendered = { rtProfile_cpuMoe: true, rtProfile_draftCpuMoe: true,
+        rtProfile_gpuLayers: "auto", rtProfile_contextLength: 32768, rtSpecMode: "auto" };
+    assert.strictEqual(apply(engine, Object.assign({}, rendered), rendered), null);
+    assert.strictEqual(engine.stored, "");
+    // A real edit persists the delta - and only the delta. (The intermediate transitions of a
+    // change are the per-field handlers' job; the close-time flush replays the final state of
+    // the fields the user touched. Returning a field to its rendered value therefore commits
+    // nothing here - the handlers already stored that state while the user was editing.)
+    assert.notStrictEqual(apply(engine, Object.assign({}, rendered, { rtProfile_cpuMoe: false }), rendered), null);
+    const map = JSON.parse(engine.stored);
+    assert.strictEqual(map["m.gguf"].cpuMoe, false);
+    assert.strictEqual(map["m.gguf"].draftCpuMoe, undefined, "untouched fields stay out of the profile");
+    assert.strictEqual(map["m.gguf"].gpuLayers, undefined);
+    assert.strictEqual(map["m.gguf"].contextLength, undefined);
+    // Ticking a box the form rendered unticked persists true - the plain user-edit case.
+    const engine2 = fakePanelEngine();
+    const rendered2 = { rtProfile_cpuMoe: false, rtProfile_draftCpuMoe: false, rtSpecMode: "auto" };
+    assert.notStrictEqual(apply(engine2, Object.assign({}, rendered2, { rtProfile_cpuMoe: true }), rendered2), null);
+    const map2 = JSON.parse(engine2.stored);
+    assert.strictEqual(map2["m.gguf"].cpuMoe, true);
+    assert.strictEqual(map2["m.gguf"].draftCpuMoe, undefined, "untouched fields stay out of the profile");
+    // The speculation picker follows the same rule: unchanged, nothing written.
+    const before = engine.stored;
+    assert.strictEqual(apply(engine, Object.assign({}, rendered, { rtSpecMode: "auto" }), rendered), null);
+    assert.strictEqual(engine.stored, before);
+    assert.notStrictEqual(apply(engine, Object.assign({}, rendered, { rtSpecMode: "off" }), rendered), null);
+    const map3 = JSON.parse(engine.stored);
+    assert.strictEqual(map3["m.gguf"].specMode, "off");
+});
+
+test("without a baseline the flush behaves as before and commits every rendered field", () => {
+    const apply = engineModule.applyPanelValuesToProfiles;
+    const engine = fakePanelEngine();
+    const result = apply(engine, { rtProfile_cpuMoe: true, rtSpecMode: "auto" });
+    assert.notStrictEqual(result, null);
+    const map = JSON.parse(engine.stored);
+    assert.strictEqual(map["m.gguf"].cpuMoe, true);
+    assert.strictEqual(map["m.gguf"].specMode, "auto");
+    assert.strictEqual(map["m.gguf"].draftId, null);
+});
+
+test("the flush baseline and the boolean-aware pinning are wired into the options window", () => {
+    const fs2 = require("node:fs");
+    const optionsSrc = fs2.readFileSync(path.join(__dirname, "..", "..", "..", "..", "..", "js", "options.js"), "utf8");
+    // The baseline is captured when the form renders and passed to the flush.
+    assert.match(optionsSrc, /panelFlushBaseline", jsonForm\.root\.getFormValues\(\)/,
+        "the render-time baseline must be captured from the built form");
+    assert.match(optionsSrc, /applyPanelFlush\(values, baseline\)/,
+        "the close-time flush must hand the baseline to the engine");
+    // The pinning goes through the engine's one coercion instead of String().
+    assert.match(optionsSrc, /thisTranslator\.panelSchemaDefault\(panelValue\)/,
+        "the schema default pinning must keep booleans as booleans");
+    const wrapperSrc = fs2.readFileSync(path.join(__dirname, "..", "DSLRTranslationEngineWrapper.js"), "utf8");
+    assert.match(wrapperSrc, /applyPanelFlush = \(values, baseline\) => this\.applyPanelFlush\(values, baseline\)/,
+        "the wrapper bridge must forward the baseline");
+    assert.match(wrapperSrc, /panelSchemaDefault = \(value\) => this\.panelSchemaDefault\(value\)/,
+        "the wrapper bridge must expose the schema-default coercion");
+});

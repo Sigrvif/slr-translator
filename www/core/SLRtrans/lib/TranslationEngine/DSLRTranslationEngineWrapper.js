@@ -1604,8 +1604,14 @@ default: [
             this.translate(text, options);
         };
         // Bridge for the Options window's close-time flush: info there is this
-        // translatorEngine, while the per-model panel logic lives on the engine.
-        this.translatorEngine.applyPanelFlush = (values) => this.applyPanelFlush(values);
+        // translatorEngine, while the per-model panel logic lives on the engine. The baseline
+        // is the form's values as rendered - the flush commits only user-made deltas, so a
+        // rendering artifact can never become a stored setting.
+        this.translatorEngine.applyPanelFlush = (values, baseline) => this.applyPanelFlush(values, baseline);
+        // The schema default a panel field renders from a profile value: booleans must stay
+        // booleans, or jsonform draws a ticked checkbox for the string "false" (the 3.090
+        // close-flush bug - see DSLREngine.panelSchemaDefault).
+        this.translatorEngine.panelSchemaDefault = (value) => this.panelSchemaDefault(value);
         this.translatorEngine.abortTranslation = () => {
             this.abort();
         };

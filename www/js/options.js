@@ -367,8 +367,16 @@ options.translatorMenu.renderOptions = function(thisTranslator, $elm) {
 			} else if (String(panelKey).indexOf("rtProfile_") === 0) {
 				var panelField = String(panelKey).slice("rtProfile_".length);
 				var panelValue = panelProfile[panelField];
+				// Booleans must reach the schema as real booleans: jsonform's checkbox draws
+				// `checked` whenever the value is truthy, so the string "false" renders a
+				// ticked box for a setting that is off - and the close-time panel flush then
+				// persisted that artifact as the stored choice (the 3.090 bug that silently
+				// switched models to explicit "all MoE experts on CPU"). The engine's
+				// panelSchemaDefault is the one coercion for every channel.
 				thisTranslator.optionsForm.schema[panelKey].default =
-					(panelValue === undefined || panelValue === null || panelValue === "") ? "" : String(panelValue);
+					(typeof thisTranslator.panelSchemaDefault === "function")
+						? thisTranslator.panelSchemaDefault(panelValue)
+						: ((panelValue === undefined || panelValue === null || panelValue === "") ? "" : String(panelValue));
 			}
 		}
 	} catch (e) { console.warn("Panel default pinning failed:", e); }
@@ -415,6 +423,16 @@ options.translatorMenu.renderOptions = function(thisTranslator, $elm) {
 	// to set the values
 	// let's create a function on translatorEngine to batch apply value
 
+	// The form's values as they RENDER, captured for the close-time panel commit: the flush
+	// then commits only fields the user actually changed, so a rendering artifact can never
+	// become a stored setting (the 3.090 bug persisted a checkbox drawn ticked from a render
+	// quirk on every Options-window close).
+	try {
+		if (jsonForm && jsonForm.root && typeof jsonForm.root.getFormValues === "function") {
+			$elm.closest(".panelContent").data("panelFlushBaseline", jsonForm.root.getFormValues());
+		}
+	} catch (e) { /* no baseline: the close-time flush then behaves as before */ }
+
 	// Commit the form's live values into the engine when the Options window closes. The
 	// per-field change handlers are the primary write path; this close-time flush is the
 	// safety net, reading the rendered values straight from the form tree - the per-model
@@ -432,20 +450,25 @@ options.translatorMenu.renderOptions = function(thisTranslator, $elm) {
 		// state silently reverted on every Options-window close (regression
 		// bisected to between 3.068 and 3.073, where this flush was added).
 		// Only the runtime per-model panel still needs the close-time commit:
-		// its rtProfile_* fields write through applyPanelFlush.
-		$(".panelContent").each(function () {
-			var $panel = $(this);
-			var info = $panel.data("translatorInfo");
-			var jsonFormInstance = $panel.find(".pluginOptions").data("jsonForm");
-			if (!info || !jsonFormInstance || !jsonFormInstance.root ||
-				typeof jsonFormInstance.root.getFormValues !== "function") return;
-			var values;
-			try { values = jsonFormInstance.root.getFormValues(); } catch (e) { return; }
-			if (!values || typeof values !== "object") return;
-			try {
-				if (typeof info.applyPanelFlush === "function") info.applyPanelFlush(values);
-			} catch (e) { console.warn("Per-model panel flush failed:", e); }
-		});
+		// its rtProfile_* fields write through applyPanelFlush - and only for fields the
+		// user changed against the render-time baseline, so a rendering artifact can never
+		// become a stored choice.
+	$(".panelContent").each(function () {
+		var $panel = $(this);
+		var info = $panel.data("translatorInfo");
+		var jsonFormInstance = $panel.find(".pluginOptions").data("jsonForm");
+		if (!info || !jsonFormInstance || !jsonFormInstance.root ||
+			typeof jsonFormInstance.root.getFormValues !== "function") return;
+		var values;
+		try { values = jsonFormInstance.root.getFormValues(); } catch (e) { return; }
+		if (!values || typeof values !== "object") return;
+		// The values as they rendered when the form was built: unchanged fields are display,
+		// not intent, and must not reach the stored profiles.
+		var baseline = $panel.data("panelFlushBaseline");
+		try {
+			if (typeof info.applyPanelFlush === "function") info.applyPanelFlush(values, baseline);
+		} catch (e) { console.warn("Per-model panel flush failed:", e); }
+	});
 	};
 	if (!options.__panelFlushRegistered) {
 		options.__panelFlushRegistered = true;
