@@ -2004,3 +2004,40 @@ test("the squeezed MoE checkbox rides the start settings as a real boolean", () 
         "the start read normalises everything but a stored false to on");
     assert.match(src, /moeSqueezedKv: moeSqueezedKv,/, "the start settings must carry the flag");
 });
+
+test("runtimeSelectionId falls back the way a start would when the stored model's file is gone", () => {
+    const runtimeSelectionId = engineModule.runtimeSelectionId;
+    // The swap scenario: the config stored the Qwen id, the folder now holds only Inkling.
+    // The view must resolve to the model a start would bind - the first entry with a paired
+    // draft, else the first entry.
+    const inkling = { id: "Inkling-2-Mini.gguf", draftPath: "/models/draft.gguf" };
+    assert.strictEqual(runtimeSelectionId([inkling], "Qwen4-35B-A3B-00001-of-00002.gguf"),
+        "Inkling-2-Mini.gguf");
+    // A stored id whose file still exists is kept verbatim - no behaviour change on a normal
+    // start. (The Qwen id resolves because its entry is present here.)
+    const qwen = { id: "Qwen4-35B-A3B-00001-of-00002.gguf" };
+    assert.strictEqual(runtimeSelectionId([inkling, qwen], qwen.id), qwen.id);
+    // The start's own preference order applies to the fallback: an entry with a paired draft
+    // wins over the first entry, whatever the sort order.
+    const plain = { id: "a-plain.gguf" };
+    const paired = { id: "z-paired.gguf", draftPath: "/models/draft.gguf" };
+    assert.strictEqual(runtimeSelectionId([plain, paired], "gone.gguf"), "z-paired.gguf");
+    // An empty stored value resolves to the default selection, as the empty-case always did.
+    assert.strictEqual(runtimeSelectionId([plain, paired], ""), "z-paired.gguf");
+    // No models at all: empty, never a made-up id.
+    assert.strictEqual(runtimeSelectionId([], "gone.gguf"), "");
+    assert.strictEqual(runtimeSelectionId(undefined, ""), "");
+});
+
+test("the stale-model fallback is wired into the picker enum sync and the per-model panel", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    // Both view paths resolve through the same helper, and both persist the correction.
+    assert.match(src, /var wanted = runtimeSelectionId\(entries, selfWrapper\.optionRuntimeModel\.getValue\(\)\)/,
+        "the picker's enum sync must resolve the stored id against the live models");
+    assert.match(src, /else if \(wanted && wanted !== selfWrapper\.optionRuntimeModel\.getValue\(\)\) \{\s*selfWrapper\.optionRuntimeModel\.setValue\(wanted\);/,
+        "the enum sync must persist the corrected id");
+    assert.match(src, /selected = runtimeSelectionId\(entries, selected\) \|\| ids\[0\];/,
+        "the panel must fall back the same way");
+    assert.match(src, /if \(self\.optionRuntimeModel\) self\.optionRuntimeModel\.setValue\(selected\);/,
+        "the panel must persist the corrected id");
+});

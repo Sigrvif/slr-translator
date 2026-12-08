@@ -13,6 +13,7 @@ exports.rolePickerUpdates = void 0;
 exports.roleReloadNote = void 0;
 const TranslationEngineOption_1 = require("./TranslationEngineOption");
 const ModelProfiles_1 = require("../../../llmRuntime/lib/ModelProfiles");
+const ModelRegistry_1 = require("../../../llmRuntime/lib/ModelRegistry");
 const RoleBinding_1 = require("./RoleBinding");
 const DSLRTranslationEngineWrapper_1 = require("./DSLRTranslationEngineWrapper");
 const EndpointHelpers_1 = require("./EndpointHelpers");
@@ -137,6 +138,22 @@ function localRuntimeModelProfiles(input) {
         });
     }
     return map;
+}
+
+// The selected-model id a view should work with for the stored value: the value itself while
+// its file still exists in the models folder, otherwise the model a start would pick instead
+// (ModelRegistry.selectTargetModel - the first entry with a paired draft, else the first
+// entry). This pins down the swapped-models bug: a model moved out of data/llama/models left
+// the stored id pointing at a dead file, and every view that keys settings and draft/vision
+// detection by the id kept describing the dead model while the picker showed a live one.
+// Empty for an empty models folder; pure and unit-tested.
+function runtimeSelectionId(entries, storedId) {
+    const list = Array.isArray(entries) ? entries : [];
+    if (!list.length) return "";
+    return ModelRegistry_1.selectTargetModel({
+        entries: list,
+        preferredId: typeof storedId === "string" && storedId ? storedId : undefined
+    }) || "";
 }
 // --- Task 11: per-model panel + role picker helpers ------------------------------------------
 // The Models panel and the Role assignment panel are thin DOM shells around these three pure
@@ -1161,8 +1178,14 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                     for (var i = 0; i < entries.length; i++) { titleMap[entries[i].id] = entries[i].id; ids.push(entries[i].id); }
                     fo.titleMap = titleMap;
                     selfWrapper.optionRuntimeModel.getSchemaOptions().enum = ids;
+                    var wanted = runtimeSelectionId(entries, selfWrapper.optionRuntimeModel.getValue());
+                    // An empty stored value picks up the default as before; a stored id whose
+                    // file is gone moves to the model a start would pick, so the stored config
+                    // names the model the picker shows.
                     if (!selfWrapper.optionRuntimeModel.getValue() && ids.length) {
                         selfWrapper.optionRuntimeModel.setValue(rt.selectedModel() || ids[0]);
+                    } else if (wanted && wanted !== selfWrapper.optionRuntimeModel.getValue()) {
+                        selfWrapper.optionRuntimeModel.setValue(wanted);
                     }
                 }
             } catch (e) { /* keep whatever the form already had */ }
@@ -4786,18 +4809,27 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
         var panelDrafts = {};
         try { if (rt && typeof rt.readDrafts === "function") panelDrafts = rt.readDrafts() || {}; } catch (e) { panelDrafts = {}; }
         var ids = [];
+        var entries = [];
         if (rt) {
             try {
-                var entries = rt.targetModels() || [];
+                entries = rt.targetModels() || [];
                 for (var i = 0; i < entries.length; i++) {
                     var entryId = entries[i] && entries[i].id;
                     if (entryId && ids.indexOf(entryId) === -1) ids.push(entryId);
                 }
-            } catch (e) { ids = []; }
+            } catch (e) { ids = []; entries = []; }
         }
         var selected = "";
         try { selected = self.optionRuntimeModel.getValue() || ""; } catch (e) { selected = ""; }
         if (selected === "" && ids.length) selected = ids[0];
+        // A stored id whose files are gone keys the profile and the detection display onto a
+        // dead model while the picker shows a live one. Fall back the way a start would
+        // (see runtimeSelectionId) and persist, so what the panel shows is what the stored
+        // config holds - and what the next start would bind.
+        if (selected !== "" && ids.length && ids.indexOf(selected) === -1) {
+            selected = runtimeSelectionId(entries, selected) || ids[0];
+            try { if (self.optionRuntimeModel) self.optionRuntimeModel.setValue(selected); } catch (e) { /* persistence is best effort */ }
+        }
 
         var profile = ModelProfiles_1.resolveProfile(readProfileMap(selected), selected);
         var detection = { draft: null, mmproj: null };
@@ -13773,6 +13805,7 @@ exports.DSLREngine = DSLREngine;
 exports.localRuntimeStopDecision = localRuntimeStopDecision;
 exports.localRuntimeModelProfiles = localRuntimeModelProfiles;
 exports.panelSchemaDefault = panelSchemaDefault;
+exports.runtimeSelectionId = runtimeSelectionId;
 exports.runtimeChoiceOptions = runtimeChoiceOptions;
 exports.runtimeFieldHints = runtimeFieldHints;
 exports.runtimeHardwareNote = runtimeHardwareNote;
