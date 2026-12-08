@@ -2600,3 +2600,68 @@ test("a dense model never takes the MoE placement", async () => {
         await manager.stop();
     }
 });
+
+// The cold per-layer embeddings (Qwen4's engram) through start(): the placement sees the
+// folded split size minus the cold table, the MoE strategy takes tier 2 exactly like the
+// split shape, and the start keeps the loader's mapping (no --load-mode none) because the
+// lazy mode can only stream through it. The status record carries the lazy mode, and the
+// log names where the rows come from.
+test("a model with cold per-layer embeddings streams them and keeps mmap", async () => {
+    const logged = [];
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: AMD Radeon RX Vega (8192 MiB, 8192 MiB free)\n",
+        config: Object.assign({}, MOE_CTX),
+        log: (m) => logged.push(m)
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{
+        id: "q4.gguf", contextSize: 8192, gpuLayers: "auto", modelPath: "/models/q4.gguf",
+        bytes: 20 * GiB, blockCount: 36, expertCount: 128, expertBytes: 8 * GiB,
+        coldBytes: 10 * GiB, coldLazyBytes: 10 * GiB,
+        attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    }]);
+    try {
+        const args = deps._servers[0].opts.args;
+        assert.strictEqual(argOf(deps._servers[0], "-ngl"), "37",
+            "placeable 2 GiB + cache fits: every layer assigned (tier 2)");
+        assert.ok(args.includes("--cpu-moe"));
+        assert.ok(args.includes("--lazy-mode"), "the mode is named on every start");
+        assert.strictEqual(argOf(deps._servers[0], "--lazy-mode"), "auto");
+        assert.strictEqual(args.includes("--load-mode"), false,
+            "streaming cold storage keeps the mapping: no --load-mode none");
+        const record = state.loadModes["q4.gguf"];
+        assert.strictEqual(record.lazyMode, "auto");
+        assert.strictEqual(record.cpuMoe, true);
+        assert.ok(logged.some((m) => m.includes("q4.gguf") && m.includes("cold storage") &&
+            m.includes("streamed from the disk")), "the log names the streaming side");
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("lazy off keeps the cold table resident and restores the expert load-mode recommendation", async () => {
+    const logged = [];
+    const deps = makeDeps({
+        listDevices: async () => "  Vulkan0: AMD Radeon RX Vega (8192 MiB, 8192 MiB free)\n",
+        config: Object.assign({}, MOE_CTX, { lazyMode: "off" }),
+        log: (m) => logged.push(m)
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{
+        id: "q4.gguf", contextSize: 8192, gpuLayers: "auto", modelPath: "/models/q4.gguf",
+        bytes: 20 * GiB, blockCount: 36, expertCount: 128, expertBytes: 8 * GiB,
+        coldBytes: 10 * GiB, coldLazyBytes: 10 * GiB,
+        attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16"
+    }]);
+    try {
+        const args = deps._servers[0].opts.args;
+        assert.strictEqual(argOf(deps._servers[0], "--lazy-mode"), "off");
+        assert.strictEqual(argOf(deps._servers[0], "--load-mode"), "none",
+            "nothing streams, so the expert-mapping recommendation applies again");
+        assert.strictEqual(state.loadModes["q4.gguf"].lazyMode, "off");
+        assert.ok(logged.some((m) => m.includes("q4.gguf") && m.includes("cold storage") &&
+            m.includes("resident in system RAM")), "the log names the resident side");
+    } finally {
+        await manager.stop();
+    }
+});

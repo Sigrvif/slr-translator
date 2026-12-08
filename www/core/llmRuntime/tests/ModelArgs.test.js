@@ -310,3 +310,13 @@ test("a per-model cache placement overrides the server-level switch", () => {
     const globalAuto = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { kvOffload: "auto" }));
     assert.ok(globalAuto.includes("--kv-offload"));
 });
+
+test("the lazy mode for the cold per-layer embeddings is a real argument of every start", () => {
+    for (const mode of ["auto", "on", "off"]) {
+        const a = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { lazyMode: mode }));
+        assert.ok(has(a, "--lazy-mode", mode), mode);
+    }
+    // Without the global nothing is emitted (the server's own default is auto).
+    const bare = ModelArgs.buildModelArgs(ENTRY, GLOBALS);
+    assert.strictEqual(bare.indexOf("--lazy-mode"), -1);
+});

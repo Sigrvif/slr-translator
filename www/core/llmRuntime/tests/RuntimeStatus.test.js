@@ -813,3 +813,35 @@ test("placementNote names the takeover for a full count and the fit for a partia
     assert.strictEqual(RuntimeStatus.placementNote({ gpuLayers: 37, gpuLayersAuto: false }, entry), null);
     assert.strictEqual(RuntimeStatus.placementNote(null, entry), null);
 });
+
+test("describeOffload names where the cold per-layer embeddings live", () => {
+    // Streaming (the shipped auto with a table over 4 GiB, or forced on): the rows come from
+    // the disk the model lives on.
+    assert.strictEqual(
+        RuntimeStatus.describeOffload({
+            id: "q4.gguf", coldBytes: 10.73 * 1024 * 1024 * 1024, coldLazyBytes: 10.73 * 1024 * 1024 * 1024,
+            lazyMode: "auto"
+        }),
+        "Offload: GPU layers: auto, cold storage: 10.7 GiB per-layer embeddings read from disk on demand (lazy auto)"
+    );
+    assert.strictEqual(
+        RuntimeStatus.describeOffload({ id: "q4.gguf", coldBytes: 5 * 1024 * 1024 * 1024, lazyMode: "on" }),
+        "Offload: GPU layers: auto, cold storage: 5.0 GiB per-layer embeddings read from disk on demand (lazy on)"
+    );
+    // Resident: lazy off, or auto with only small cold tensors.
+    assert.strictEqual(
+        RuntimeStatus.describeOffload({ id: "q4.gguf", coldBytes: 5 * 1024 * 1024 * 1024, lazyMode: "off" }),
+        "Offload: GPU layers: auto, cold storage: 5.0 GiB per-layer embeddings resident in system RAM (lazy off)"
+    );
+    assert.strictEqual(
+        RuntimeStatus.describeOffload({
+            id: "q4.gguf", coldBytes: 3 * 1024 * 1024 * 1024, coldLazyBytes: null, lazyMode: "auto"
+        }),
+        "Offload: GPU layers: auto, cold storage: 3.0 GiB per-layer embeddings resident in system RAM (lazy auto)"
+    );
+    // No cold facts: no line at all.
+    assert.strictEqual(
+        RuntimeStatus.describeOffload({ id: "m.gguf" }),
+        "Offload: GPU layers: auto"
+    );
+});

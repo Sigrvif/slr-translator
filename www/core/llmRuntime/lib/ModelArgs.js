@@ -59,6 +59,10 @@ function buildModelArgs(entry, globals) {
     if (Number.isInteger(model.batchSize) && model.batchSize > 0) push(args, "--batch-size", model.batchSize);
     if (Number.isInteger(model.ubatchSize) && model.ubatchSize > 0) push(args, "--ubatch-size", model.ubatchSize);
     push(args, "--load-mode", model.loadMode);
+    // The lazy mode for the cold per-layer embeddings (see Offload.lazyExcludedBytes): a
+    // server-level setting every child receives. "auto" is llama.cpp's own default, named
+    // explicitly so a start always runs with the mode the options card shows.
+    push(args, "--lazy-mode", g.lazyMode);
     push(args, "--chat-template-file", model.chatTemplatePath);
     push(args, "--mmproj", model.mmprojPath);
     push(args, "--model-draft", model.draftPath);

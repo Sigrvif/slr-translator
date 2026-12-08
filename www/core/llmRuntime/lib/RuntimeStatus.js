@@ -117,6 +117,17 @@ function describeOffload(entry, buffers) {
     // The VRAM-side mirror of the CPU-kept experts (--moe-cache-mib). Named like every other
     // placement fact the entry carries; absent (0 or unset) means the cache is off.
     if (Number(e.moeCacheMib) > 0) parts.push("MoE GPU cache: " + e.moeCacheMib + " MiB");
+    // The cold per-layer embeddings (ModelInfo's coldBytes, e.g. Qwen4's n-gram table): the
+    // placement fact is where their rows come from. The lazy mode the start ran with is
+    // folded in by the manager; without it ("auto" is also what an unstamped entry means)
+    // the wording assumes the shipped default, which streams everything over 4 GiB.
+    if (Number(e.coldBytes) > 0) {
+        const lazy = e.lazyMode === "off" ? "off" : e.lazyMode === "on" ? "on" : "auto";
+        const streaming = lazy === "on" || (lazy === "auto" && Number(e.coldLazyBytes) > 0);
+        parts.push("cold storage: " + formatGiB(Number(e.coldBytes) / 1048576) + " per-layer embeddings " +
+            (streaming ? "read from disk on demand (lazy " + lazy + ")" :
+                "resident in system RAM (lazy " + lazy + ")"));
+    }
     if (e.splitMode) parts.push("split: " + e.splitMode);
     if (e.tensorSplit) parts.push("tensor-split: " + e.tensorSplit);
     if (e.mainGpu !== undefined && e.mainGpu !== null) parts.push("main GPU: " + e.mainGpu);

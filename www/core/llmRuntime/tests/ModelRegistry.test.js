@@ -642,3 +642,35 @@ test("buildModelEntries leaves the facts null/empty when the GGUF does not decla
     assert.strictEqual(entries[0].hasVision, false);
     assert.strictEqual(entries[0].ftype, "");
 });
+
+test("buildModelEntries carries the cold per-layer embedding facts the lazy mode sizes", () => {
+    const dir = tmpDir();
+    const modelsDir = path.join(dir, "models");
+    fs.mkdirSync(modelsDir, { recursive: true });
+    writeFile(path.join(modelsDir, "Engram.gguf"), "engram");
+    const coldBytes = 10 * 1024 * 1024 * 1024, coldLazyBytes = 10 * 1024 * 1024 * 1024;
+    const entries = ModelRegistry.buildModelEntries({
+        modelsDir,
+        registryPath: path.join(dir, "drafts.json"),
+        fs,
+        onError: () => {},
+        readInfo: (filePath) => stubReadInfo(filePath, {
+            expertCount: 128, bytes: 20 * 1024 * 1024 * 1024,
+            expertBytes: 8 * 1024 * 1024 * 1024,
+            coldBytes: coldBytes, coldLazyBytes: coldLazyBytes
+        })
+    });
+    const target = entries.find((e) => e.id === "Engram.gguf");
+    assert.strictEqual(target.coldBytes, coldBytes);
+    assert.strictEqual(target.coldLazyBytes, coldLazyBytes);
+    // A model without such tensors carries nulls, mirroring expertBytes.
+    const plain = ModelRegistry.buildModelEntries({
+        modelsDir,
+        registryPath: path.join(dir, "drafts.json"),
+        fs,
+        onError: () => {},
+        readInfo: (filePath) => stubReadInfo(filePath, { expertCount: null, bytes: 1024 })
+    });
+    assert.strictEqual(plain.find((e) => e.id === "Engram.gguf").coldBytes, null);
+    assert.strictEqual(plain.find((e) => e.id === "Engram.gguf").coldLazyBytes, null);
+});

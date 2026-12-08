@@ -154,7 +154,8 @@ function applyProfile(entry, profile) {
         tensorSplit: profile.tensorSplit,
         mainGpu: profile.mainGpu,
         overrideTensor: profile.overrideTensor,
-        loadMode: profile.loadMode
+        loadMode: profile.loadMode,
+        lazyMode: profile.lazyMode
     });
     // VRAM margin for llama.cpp's fit, a scalar beside contextLength. Normalised the same way
     // the legacy tuning path does, so ModelArgs never receives a non-numeric value.
@@ -303,6 +304,13 @@ function buildStartConfig(opts) {
     // install that predates per-model settings emits exactly the model arguments it always did.
     const useProfiles = isProfileMap(input.profiles);
     const associations = isProfileMap(input.associations) ? input.associations : null;
+    // The lazy mode for the cold per-layer embeddings ("auto"/"on"/"off"; anything else -
+    // including an unset option from a start that predates it - is the shipped "auto", which
+    // is also llama.cpp's own default). It reaches the manager's config (so the placement
+    // math knows what will stream) and the model arguments (the --lazy-mode flag), and it is
+    // handed to the tuning below so a pre-device load-mode recommendation already knows a
+    // streaming cold tensor needs mmap. Declared before the tuning paths, which use it.
+    const lazyMode = settings.lazyMode === "on" || settings.lazyMode === "off" ? settings.lazyMode : "auto";
     // A saved template overrides the model's own; the child then carries the file path. It is a
     // per-target file, so it is applied to the selected entry in both paths.
     const chatTemplatePath = chatTemplatePathFor({
@@ -324,6 +332,9 @@ function buildStartConfig(opts) {
             if (entry.id === targetId) {
                 profile.fitTarget = settings.fitTarget;
             }
+            // The lazy mode is card-level like fitTarget: it decorates every entry so the
+            // load-mode recommendation inside applyProfile is lazy-aware.
+            profile.lazyMode = lazyMode;
             let next = applyProfile(entry, profile);
             next = applySpecProjectorOverride(next, profile, associations, input.modelsDir);
             const expert = expertOverrideForEntry(next, profile.expertCount, fs, entry.id === targetId);
@@ -356,7 +367,8 @@ function buildStartConfig(opts) {
             tensorSplit: settings.tensorSplit,
             mainGpu: settings.mainGpu,
             overrideTensor: settings.overrideTensor,
-            loadMode: settings.loadMode
+            loadMode: settings.loadMode,
+            lazyMode: lazyMode
         };
         tunedModels = ModelRegistry.applyRuntimeTuning({
             entries: entries,
@@ -398,6 +410,7 @@ function buildStartConfig(opts) {
         : "auto";
     patch.kvUnified = kvUnified;
     patch.kvOffload = kvOffload;
+    patch.lazyMode = lazyMode;
     // Reasoning is a server-side default, not a lock: a request that explicitly asks for
     // thinking still gets it (measured on the pinned build). Anything outside the three real
     // values - including an unset option from a start that predates it - falls back to the
@@ -590,6 +603,7 @@ function buildStartConfig(opts) {
         kvType: kvType,
         kvUnified: kvUnified,
         kvOffload: kvOffload,
+        lazyMode: lazyMode,
         modelsMax: modelsMax,
         sleepIdleSeconds: sleepIdle,
         threads: threads,

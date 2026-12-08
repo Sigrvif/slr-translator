@@ -519,6 +519,9 @@ async function startLocal(settings) {
                 // next start re-resolves.
                 if (record.cpuMoe === true) offloadFold.cpuMoe = true;
                 if (record.moeCacheMib !== undefined) offloadFold.moeCacheMib = record.moeCacheMib;
+                // The lazy mode the start ran with, for the cold-storage status line - same
+                // display-only fold as the editor's start.
+                if (record.lazyMode !== undefined) offloadFold.lazyMode = record.lazyMode;
                 lastStartRecord.offload = Object.assign({}, lastStartRecord.offload, offloadFold);
                 // The cache placement the "auto" setting resolved for this model: display only,
                 // like the predicted layers - the recorded settings keep "auto", so the next

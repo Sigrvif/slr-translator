@@ -24,6 +24,30 @@ const DFLASH_KEYS = ["sample_from_anchor", "has_confidence_head", "block_size", 
 // only the fallback for a file whose tensor directory cannot be read.
 const DSPARK_TENSOR = "markov_w1.weight";
 
+// The per-layer embedding tables some architectures carry beside the plain token embedding -
+// Qwen4's n-gram table ("engram", per_layer_token_embd) is the large one. llama.cpp marks these
+// tensors read-lazy at load time and streams their rows from the mapped file on demand, so the
+// bytes never take part in the GPU placement (they are input-layer weights), and under the
+// shipped --lazy-mode auto the tensors above 4 GiB do not even stay resident in system RAM.
+// The threshold mirrors the runtime's own auto_lazy_min_size; the name prefix is the GGUF-side
+// shape of the tensors the loader marks (which is decided per architecture there).
+const COLD_TENSOR_RE = /^per_layer_/;
+const AUTO_LAZY_MIN_BYTES = 4 * 1024 * 1024 * 1024;
+
+// llama.cpp's split convention: "<base>-00001-of-00003.gguf". The server is pointed at the
+// first shard and finds the others by filename, so a continuation shard must never become a
+// selectable model of its own.
+const SPLIT_SHARD_RE = /^(.*)-(\d{5})-of-(\d{5})\.gguf$/i;
+
+function parseSplitShard(filePath) {
+    const m = nodePath.basename(String(filePath || "")).match(SPLIT_SHARD_RE);
+    if (!m) return null;
+    const index = parseInt(m[2], 10);
+    const count = parseInt(m[3], 10);
+    if (!(index >= 1) || !(count >= 1) || index > count) return null;
+    return { base: m[1], index: index, count: count };
+}
+
 function intOrNull(value) {
     return typeof value === "number" && isFinite(value) ? Math.trunc(value) : null;
 }
@@ -181,6 +205,12 @@ function readModelFile({ filePath, fs, readMetadata, readTensorNames }) {
     const read = readMetadata || GgufMeta.readMetadata;
     const readTensors = readTensorNames || GgufMeta.readTensorNames;
     if (!filePath || !fs) return null;
+    // A continuation shard is never an entry of its own: it cannot be loaded alone, and its
+    // bytes fold into the first shard's facts below. Some split styles duplicate the full
+    // metadata into every shard, so without this rule a split model would be offered once per
+    // shard; with it only the first shard can ever be selected.
+    const split = parseSplitShard(filePath);
+    if (split && split.index > 1) return null;
     const common = read({ filePath: filePath, fs: fs, keys: COMMON_KEYS });
     const arch = common["general.architecture"];
     if (!arch) return null;
@@ -201,22 +231,64 @@ function readModelFile({ filePath, fs, readMetadata, readTensorNames }) {
     try { bytes = fs.statSync(filePath).size; } catch (err) { bytes = null; }
     info.id = nodePath.basename(filePath);
     info.path = filePath;
-    info.bytes = bytes;
-    // The bytes carried by the expert tensors (the "…exps" weights). Together with the file
-    // size this splits an MoE model into the part that has to sit beside the compute buffers
-    // and the part `--cpu-moe` can keep in system RAM, which the auto placement's MoE strategy
-    // sizes. null for a dense model or when the tensor directory cannot be read; stored with
-    // the other facts like the expert counts.
-    info.expertBytes = null;
-    if (info.expertCount !== null && info.expertCount > 0 && bytes !== null) {
-        const layout = GgufMeta.readTensorLayout({ filePath: filePath, fs: fs });
-        if (layout) {
-            let sum = 0;
-            for (const t of layout.tensors) if (t.name.indexOf("exps") !== -1) sum += t.bytes;
-            if (sum > 0 && sum < bytes) info.expertBytes = sum;
+    // The split's sibling shards fold into the file size: the server loads the whole split
+    // while this file is only its first shard, so every placement estimate would under-count
+    // by the missing shards. A shard that is missing or unreadable simply contributes nothing.
+    if (split && split.index === 1 && bytes !== null) {
+        let names = null;
+        try { names = fs.readdirSync(nodePath.dirname(filePath)); } catch (err) { names = null; }
+        if (names) {
+            for (let i = 2; i <= split.count; i++) {
+                const name = split.base + "-" + String(i).padStart(5, "0") + "-of-" +
+                    String(split.count).padStart(5, "0") + ".gguf";
+                if (names.indexOf(name) === -1) continue;
+                let size = null;
+                try { size = fs.statSync(nodePath.join(nodePath.dirname(filePath), name)).size; } catch (err) { size = null; }
+                if (size !== null) bytes += size;
+            }
         }
     }
+    info.bytes = bytes;
+    // The facts the placement math splits a model by, read from the tensor directories of the
+    // file and its split siblings:
+    //   - expertBytes: the "…exps" tensors' share, which --cpu-moe keeps in system RAM
+    //     (null for a dense model, or when no directory could be read);
+    //   - coldBytes: the per-layer embeddings (see COLD_TENSOR_RE) the loader streams instead
+    //     of placing - never part of the GPU side;
+    //   - coldLazyBytes: the subset above the runtime's auto threshold, which the shipped
+    //     --lazy-mode auto does not even keep resident in system RAM.
+    info.expertBytes = null;
+    info.coldBytes = null;
+    info.coldLazyBytes = null;
+    let expertSum = 0;
+    let coldSum = 0;
+    let coldLazySum = 0;
+    const layoutPaths = [filePath];
+    if (split && split.index === 1) {
+        for (let i = 2; i <= split.count; i++) {
+            const name = split.base + "-" + String(i).padStart(5, "0") + "-of-" +
+                String(split.count).padStart(5, "0") + ".gguf";
+            layoutPaths.push(nodePath.join(nodePath.dirname(filePath), name));
+        }
+    }
+    for (let i = 0; i < layoutPaths.length; i++) {
+        const layout = GgufMeta.readTensorLayout({ filePath: layoutPaths[i], fs: fs });
+        if (!layout) continue;
+        for (const t of layout.tensors) {
+            if (t.name.indexOf("exps") !== -1) expertSum += t.bytes;
+            if (COLD_TENSOR_RE.test(t.name)) {
+                coldSum += t.bytes;
+                if (t.bytes > AUTO_LAZY_MIN_BYTES) coldLazySum += t.bytes;
+            }
+        }
+    }
+    if (info.expertCount !== null && info.expertCount > 0 && expertSum > 0 &&
+        bytes !== null && expertSum < bytes) {
+        info.expertBytes = expertSum;
+    }
+    if (coldSum > 0) info.coldBytes = coldSum;
+    if (coldLazySum > 0) info.coldLazyBytes = coldLazySum;
     return info;
 }
 
-module.exports = { COMMON_KEYS, ARCH_KEYS, DFLASH_KEYS, DSPARK_TENSOR, intOrNull, tensorCountOf, classifyModel, readModelFile };
+module.exports = { COMMON_KEYS, ARCH_KEYS, DFLASH_KEYS, DSPARK_TENSOR, AUTO_LAZY_MIN_BYTES, COLD_TENSOR_RE, intOrNull, tensorCountOf, classifyModel, parseSplitShard, readModelFile };

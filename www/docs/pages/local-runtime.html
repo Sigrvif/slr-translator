@@ -194,6 +194,13 @@ faster as long as everything fits; <b>off</b> keeps it in system RAM uncondition
 frees the most VRAM for layers but makes every token slower, because the cache has to be read
 over the bus. Installs that stored the older checkbox keep their choice: it appears as
 <b>on</b> or <b>off</b>.</p>
+<p><b>Local runtime cold storage on disk</b> decides how the runtime treats a model's cold
+per-layer embeddings - large lookup tables some architectures carry beside the normal weights,
+such as the n-gram table (the "engram") of <b>Qwen4-35B-A3B</b>, which can be a third of the
+file by itself. <b>auto</b> (the shipped default) reads every such tensor above 4&nbsp;GiB from
+the disk the model lives on instead of holding it in RAM, <b>on</b> streams all of them, and
+<b>off</b> keeps everything resident. Keep such a model on an SSD; the placement section below
+has the details.</p>
 <p>Three further <b>General settings</b> bound the memory the cache may use. They apply to every
 model the runtime serves, and group with the two settings above. <b>Local runtime prompt cache RAM
 (MiB)</b> caps the RAM the prompt cache may use (llama.cpp <code>--cache-ram</code>) and defaults
@@ -482,6 +489,29 @@ through its expert tensors. If even that does not fit, the KV cache moves to sys
 the MoE GPU cache fills the remaining VRAM. Any of the three settings set by hand is used
 exactly as written, and the placement is logged and shown in the status line
 (<code>MoE experts: all on CPU, MoE GPU cache: …</code>).</p>
+<p>Some architectures carry a <b>cold per-layer embedding table</b> beside the normal weights -
+a large lookup table that is read a few rows at a time, such as the n-gram table (the
+"engram") of <b>Qwen4-35B-A3B</b>, which can be a third of the file by itself. Those tensors
+never take part in the GPU placement; the <b>Local runtime cold storage on disk</b> setting
+(llama.cpp <code>--lazy-mode</code>) decides whether they are held in system RAM or read from
+the disk the model lives on, on demand. <b>auto</b> (the shipped default) streams every cold
+tensor above 4&nbsp;GiB from disk, which is what keeps a model like that runnable at all: the
+table costs disk space instead of RAM. <b>on</b> streams every cold tensor - the tightest on
+RAM. <b>off</b> holds everything in RAM, which suits a model left on a slow disk where
+on-demand reading would stutter. Keep such a model on an <b>SSD</b>: its rows are streamed
+while it runs, and the app tells you in the log and the status line
+(<code>cold storage: … read from disk on demand</code>) which way a start went. Because
+on-demand reading only works through the loader's memory mapping, a start with streaming cold
+storage keeps the load mode on <b>mmap</b> even where the automatic recommendation would
+otherwise pick <b>none</b> - forcing <b>none</b> yourself silently loads the whole table into
+RAM. Models split into several GGUF shards are handled the same way: the shards' sizes fold
+into one model, and a continuation shard (<code>…-00002-of-00002.gguf</code>, often exactly
+the cold table) is never offered as a model of its own. The cold table can be upgraded without
+touching the rest: its publisher ships it separately at several precisions, and a better
+precision is worth its disk space (measured on the Qwen4 table, a Q8_0 version improved
+fidelity while a lossless BF16 one added nothing over it) - but only within one build of the
+model: the table carries the dimensions its build was quantized with, and a shard from a
+different upload of the model does not fit and aborts the load.</p>
 <p>The remaining placement settings are per model too, for multi-GPU machines and unusual layouts.
 <b>Split mode</b> chooses how the model is divided across cards
 (<code>none</code> uses a single GPU, <code>layer</code>, <code>row</code>, or <code>tensor</code>,

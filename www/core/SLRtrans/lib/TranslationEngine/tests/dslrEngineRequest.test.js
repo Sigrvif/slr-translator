@@ -1866,3 +1866,25 @@ test("the KV cache option is a three-way select with a legacy-checkbox self-heal
     assert.match(src, /readOption\(wrapper, 'optionRuntimeKvOffload', 'auto'\)/,
         "the start read must pass the raw value through");
 });
+
+test("the cold-storage option is a three-way select whose start read passes the raw value", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    assert.match(src, /id: 'runtimeLazyMode',[\s\S]{0,2400}?schemaOptions: \{ enum: \['auto', 'on', 'off'\] \}/,
+        "the setting must offer auto, on and off");
+    // The description says what the feature is, which model family carries the big table,
+    // and why a streaming model needs the SSD - a user finding only the option must still
+    // learn the shape of the trade.
+    const block = src.match(/id: 'runtimeLazyMode',[\s\S]*?\}\);/);
+    assert.match(block[0], /per-layer embeddings/, "the description must name the tensors");
+    assert.match(block[0], /Qwen4-35B-A3B/, "the description must name the engram model");
+    assert.match(block[0], /SSD/, "the description must say where the model belongs");
+    assert.match(block[0], /4 GiB/, "the description must say what auto streams");
+    // The option sits beside the KV placement it complements, and the start read is raw.
+    assert.ok(src.indexOf("this.optionRuntimeLazyMode") < src.indexOf("this.optionRuntimeCacheRam"),
+        "the cold-storage option is declared with the runtime settings block");
+    assert.match(src, /readOption\(wrapper, 'optionRuntimeLazyMode', 'auto'\)/,
+        "the start read must pass the raw value through");
+    // It rides the recorded settings to the runtime, next to the KV placement it mirrors.
+    assert.match(src, /kvUnified: kvUnified, kvOffload: kvOffload,\n\s*lazyMode: lazyMode,/,
+        "the start settings must carry the lazy mode");
+});

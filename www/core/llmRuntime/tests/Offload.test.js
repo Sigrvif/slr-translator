@@ -633,3 +633,97 @@ test("autoMoePlacement falls back to the dense logic when the non-expert side al
         Object.assign({}, MOE_ENTRY, { expertBytes: 2 * GiB }),
         { gpuActive: true, vramMiB: 8192, modelBytes: 12 * GiB, kvAuto: true }), null);
 });
+
+// The cold per-layer embeddings (Qwen4's n-gram "engram" shape): the bytes never take part in
+// the GPU placement, and the lazy mode decides whether they even stay in system RAM.
+test("lazyExcludedBytes follows the lazy mode and the 4 GiB auto threshold", () => {
+    const entry = { coldBytes: 10 * GiB, coldLazyBytes: 9 * GiB };
+    // "auto" (also the shape of an absent setting) excludes only what will actually stream.
+    assert.strictEqual(Offload.lazyExcludedBytes(entry, { lazyMode: "auto" }), 9 * GiB);
+    assert.strictEqual(Offload.lazyExcludedBytes(entry, {}), 9 * GiB);
+    assert.strictEqual(Offload.lazyExcludedBytes(entry, { lazyMode: "on" }), 10 * GiB);
+    assert.strictEqual(Offload.lazyExcludedBytes(entry, { lazyMode: "off" }), 0);
+    // Junk normalises to auto, mirroring StartConfig.
+    assert.strictEqual(Offload.lazyExcludedBytes(entry, { lazyMode: "sometimes" }), 9 * GiB);
+    // Cold tensors at or below the auto threshold stay resident: nothing excluded.
+    const small = { coldBytes: 3 * GiB, coldLazyBytes: null };
+    assert.strictEqual(Offload.lazyExcludedBytes(small, { lazyMode: "auto" }), 0);
+    assert.strictEqual(Offload.lazyExcludedBytes(small, { lazyMode: "on" }), 3 * GiB);
+    // No cold facts at all: nothing excluded under any mode.
+    for (const mode of ["auto", "on", "off", undefined]) {
+        assert.strictEqual(Offload.lazyExcludedBytes({}, { lazyMode: mode }), 0, String(mode));
+    }
+});
+
+test("cold tensors drop out of the MoE tiers - the single-file engram case places like the split one", () => {
+    // The shape of Qwen4-35B-A3B as ONE file: 20 GiB of which 8 GiB experts and 10 GiB the
+    // cold table. Without the exclusion the non-expert side alone (12 GiB) overflows an
+    // 8 GiB card and the strategy falls back to the dense logic.
+    const entry = Object.assign({}, MOE_ENTRY, { expertBytes: 8 * GiB });
+    assert.strictEqual(Offload.autoMoePlacement(entry,
+        { gpuActive: true, vramMiB: 8192, modelBytes: 20 * GiB, kvAuto: true }), null);
+    // With the cold facts the same file places at tier 2 like its split sibling: the
+    // non-expert weights that actually place are 2 GiB.
+    const r = Offload.autoMoePlacement(Object.assign({}, entry, { coldBytes: 10 * GiB, coldLazyBytes: 10 * GiB }),
+        { gpuActive: true, vramMiB: 8192, modelBytes: 20 * GiB, kvAuto: true });
+    assert.strictEqual(r.tier, 2);
+    assert.strictEqual(r.fields.gpuLayers, 37);
+    assert.strictEqual(r.fields.moeCacheMib,
+        Math.floor((8192 * 1024 * 1024 * Offload.VRAM_FIT_FACTOR - 2 * GiB - Offload.estimateKvBytes(MOE_ENTRY)) / 1048576));
+    // Tier 1 counts the cold bytes out too: 6 GiB placeable + small cache fits a 12 GiB card,
+    // where the raw file size would deny it.
+    assert.strictEqual(Offload.autoMoePlacement(
+        Object.assign({}, MOE_ENTRY, { expertBytes: 3 * GiB, coldBytes: 14 * GiB, coldLazyBytes: 14 * GiB }),
+        { gpuActive: true, vramMiB: 12288, modelBytes: 20 * GiB, kvAuto: true }), null,
+        "placeable 6 GiB + cache fits: tier 1, the dense path takes it");
+});
+
+test("a streaming cold tensor keeps the load mode on mmap even with experts on the CPU", () => {
+    const entry = {
+        id: "engram.gguf", gpuLayers: "auto", blockCount: 36, expertCount: 128,
+        cpuMoe: true, coldBytes: 10 * GiB, coldLazyBytes: 10 * GiB
+    };
+    // Under auto/on the table streams: "none" would load it wholesale, so mmap stands.
+    assert.strictEqual(Offload.resolveAutoLoadMode(entry, { gpuActive: true, vramMiB: 8192, lazyMode: "auto" }), undefined);
+    assert.strictEqual(Offload.resolveAutoLoadMode(entry, { gpuActive: true, vramMiB: 8192, lazyMode: "on" }), undefined);
+    assert.strictEqual(Offload.resolveLoadMode(undefined, entry, { gpuActive: true, vramMiB: 8192, lazyMode: "auto" }), undefined);
+    // Lazy off: nothing streams, the expert-mapping recommendation applies again.
+    assert.strictEqual(Offload.resolveAutoLoadMode(entry, { gpuActive: true, vramMiB: 8192, lazyMode: "off" }), "none");
+    // An explicit user mode still wins over the recommendation.
+    assert.strictEqual(Offload.resolveLoadMode("none", entry, { gpuActive: true, vramMiB: 8192, lazyMode: "auto" }), "none");
+    // Small cold tensors under auto stay resident, so the expert recommendation applies.
+    const small = Object.assign({}, entry, { coldBytes: 3 * GiB, coldLazyBytes: null });
+    assert.strictEqual(Offload.resolveAutoLoadMode(small, { gpuActive: true, vramMiB: 8192, lazyMode: "auto" }), "none");
+});
+
+test("totalStartBytes counts a streaming cold tensor as disk, a resident one as RAM", () => {
+    const entry = { coldBytes: 10 * GiB, coldLazyBytes: 9 * GiB };
+    const ctx = { modelBytes: 20 * GiB, kvOffload: false };
+    assert.strictEqual(Offload.totalStartBytes(entry, Object.assign({ lazyMode: "auto" }, ctx)), 11 * GiB);
+    assert.strictEqual(Offload.totalStartBytes(entry, Object.assign({ lazyMode: "on" }, ctx)), 10 * GiB);
+    assert.strictEqual(Offload.totalStartBytes(entry, Object.assign({ lazyMode: "off" }, ctx)), 20 * GiB);
+    // Without cold facts this is the plain sum.
+    assert.strictEqual(Offload.totalStartBytes({}, ctx), 20 * GiB);
+});
+
+test("autoGpuLayers and autoKvOffload size from the placeable bytes, not the file size", () => {
+    // A dense model whose file includes an 11 GiB cold table: the card judges only the 7 GiB
+    // that can be placed (7 GiB across 37 units against 8192 MiB x 0.9 leaves 38 units of
+    // headroom), so the weights-only takeover fires where the raw size would split.
+    const dense = { id: "d.gguf", gpuLayers: "auto", blockCount: 36, coldBytes: 11 * GiB, coldLazyBytes: 11 * GiB };
+    const ctx = { gpuActive: true, vramMiB: 8192, modelBytes: 18 * GiB, kvOffload: false, flashAttnOff: false };
+    assert.strictEqual(Offload.autoGpuLayers(dense, ctx), 37,
+        "7 GiB placeable fits the card: full count instead of the fit");
+    // The same file without the cold facts reads as an 18 GiB model: a partial count.
+    const plain = { id: "d.gguf", gpuLayers: "auto", blockCount: 36 };
+    const partial = Offload.autoGpuLayers(plain, ctx);
+    assert.ok(partial < 37, "18 GiB of placeable weights on an 8 GiB card must split");
+    // autoKvOffload reserves per placed unit from the placeable bytes: 37 units of 8 GiB plus
+    // the cache fits a 24576 MiB card; 37 units of the full 26 GiB file does not.
+    const kvEntry = { blockCount: 36, contextSize: 8192, attnKeyLength: 256, attnValueLength: 256, kvTypeK: "f16", kvTypeV: "f16" };
+    assert.strictEqual(Offload.autoKvOffload(
+        Object.assign({}, kvEntry, { coldBytes: 18 * GiB, coldLazyBytes: 18 * GiB }),
+        { gpuActive: true, vramMiB: 24576, modelBytes: 26 * GiB, gpuLayers: "all", flashAttnOff: false }), true);
+    assert.strictEqual(Offload.autoKvOffload(kvEntry,
+        { gpuActive: true, vramMiB: 24576, modelBytes: 26 * GiB, gpuLayers: "all", flashAttnOff: false }), false);
+});

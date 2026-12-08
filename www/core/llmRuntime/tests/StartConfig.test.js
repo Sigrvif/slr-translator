@@ -44,6 +44,9 @@ test("maps the recorded settings onto a manager config patch without touching an
     } });
     assert.deepStrictEqual(cfg.managerConfigPatch, {
         kvUnified: false, kvOffload: false,
+        // The cold-storage mode always travels on the patch: an unset option reads as the
+        // shipped "auto" (llama.cpp's own default), which the start then names explicitly.
+        lazyMode: "auto",
         modelsMax: 2, sleepIdleSeconds: 300, threads: 6, threadsBatch: 3,
         waitIdleSeconds: DEFAULT_CONFIG.waitIdleSeconds,
         port: 4567, backendPreference: "cuda", libDir: null,
@@ -840,4 +843,38 @@ test("the KV cache placement accepts every spelling and maps to the canonical th
     assert.strictEqual(build({ opts: { kvOffload: "junk" } }).managerConfigPatch.kvOffload, "auto");
     assert.strictEqual(build({}).managerConfigPatch.kvOffload, "auto");
     assert.strictEqual(build({}).kvOffload, "auto", "the resolved word travels for the status and the record");
+});
+
+test("the cold-storage mode maps junk to auto and reaches the patch, the result and the tuning", () => {
+    for (const [value, want] of [["on", "on"], ["off", "off"], ["auto", "auto"], [undefined, "auto"], [true, "auto"], ["maybe", "auto"]]) {
+        const cfg = build({ opts: { modelId: "m1.gguf", lazyMode: value, profiles: {} } });
+        assert.strictEqual(cfg.managerConfigPatch.lazyMode, want, String(value));
+        assert.strictEqual(cfg.lazyMode, want, String(value));
+    }
+    // The tuning objects carry the mode so the pre-device load-mode recommendation is
+    // lazy-aware: a streaming cold tensor keeps mmap there too (where the manager would
+    // otherwise recommend none for a user-set expert split).
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "startconfig-lazy-"));
+    const modelsDir = path.join(dir, "models");
+    fs.mkdirSync(modelsDir, { recursive: true });
+    fs.writeFileSync(path.join(modelsDir, "m1.gguf"), "x");
+    const entry = {
+        id: "m1.gguf", arch: "llama", expertCount: 128, blockCount: 10,
+        contextLengthTrain: null, bytes: 1024, expertBytes: 512, coldBytes: 512, coldLazyBytes: 512,
+        hasVision: false, ftype: "", modelPath: path.join(modelsDir, "m1.gguf"),
+        contextSize: 4096, gpuLayers: "auto", cpuMoe: true
+    };
+    const cfg = build({
+        opts: { modelId: "m1.gguf", lazyMode: "auto", profiles: {} },
+        entries: [entry], modelsDir, fs
+    });
+    assert.strictEqual(cfg.tunedTarget.loadMode, undefined,
+        "a streaming cold tensor keeps the mapping instead of the expert none");
+    assert.strictEqual(cfg.tunedTarget.coldBytes, 512, "the cold facts survive tuning");
+    const cfgOff = build({
+        opts: { modelId: "m1.gguf", lazyMode: "off", profiles: {} },
+        entries: [entry], modelsDir, fs
+    });
+    assert.strictEqual(cfgOff.tunedTarget.loadMode, "none",
+        "lazy off restores the expert-mapping recommendation");
 });

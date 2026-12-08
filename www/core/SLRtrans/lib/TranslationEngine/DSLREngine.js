@@ -1544,6 +1544,24 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             else if (legacyKvOffload === false) this.optionRuntimeKvOffload.setValue('off');
         } catch (e) { /* no config backend here: the reads normalize booleans anyway */ }
 
+        this.optionRuntimeLazyMode = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeLazyMode',
+            default: 'auto',
+            description: "How the runtime treats a model's cold per-layer embeddings - large lookup tables some architectures carry beside the normal weights, such as the n-gram table (\"engram\") of Qwen4-35B-A3B, which can make up a third of the file. Their rows are never placed in VRAM; the question is whether they are held in system RAM or read from the disk the model lives on, on demand (llama.cpp --lazy-mode).\n\nauto (the shipped default) reads every cold tensor above 4 GiB from disk and keeps smaller ones resident. on reads every cold tensor from disk, which suits a tight-RAM machine. off keeps everything resident, which suits a model left on a slow disk where on-demand reading would stutter - but it also costs the full table in RAM, so give such a model enough memory.\n\nKeep a model with cold storage on an SSD: its rows are streamed while the model runs. When cold storage streams, the runtime also keeps the loader's memory mapping (the load mode recommendation stays mmap), because on-demand reading only works through it - forcing the load mode to none would silently load the whole table into RAM instead.",
+            name: 'Local runtime cold storage on disk',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['auto', 'on', 'off'] },
+            formOptions: {
+                titleMap: {
+                    'auto': 'auto (tensors over 4 GiB are read from disk)',
+                    'on': 'on (all cold tensors are read from disk)',
+                    'off': 'off (everything stays in RAM)'
+                }
+            }
+        });
+
         // Server-level KV cache limits. They apply to every model the runtime serves, because
         // they sit in the runtime's shared globals rather than on one model entry. The shipped
         // defaults are the values the runtime already used, so exposing them changes nothing
@@ -1772,6 +1790,9 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 // install may still store a checkbox boolean. StartConfig maps
                                 // every spelling to the canonical value.
                                 var kvOffload = readOption(wrapper, 'optionRuntimeKvOffload', 'auto');
+                                // The cold-storage (lazy) mode, same select vocabulary. StartConfig
+                                // normalises anything unknown to the shipped 'auto'.
+                                var lazyMode = readOption(wrapper, 'optionRuntimeLazyMode', 'auto');
                                 // Server-level KV cache limits, applied to every child. Passed raw:
                                 // StartConfig parses and range-checks them, and a cleared field
                                 // falls back to the runtime's shipped default.
@@ -1872,6 +1893,7 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     cacheReuse: cacheReuse,
                                     port: port,
                                     kvUnified: kvUnified, kvOffload: kvOffload,
+                                    lazyMode: lazyMode,
                                     autoStart: autoStart,
                                     profiles: profiles,
                                     // Content detection for the draft/projector pairing, so a

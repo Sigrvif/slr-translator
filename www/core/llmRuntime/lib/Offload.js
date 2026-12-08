@@ -201,6 +201,31 @@ function kvBytesFor(entry, flashAttnOff) {
     return kv;
 }
 
+// The model's cold per-layer embeddings (see ModelInfo): tensors the loader streams from the
+// mapped file instead of keeping resident. They are input-layer weights, so they never take
+// part in the GPU placement whatever the lazy-mode setting says - the bytes are excluded from
+// the VRAM side of every estimate here.
+function coldBytesOf(entry) {
+    const n = Number(entry && entry.coldBytes);
+    return isFinite(n) && n > 0 ? n : 0;
+}
+
+// The part of those bytes the loader will not even keep in system RAM: under "on" every cold
+// tensor streams, under "auto" only the ones above 4 GiB (the runtime's own auto_lazy_min_size,
+// mirrored by ModelInfo's coldLazyBytes), under "off" none. This is the load-mode heuristic's
+// half of the lazy story, and it is why the heuristic must know the lazy setting: lazy reading
+// only works through the memory mapping. With --load-mode none the flag is silently
+// ineffective and the whole table loads into RAM anyway (measured upstream behaviour), so a
+// start with cold storage to stream has to stay on mmap.
+function lazyExcludedBytes(entry, ctx) {
+    const mode = ctx && (ctx.lazyMode === "on" || ctx.lazyMode === "off") ? ctx.lazyMode : "auto";
+    const e = entry || {};
+    if (mode === "on") return coldBytesOf(e);
+    if (mode === "off") return 0;
+    const n = Number(e.coldLazyBytes);
+    return isFinite(n) && n > 0 ? n : 0;
+}
+
 // Everything a start reads into memory before the first request: the target file, the paired
 // draft and projector files, and the KV cache it will allocate. The cache term counts only
 // while it will actually live in VRAM (ctx.kvOffload false keeps it in system RAM, where it
@@ -209,7 +234,11 @@ function kvBytesFor(entry, flashAttnOff) {
 function totalStartBytes(entry, ctx) {
     const c = ctx || {};
     let total = c.kvOffload === false ? 0 : kvBytesFor(entry, c.flashAttnOff);
-    const sizes = [c.modelBytes, c.draftBytes, c.mmprojBytes];
+    // The cold bytes the lazy mode will stream are read row-by-row on demand rather than
+    // loaded, so they do not contend for the load's memory and drop out of the model's term.
+    let modelTerm = Number(c.modelBytes);
+    if (isFinite(modelTerm) && modelTerm > 0) modelTerm = Math.max(0, modelTerm - lazyExcludedBytes(entry, c));
+    const sizes = [modelTerm, c.draftBytes, c.mmprojBytes];
     for (let i = 0; i < sizes.length; i++) {
         const n = Number(sizes[i]);
         if (isFinite(n) && n > 0) total += n;
@@ -230,9 +259,14 @@ function totalStartBytes(entry, ctx) {
 // CPU-only setup showed no benefit at all - so it stays on mmap.
 function resolveAutoLoadMode(entry, ctx) {
     const e = entry || {};
+    const c = ctx || {};
+    // Cold storage that will stream needs the mapping: --load-mode none is silently
+    // ineffective for lazy reading and would force the whole table resident - exactly what
+    // the feature exists to avoid. The expert-mapping contention "none" otherwise avoids is
+    // the smaller loss; a user who wants "none" anyway names it explicitly.
+    if (lazyExcludedBytes(e, c) > 0) return undefined;
     if (hasCpuExpertOffload(e)) return "none";
     if (isExplicitPartialOffload(e)) return "none";
-    const c = ctx || {};
     if (!c.gpuActive) return undefined;
     if (e.gpuLayers === 0) return undefined;
     if (fitsInVram(totalStartBytes(e, c), c.vramMiB)) return undefined;
@@ -266,7 +300,10 @@ function autoGpuLayers(entry, ctx) {
     const bytes = Number(c.modelBytes);
     if (!blocks || !isFinite(bytes) || bytes <= 0) return undefined;
     const units = blocks + 1;
-    const perUnit = bytes / units;
+    // The cold per-layer embeddings never take part in the placement (input-layer weights
+    // the loader streams), so the per-unit size divides only the bytes that can be placed.
+    const placeable = Math.max(0, bytes - coldBytesOf(e));
+    const perUnit = placeable / units;
     if (!isFinite(perUnit) || perUnit <= 0) return undefined;
     // The same fraction of the card `fitsInVram` judges against: KV cache and compute buffers
     // need room too, so a start that only just fits the file would still offload.
@@ -315,7 +352,10 @@ function autoKvOffload(entry, ctx) {
     const placed = c.gpuLayers === "all" ? units
         : (typeof c.gpuLayers === "number" && Number.isInteger(c.gpuLayers) && c.gpuLayers > 0 && c.gpuLayers <= units ? c.gpuLayers : null);
     if (placed === null) return true;
-    let reserved = placed * (bytes / units);
+    // Same cold-tensor exclusion as autoGpuLayers: the streamed embeddings take no part in
+    // the placement, so they must not inflate the per-unit reservation.
+    const placeable = Math.max(0, bytes - coldBytesOf(e));
+    let reserved = placed * (placeable / units);
     if (Number(c.mmprojBytes) > 0) reserved += Number(c.mmprojBytes);
     if (e.draftPath && e.draftGpuLayers !== 0 && Number(c.draftBytes) > 0) reserved += Number(c.draftBytes);
     return reserved + kvBytes <= c.vramMiB * 1024 * 1024 * VRAM_FIT_FACTOR;
@@ -370,9 +410,11 @@ function autoMoePlacement(entry, ctx) {
     const kv = kvBytesFor(e, c.flashAttnOff);
     let companions = Number(c.mmprojBytes) > 0 ? Number(c.mmprojBytes) : 0;
     if (e.draftPath && e.draftGpuLayers !== 0 && Number(c.draftBytes) > 0) companions += Number(c.draftBytes);
-    // Tier 1: the whole model plus the cache fits - the dense path handles it.
-    if (bytes + kv + companions <= budget) return null;
-    const noe = Math.max(0, bytes - Number(e.expertBytes));
+    // Tier 1: the whole model plus the cache fits - the dense path handles it. The cold
+    // embeddings drop out of the model's term (they stream; they are never placed).
+    const placeable = Math.max(0, bytes - coldBytesOf(e));
+    if (placeable + kv + companions <= budget) return null;
+    const noe = Math.max(0, placeable - Number(e.expertBytes));
     if (!(noe > 0) || !isFinite(kv)) return null;
     const cacheBytes = (userCache !== null ? userCache : MIN_MOE_CACHE_MIB) * 1048576;
     // Tier 2 keeps the cache in VRAM: under "auto", or when the user chose cache-in-VRAM.
@@ -448,7 +490,9 @@ function applyOffloadTuning(entry, tuning) {
         out.loadMode = explicitMode;
         out.loadModeAuto = false;
     } else {
-        const recommended = resolveAutoLoadMode(out);
+        // The lazy setting rides the tuning object (StartConfig supplies it) so this
+        // pre-device recommendation already knows a streaming cold tensor needs mmap.
+        const recommended = resolveAutoLoadMode(out, { lazyMode: t.lazyMode });
         if (recommended !== undefined) {
             out.loadMode = recommended;
             out.loadModeAuto = true;
@@ -492,6 +536,8 @@ module.exports = {
     MIN_MOE_CACHE_MIB,
     kvBytesFor,
     estimateKvBytes,
+    coldBytesOf,
+    lazyExcludedBytes,
     isExplicitPartialOffload,
     totalStartBytes,
     KV_TYPE_BYTES,

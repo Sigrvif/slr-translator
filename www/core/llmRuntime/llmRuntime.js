@@ -1152,6 +1152,10 @@ function startLocalInner(opts) {
         kvType: cfg.kvType,
         kvUnified: cfg.kvUnified,
         kvOffload: cfg.kvOffload,
+        // The cold-storage (lazy) mode: a server-level select like the KV placement, recorded
+        // for the same reason - without it an auto-start replay (and the console launcher
+        // reading this file) restores the shipped "auto" instead of the user's choice.
+        lazyMode: cfg.lazyMode,
         // The server-level reasoning choice is recorded like every other server-level option, so
         // an auto-start replay (and the console launcher reading the same file) resolves the
         // user's Auto/On instead of StartConfig's "off" fallback. Without this the choice was
@@ -1223,6 +1227,9 @@ function startLocalInner(opts) {
                 // next start re-resolves.
                 if (record.cpuMoe === true) offloadFold.cpuMoe = true;
                 if (record.moeCacheMib !== undefined) offloadFold.moeCacheMib = record.moeCacheMib;
+                // The lazy mode the start ran with, for the cold-storage status line (the
+                // registry entry itself has no lazy fact - it is a server-level setting).
+                if (record.lazyMode !== undefined) offloadFold.lazyMode = record.lazyMode;
                 _rt.lastStart.offload = Object.assign({}, _rt.lastStart.offload, offloadFold);
                 // The cache placement the "auto" setting resolved for this model: display only,
                 // like the predicted layers - the persisted settings keep "auto", so the next

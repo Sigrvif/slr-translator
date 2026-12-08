@@ -469,3 +469,92 @@ test("readModelFile splits an MoE file into expert and non-expert bytes", () => 
     assert.strictEqual(denseInfo.expertCount, null);
     assert.strictEqual(denseInfo.expertBytes, null);
 });
+
+// A split model folds its shards into one entry: the first shard's bytes grow by the sibling
+// shards' file sizes, the tensor facts (expert and cold bytes) sum across shards, and a
+// continuation shard is never an entry of its own - the server is pointed at the first shard
+// and finds the others by filename (llama.cpp's "-00001-of-00002" convention).
+test("readModelFile folds split shards into the first shard and hides the continuation", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "modelinfo-split-"));
+    function writeShard(name, kvs, records, tailBytes) {
+        const parts = [Buffer.from("GGUF", "ascii"), u32(3), u64(records.length), u64(kvs.length)];
+        for (const kv of kvs) parts.push(kv[0], kv[1], kv[2]);
+        for (const [name2, offset] of records) parts.push(str(name2), u32(2), u64(4), u64(8), u32(1), u64(offset));
+        const headSize = Buffer.concat(parts).length;
+        parts.push(Buffer.alloc(Math.ceil(headSize / 32) * 32 - headSize));
+        parts.push(Buffer.alloc(tailBytes));
+        const filePath = path.join(dir, name);
+        fs.writeFileSync(filePath, Buffer.concat(parts));
+        return filePath;
+    }
+    const base = [
+        [str("general.architecture"), u32(8), str("qwen4exp")],
+        [str("general.name"), u32(8), str("Qwen4 35B A3B")],
+        [str("qwen4exp.block_count"), u32(4), u32(40)],
+        [str("qwen4exp.expert_count"), u32(4), u32(256)],
+        [str("qwen4exp.expert_used_count"), u32(4), u32(8)],
+        [str("qwen4exp.context_length"), u32(4), u32(1048576)]
+    ];
+    // Shard 1: dense weights plus the experts. Shard 2: exactly one cold per-layer embedding
+    // (the engram), the way unsloth-style splits isolate it. Its single record runs to EOF, so
+    // its bytes are the file's data tail - small here, which also exercises the boundary:
+    // under 4 GiB the cold tensor is real but not auto-lazy.
+    const shard1 = writeShard("Model-00001-of-00002.gguf", base, [
+        ["token_embd.weight", 0],
+        ["blk.0.ffn_gate_exps.weight", 128],
+        ["blk.0.ffn_up_exps.weight", 640],
+        ["output.weight", 1152]
+    ], 2048);
+    const shard2 = writeShard("Model-00002-of-00002.gguf", [
+        [str("general.name"), u32(8), str("engram")]
+    ], [
+        ["per_layer_token_embd.weight", 0]
+    ], 3072);
+    const info = ModelInfo.readModelFile({ filePath: shard1, fs });
+    const shard2Size = fs.statSync(shard2).size;
+    assert.strictEqual(info.bytes, fs.statSync(shard1).size + shard2Size);
+    assert.strictEqual(info.expertBytes, 1024);
+    // The engram's bytes straight from the layout reader: its single record runs to EOF.
+    const GgufMeta = require("../lib/GgufMeta");
+    const shard2Layout = GgufMeta.readTensorLayout({ filePath: shard2, fs });
+    assert.strictEqual(info.coldBytes, shard2Layout.tensors[0].bytes);
+    assert.strictEqual(info.coldLazyBytes, null);
+    // The continuation shard is never selectable, whatever its metadata says.
+    assert.strictEqual(ModelInfo.readModelFile({ filePath: shard2, fs }), null);
+});
+
+// The cold tensors are recognised by their per_layer_ prefix (ModelInfo mirrors the loader's
+// per-architecture marks), and below the auto threshold only coldBytes is set.
+test("readModelFile detects cold per-layer embeddings by name prefix", () => {
+    function writeCold(filePath, coldName) {
+        const kvs = [
+            [str("general.architecture"), u32(8), str("qwen4exp")],
+            [str("qwen4exp.block_count"), u32(4), u32(40)]
+        ];
+        const records = [
+            [coldName, 0],
+            ["output.weight", 1024]
+        ];
+        const parts = [Buffer.from("GGUF", "ascii"), u32(3), u64(records.length), u64(kvs.length)];
+        for (const kv of kvs) parts.push(kv[0], kv[1], kv[2]);
+        for (const [name, offset] of records) parts.push(str(name), u32(2), u64(4), u64(8), u32(1), u64(offset));
+        const headSize = Buffer.concat(parts).length;
+        parts.push(Buffer.alloc(Math.ceil(headSize / 32) * 32 - headSize));
+        parts.push(Buffer.alloc(2048));
+        fs.writeFileSync(filePath, Buffer.concat(parts));
+        return filePath;
+    }
+    const qwen = ModelInfo.readModelFile({ filePath: writeCold(tmpFile("cold-qwen.gguf"), "per_layer_token_embd.weight"), fs });
+    assert.strictEqual(qwen.coldBytes, 1024);
+    assert.strictEqual(qwen.coldLazyBytes, null);
+    // A different architecture's spelling of the same idea matches the same prefix.
+    const gemma = ModelInfo.readModelFile({ filePath: writeCold(tmpFile("cold-gemma.gguf"), "per_layer_embd.weight"), fs });
+    assert.strictEqual(gemma.coldBytes, 1024);
+    assert.strictEqual(gemma.coldLazyBytes, null);
+    // A model without such tensors carries nulls, mirroring expertBytes.
+    const plain = ModelInfo.readModelFile({
+        filePath: writeCold(tmpFile("cold-plain.gguf"), "token_embd.weight"), fs
+    });
+    assert.strictEqual(plain.coldBytes, null);
+    assert.strictEqual(plain.coldLazyBytes, null);
+});

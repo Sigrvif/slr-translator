@@ -46,6 +46,11 @@ const DEFAULT_CONFIG = {
     // emitted into every model child's arguments.
     kvUnified: true,
     kvOffload: true,
+    // The lazy mode for the cold per-layer embeddings (ModelInfo's coldBytes): "auto" streams
+    // only the tensors above 4 GiB from the mapped file, which is llama.cpp's own default and
+    // the shipped one. "on"/"off" force it either way. StartConfig always supplies a valid
+    // value; this default covers a manager started outside the settings path.
+    lazyMode: "auto",
     slotSavePath: null,
     // Server-level arguments each model's own child receives. flash-attn is on in the shipped
     // settings; prompt caching and idle-slot caching are always requested; cacheReuseChunk is
@@ -357,6 +362,17 @@ class RuntimeManager {
         const vramMiB = device ? device.memoryMiB : null;
         const gpuActive = selection.backend !== "cpu" && !!device;
         const bytesOf = (p) => (p ? this.modelBytes(p) : null);
+        // The target's own bytes: the registry folds a split model's shards into entry.bytes
+        // (see ModelInfo), and every placement estimate must see the whole split rather than
+        // only the shard -m points at. The stat is the fallback for entries without the
+        // folded fact (synthetic test entries).
+        const modelBytesOf = (entry) => {
+            const folded = entry && Number(entry.bytes);
+            if (isFinite(folded) && folded > 0) return folded;
+            return bytesOf(entry && entry.modelPath);
+        };
+        const lazyMode = this.config.lazyMode === "on" || this.config.lazyMode === "off"
+            ? this.config.lazyMode : "auto";
         const kvAuto = this.config.kvOffload === "auto";
         const kvSetting = kvAuto ? null : this.config.kvOffload !== false;
         const flashAttnOff = this.config.flashAttn === "off" || this.config.flashAttn === false;
@@ -372,7 +388,7 @@ class RuntimeManager {
             // user's word. null means the dense logic below applies.
             const moe = Offload.autoMoePlacement(entry, {
                 gpuActive: gpuActive, vramMiB: vramMiB,
-                modelBytes: bytesOf(entry.modelPath),
+                modelBytes: modelBytesOf(entry),
                 expertBytes: entry.expertBytes,
                 draftBytes: bytesOf(entry.draftPath),
                 mmprojBytes: bytesOf(entry.mmprojPath),
@@ -396,7 +412,7 @@ class RuntimeManager {
             } else {
                 predicted = Offload.autoGpuLayers(entry, {
                     gpuActive: gpuActive, vramMiB: vramMiB,
-                    modelBytes: bytesOf(entry.modelPath),
+                    modelBytes: modelBytesOf(entry),
                     draftBytes: bytesOf(entry.draftPath),
                     mmprojBytes: bytesOf(entry.mmprojPath),
                     kvOffload: kvAuto ? false : kvSetting, flashAttnOff: flashAttnOff
@@ -418,7 +434,7 @@ class RuntimeManager {
                 if (kvAuto) {
                     const kvDecision = Offload.autoKvOffload(resolved, {
                         gpuActive: gpuActive, vramMiB: vramMiB,
-                        modelBytes: bytesOf(resolved.modelPath),
+                        modelBytes: modelBytesOf(resolved),
                         draftBytes: bytesOf(resolved.draftPath),
                         mmprojBytes: bytesOf(resolved.mmprojPath),
                         flashAttnOff: flashAttnOff,
@@ -433,6 +449,18 @@ class RuntimeManager {
                     resolved = Object.assign({}, resolved, { kvOffload: kvDecision });
                 }
             }
+            // The cold per-layer embeddings get one line whenever the model carries them: the
+            // RAM they save is the lazy mode's whole point, and where the rows stream from
+            // matters (an SSD). lazyMode is stamped for the status card either way.
+            if (Number(resolved.coldBytes) > 0) {
+                resolved = Object.assign({}, resolved, { lazyMode: lazyMode });
+                applied[entry.id] = Object.assign(applied[entry.id] || {}, { lazyMode: lazyMode });
+                const excluded = Offload.lazyExcludedBytes(resolved, { lazyMode: lazyMode });
+                this.log(entry.id + ": cold storage (" + (resolved.coldBytes / 1073741824).toFixed(1) +
+                    " GiB of per-layer embeddings) " + (excluded > 0
+                        ? "is streamed from the disk the model lives on (lazy " + lazyMode + ") - an SSD keeps it fast"
+                        : "stays resident in system RAM (lazy " + lazyMode + ")"));
+            }
             if (resolved.loadMode) {
                 // Already decided during tuning: either the user's own choice, or the
                 // expert/partial-offload recommendation. Keep whichever it was.
@@ -444,10 +472,11 @@ class RuntimeManager {
                 // just the model file, or a start with a big draft and context reads as "fits".
                 const mode = Offload.resolveLoadMode(undefined, resolved, {
                     gpuActive: gpuActive, vramMiB: vramMiB,
-                    modelBytes: bytesOf(resolved.modelPath),
+                    modelBytes: modelBytesOf(resolved),
                     draftBytes: bytesOf(resolved.draftPath),
                     mmprojBytes: bytesOf(resolved.mmprojPath),
-                    kvOffload: kvAuto ? resolved.kvOffload : kvSetting
+                    kvOffload: kvAuto ? resolved.kvOffload : kvSetting,
+                    lazyMode: lazyMode
                 });
                 // Nothing emitted means llama.cpp's own default, which is mmap. Recording it makes
                 // the status line able to say what auto settled on rather than showing nothing.
@@ -494,6 +523,8 @@ class RuntimeManager {
             reasoningBudget: c.reasoningBudget,
             kvUnified: c.kvUnified,
             kvOffload: c.kvOffload,
+            // The lazy mode for the cold per-layer embeddings: every child's --lazy-mode.
+            lazyMode: c.lazyMode === "on" || c.lazyMode === "off" ? c.lazyMode : "auto",
             slotSavePath: c.slotSavePath
         };
     }

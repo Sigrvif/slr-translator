@@ -129,6 +129,13 @@ function buildModelEntries({ modelsDir, registryPath, fs, onError, readInfo }) {
             // system RAM versus the weights that must sit beside the compute buffers. Absent
             // (null) for dense models, mirroring expertCount.
             expertBytes: info.expertBytes == null ? null : info.expertBytes,
+            // The per-layer embeddings' share (see ModelInfo): the tensors llama.cpp streams
+            // instead of placing, so the auto placement keeps them off the VRAM side entirely
+            // — and off the RAM side too when lazy mode will actually stream them (mode "on",
+            // or the shipped "auto" with tensors over 4 GiB). Absent (null) without such
+            // tensors.
+            coldBytes: info.coldBytes == null ? null : info.coldBytes,
+            coldLazyBytes: info.coldLazyBytes == null ? null : info.coldLazyBytes,
             hasVision: info.vision === true,
             // The raw general.file_type enum, as a string (RuntimeInfo's shape), or "" when the
             // model does not declare it.
