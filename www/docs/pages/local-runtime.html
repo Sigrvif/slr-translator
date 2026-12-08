@@ -484,18 +484,23 @@ every token. It only does anything while experts are actually on the CPU (throug
 two settings above); on a dense model, or with all experts in VRAM, it is ignored. With several
 GPUs the cache is divided
 between them like the layers themselves (see <b>Tensor split</b> below). Left empty the
-automatic placement sizes it on its own whenever it keeps experts in RAM - at least 2048 MiB,
-expanded to the room left on the card - so the cache is no longer off by default for a model
-that takes that placement; a number you enter overrides that size, trimmed to what fits if it
-does not. Watch the token rate in Runtime Status to judge whether the cache pays off.</p>
+automatic placement sizes it on its own whenever it keeps experts in RAM - a floor of at least
+the <b>Local runtime MoE cache minimum (MiB)</b> (a <b>General setting</b>, shipped
+<b>256</b>), expanded to the room left on the card - so the cache is never off by default for a
+model that takes that placement; a number you enter overrides that size, trimmed to what fits
+if it does not. The floor exists so a long context's KV cache cannot squeeze the cache away
+completely: on a small expert model a bigger floor would cost more than it buys, because the
+tier it decides between keeps the KV cache in VRAM. Raise it to reserve more room for the hot
+experts on a card that can spare it, or set 0 to let the KV cache take all the remaining room.
+Watch the token rate in Runtime Status to judge whether the cache pays off.</p>
 <p>With all three left on their defaults, <b>auto</b> placement handles MoE models by this
 priority: if the whole model and the KV cache fit the card, everything goes to VRAM. If they do
 not, all expert weights go to system RAM, every layer stays assigned to the GPU, the KV cache
-stays in VRAM, and the MoE GPU cache is set to at least 2048 MiB and expanded to whatever room
-is left - the hot experts are mirrored from RAM instead of the model being split blindly
-through its expert tensors. If even that does not fit, the KV cache moves to system RAM too and
-the MoE GPU cache fills the remaining VRAM. Any of the three settings set by hand is used
-exactly as written, and the placement is logged and shown in the status line
+stays in VRAM, and the MoE GPU cache is set to at least the <b>MoE cache minimum</b> floor and
+expanded to whatever room is left - the hot experts are mirrored from RAM instead of the model
+being split blindly through its expert tensors. If even that does not fit, the KV cache moves
+to system RAM too and the MoE GPU cache fills the remaining VRAM. Any of the three settings set
+by hand is used exactly as written, and the placement is logged and shown in the status line
 (<code>MoE experts: all on CPU, MoE GPU cache: …</code>).</p>
 <p>Some architectures carry a <b>cold per-layer embedding table</b> beside the normal weights -
 a large lookup table that is read a few rows at a time, such as the n-gram table (the

@@ -363,8 +363,14 @@ function autoKvOffload(entry, ctx) {
 
 // The smallest MoE GPU cache the auto placement keeps for an expert model, in MiB. Hot experts
 // mirrored into this cache recover much of the speed the CPU placement costs, and a cache that
-// starts at zero measures as no benefit at all.
-const MIN_MOE_CACHE_MIB = 2048;
+// starts at zero measures as no benefit at all. The floor exists so the KV cache cannot
+// eliminate the cache entirely - it does not take a position on how big a useful cache is,
+// which depends on the model: 256 MiB protects a small expert model's cache without forcing
+// the KV cache out of VRAM (the tier the floor decides between), where the shipped 2048 MiB
+// until 3.091 did exactly that on cards the KV cache barely fit beside. The options card
+// exposes the floor ("MoE cache minimum"), and a per-model cache size still overrides the
+// whole automatic sizing.
+const MIN_MOE_CACHE_MIB = 256;
 
 // The placement for an expert model (MoE) under the automatic settings. The dense logic above
 // splits layers blindly: a partial -ngl puts whichever tensors fall inside the placed layers on
@@ -389,8 +395,9 @@ const MIN_MOE_CACHE_MIB = 2048;
 // explicit placement or expert setting (the user's word), an explicit KV choice whose tier
 // does not fit, or tier 1. `ctx` needs gpuActive, vramMiB, modelBytes, expertBytes
 // (ModelInfo's split of the file), draftBytes, mmprojBytes, flashAttnOff, kvAuto (true when
-// the cache setting is "auto"), and kvSetting (the explicit choice - true or false - when
-// kvAuto is false).
+// the cache setting is "auto"), kvSetting (the explicit choice - true or false - when
+// kvAuto is false), and minMoeCacheMib (the options card's automatic floor; absent keeps the
+// shipped MIN_MOE_CACHE_MIB).
 function autoMoePlacement(entry, ctx) {
     const e = entry || {};
     const c = ctx || {};
@@ -406,6 +413,10 @@ function autoMoePlacement(entry, ctx) {
     if (e.cpuMoe === true) return null;
     if (normalizeCpuMoeLayers(e.cpuMoeLayers) !== undefined) return null;
     const userCache = (Number.isInteger(e.moeCacheMib) && e.moeCacheMib > 0) ? e.moeCacheMib : null;
+    // The automatic floor: the options card can raise it (reserve a bigger cache) or lower it
+    // to 0 (let the KV cache take all the room); anything else keeps the shipped value.
+    const floorMib = (Number.isInteger(c.minMoeCacheMib) && c.minMoeCacheMib >= 0)
+        ? c.minMoeCacheMib : MIN_MOE_CACHE_MIB;
     const budget = c.vramMiB * 1048576 * VRAM_FIT_FACTOR;
     const kv = kvBytesFor(e, c.flashAttnOff);
     let companions = Number(c.mmprojBytes) > 0 ? Number(c.mmprojBytes) : 0;
@@ -416,7 +427,7 @@ function autoMoePlacement(entry, ctx) {
     if (placeable + kv + companions <= budget) return null;
     const noe = Math.max(0, placeable - Number(e.expertBytes));
     if (!(noe > 0) || !isFinite(kv)) return null;
-    const cacheBytes = (userCache !== null ? userCache : MIN_MOE_CACHE_MIB) * 1048576;
+    const cacheBytes = (userCache !== null ? userCache : floorMib) * 1048576;
     // Tier 2 keeps the cache in VRAM: under "auto", or when the user chose cache-in-VRAM.
     if (noe + kv + companions + cacheBytes <= budget && (c.kvAuto === true || c.kvSetting === true)) {
         return {

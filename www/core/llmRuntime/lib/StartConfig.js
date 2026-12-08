@@ -411,6 +411,13 @@ function buildStartConfig(opts) {
     patch.kvUnified = kvUnified;
     patch.kvOffload = kvOffload;
     patch.lazyMode = lazyMode;
+    // The automatic MoE placement's cache floor (MiB). 0 is a real value ("the KV cache may
+    // take all the room; no floor"), a positive integer reserves that much, and anything else
+    // - a cleared field, junk, an unset option - restores the shipped MIN_MOE_CACHE_MIB.
+    // Normalised with fitTarget's own helper: the same integer-or-nothing vocabulary.
+    const moeCacheMinRaw = Offload.normalizeFitTarget(settings.moeCacheMinMib);
+    const moeCacheMinMib = moeCacheMinRaw === undefined ? Offload.MIN_MOE_CACHE_MIB : moeCacheMinRaw;
+    patch.moeCacheMinMib = moeCacheMinMib;
     // Reasoning is a server-side default, not a lock: a request that explicitly asks for
     // thinking still gets it (measured on the pinned build). Anything outside the three real
     // values - including an unset option from a start that predates it - falls back to the
@@ -604,6 +611,7 @@ function buildStartConfig(opts) {
         kvUnified: kvUnified,
         kvOffload: kvOffload,
         lazyMode: lazyMode,
+        moeCacheMinMib: moeCacheMinMib,
         modelsMax: modelsMax,
         sleepIdleSeconds: sleepIdle,
         threads: threads,

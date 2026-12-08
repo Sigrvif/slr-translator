@@ -1352,7 +1352,7 @@ test("runtimeFieldHints states a MoE model's own numbers and the effective value
     assert.strictEqual(hints.cpuMoeLayers,
         "This model has 256 experts; keeps the first N layers' experts in system RAM. Empty leaves the split to the automatic placement, which keeps either all experts on the CPU or none.");
     assert.strictEqual(hints.moeCacheMib,
-        "This model has 256 experts, so a cache pays off whenever they sit on the CPU. Empty lets the automatic placement size it (at least 2048 MiB, expanded to the room left on the card); a number overrides that size.");
+        'This model has 256 experts, so a cache pays off whenever they sit on the CPU. Empty lets the automatic placement size it (a floor of at least the "MoE cache minimum" option, expanded to the room left on the card); a number overrides that size.');
     assert.strictEqual(hints.expertCount,
         "This model has 256 experts and activates 8 per token by default. Lower is faster; empty keeps 8.");
     assert.strictEqual(hints.mainGpu, "Empty uses the first GPU.");
@@ -1975,4 +1975,19 @@ test("the flush baseline and the boolean-aware pinning are wired into the option
         "the wrapper bridge must forward the baseline");
     assert.match(wrapperSrc, /panelSchemaDefault = \(value\) => this\.panelSchemaDefault\(value\)/,
         "the wrapper bridge must expose the schema-default coercion");
+});
+
+test("the MoE cache minimum is a number option whose 0 means no floor and whose blank means shipped", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    assert.match(src, /id: 'runtimeMoeCacheMin',[\s\S]{0,400}?default: 256,/,
+        "the option must ship 256 MiB (the smallest floor that only guards against elimination)");
+    const block = src.match(/id: 'runtimeMoeCacheMin',[\s\S]*?\}\);/);
+    assert.match(block[0], /KV cache cannot eliminate/, "the description must say what the floor is for");
+    assert.match(block[0], /set 0 to let the KV cache take all the remaining room/,
+        "the description must say what 0 does");
+    assert.match(block[0], /overrides the automatic sizing entirely/,
+        "the description must point at the per-model override");
+    // The start read passes the raw value (0 is meaningful) into the recorded settings.
+    assert.match(src, /var moeCacheMin = readOption\(wrapper, 'optionRuntimeMoeCacheMin', ''\)/);
+    assert.match(src, /moeCacheMinMib: moeCacheMin,/, "the start settings must carry the floor");
 });

@@ -1156,6 +1156,10 @@ function startLocalInner(opts) {
         // for the same reason - without it an auto-start replay (and the console launcher
         // reading this file) restores the shipped "auto" instead of the user's choice.
         lazyMode: cfg.lazyMode,
+        // The automatic MoE cache floor, recorded for the same replay path. 0 is a real choice
+        // ("no floor") and survives as 0; StartConfig's normaliser distinguishes it from a
+        // cleared field, which restores the shipped default.
+        moeCacheMinMib: cfg.moeCacheMinMib,
         // The server-level reasoning choice is recorded like every other server-level option, so
         // an auto-start replay (and the console launcher reading the same file) resolves the
         // user's Auto/On instead of StartConfig's "off" fallback. Without this the choice was

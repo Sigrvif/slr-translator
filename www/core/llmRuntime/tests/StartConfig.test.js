@@ -47,6 +47,8 @@ test("maps the recorded settings onto a manager config patch without touching an
         // The cold-storage mode always travels on the patch: an unset option reads as the
         // shipped "auto" (llama.cpp's own default), which the start then names explicitly.
         lazyMode: "auto",
+        // The automatic MoE cache floor: an unset option reads as the shipped 256 MiB.
+        moeCacheMinMib: 256,
         modelsMax: 2, sleepIdleSeconds: 300, threads: 6, threadsBatch: 3,
         waitIdleSeconds: DEFAULT_CONFIG.waitIdleSeconds,
         port: 4567, backendPreference: "cuda", libDir: null,
@@ -877,4 +879,13 @@ test("the cold-storage mode maps junk to auto and reaches the patch, the result 
     });
     assert.strictEqual(cfgOff.tunedTarget.loadMode, "none",
         "lazy off restores the expert-mapping recommendation");
+});
+
+test("the automatic MoE cache floor maps 0 to no floor and junk to the shipped default", () => {
+    const MIN = 256;
+    for (const [value, want] of [[0, 0], [512, 512], ["1024", 1024], [undefined, MIN], [-5, MIN], ["junk", MIN], ["", MIN]]) {
+        const cfg = build({ opts: { modelId: "m1.gguf", moeCacheMinMib: value } });
+        assert.strictEqual(cfg.managerConfigPatch.moeCacheMinMib, want, String(value));
+        assert.strictEqual(cfg.moeCacheMinMib, want, String(value));
+    }
 });

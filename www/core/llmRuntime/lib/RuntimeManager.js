@@ -51,6 +51,12 @@ const DEFAULT_CONFIG = {
     // the shipped one. "on"/"off" force it either way. StartConfig always supplies a valid
     // value; this default covers a manager started outside the settings path.
     lazyMode: "auto",
+    // The automatic MoE placement's cache floor in MiB (Offload.MIN_MOE_CACHE_MIB): the
+    // smallest cache the "experts in RAM" tiers keep for the hot experts, so the KV cache
+    // cannot eliminate it. The options card can raise it or set 0 (no floor); StartConfig
+    // always supplies a valid value, this default covers a manager started outside the
+    // settings path.
+    moeCacheMinMib: 256,
     slotSavePath: null,
     // Server-level arguments each model's own child receives. flash-attn is on in the shipped
     // settings; prompt caching and idle-slot caching are always requested; cacheReuseChunk is
@@ -373,6 +379,8 @@ class RuntimeManager {
         };
         const lazyMode = this.config.lazyMode === "on" || this.config.lazyMode === "off"
             ? this.config.lazyMode : "auto";
+        const moeCacheMinMib = (Number.isInteger(this.config.moeCacheMinMib) && this.config.moeCacheMinMib >= 0)
+            ? this.config.moeCacheMinMib : Offload.MIN_MOE_CACHE_MIB;
         const kvAuto = this.config.kvOffload === "auto";
         const kvSetting = kvAuto ? null : this.config.kvOffload !== false;
         const flashAttnOff = this.config.flashAttn === "off" || this.config.flashAttn === false;
@@ -394,7 +402,8 @@ class RuntimeManager {
                 mmprojBytes: bytesOf(entry.mmprojPath),
                 flashAttnOff: flashAttnOff,
                 kvAuto: kvAuto,
-                kvSetting: kvAuto ? undefined : kvSetting
+                kvSetting: kvAuto ? undefined : kvSetting,
+                minMoeCacheMib: moeCacheMinMib
             });
             let predicted;
             if (moe) {

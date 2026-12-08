@@ -473,7 +473,7 @@ function runtimeFieldHints(input) {
         var moeCount = "This model has " + _formatGroupedInt(expertCount) + " experts";
         out.cpuMoe = moeCount + ". Left unchecked, the automatic placement decides: everything in VRAM when the model fits the card, otherwise all experts in system RAM with every layer on the GPU. Checked, that split is forced regardless of size.";
         out.cpuMoeLayers = moeCount + "; keeps the first N layers' experts in system RAM. Empty leaves the split to the automatic placement, which keeps either all experts on the CPU or none.";
-        out.moeCacheMib = moeCount + ", so a cache pays off whenever they sit on the CPU. Empty lets the automatic placement size it (at least 2048 MiB, expanded to the room left on the card); a number overrides that size.";
+        out.moeCacheMib = moeCount + ", so a cache pays off whenever they sit on the CPU. Empty lets the automatic placement size it (a floor of at least the \"MoE cache minimum\" option, expanded to the room left on the card); a number overrides that size.";
     } else if (info) {
         var noExpertWeights = "This model has no expert weights to offload; this setting is ignored.";
         out.cpuMoe = noExpertWeights;
@@ -1339,6 +1339,16 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
         });
 
+        this.optionRuntimeMoeCacheMin = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeMoeCacheMin',
+            type: 'number',
+            default: 256,
+            description: "The smallest MoE GPU cache, in MiB, that the automatic placement reserves when it keeps a model's expert weights in system RAM.\n\nThe floor exists so the KV cache cannot eliminate the cache completely: without it, a long context could take all the room the hot experts would have been mirrored into, and the CPU placement would run at its full speed cost. The shipped default of 256 MiB is that guarantee, sized for small expert models where a bigger floor would push the KV cache out of VRAM (which costs more than a small cache does).\n\nRaise the value to reserve more room for the hot experts on cards that can spare it; set 0 to let the KV cache take all the remaining room (the cache then shrinks to whatever is left, and disappears entirely if nothing is). Leave empty to use the shipped default. A per-model \"MoE GPU cache (MiB)\" value still overrides the automatic sizing entirely - this floor only shapes the automatic choice.",
+            name: 'Local runtime MoE cache minimum (MiB)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
         this.optionRuntimeLoadMode = new TranslationEngineOption_1.TranslationEngineOption({
             wrapper: this,
             id: 'runtimeLoadMode',
@@ -1806,6 +1816,10 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 // The cold-storage (lazy) mode, same select vocabulary. StartConfig
                                 // normalises anything unknown to the shipped 'auto'.
                                 var lazyMode = readOption(wrapper, 'optionRuntimeLazyMode', 'auto');
+                                // The automatic MoE cache floor in MiB. Passed raw: 0 is a real
+                                // value ("no floor"), and StartConfig restores the shipped 256 for
+                                // a cleared or junk field.
+                                var moeCacheMin = readOption(wrapper, 'optionRuntimeMoeCacheMin', '');
                                 // Server-level KV cache limits, applied to every child. Passed raw:
                                 // StartConfig parses and range-checks them, and a cleared field
                                 // falls back to the runtime's shipped default.
@@ -1907,6 +1921,7 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     port: port,
                                     kvUnified: kvUnified, kvOffload: kvOffload,
                                     lazyMode: lazyMode,
+                                    moeCacheMinMib: moeCacheMin,
                                     autoStart: autoStart,
                                     profiles: profiles,
                                     // Content detection for the draft/projector pairing, so a
@@ -4843,7 +4858,7 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "gpuLayers", key: "rtProfile_gpuLayers", type: "text", title: "GPU layers", desc: "Layers to keep in VRAM: auto, a count, or all (every layer plus the output weights). Clearing the field falls back to auto.", placeholder: "auto", value: fieldValue(profile.gpuLayers) },
             { field: "cpuMoe", key: "rtProfile_cpuMoe", type: "checkbox", title: "All MoE experts on CPU", desc: "Keep every MoE expert weight in system RAM for this model. Unchecked, the automatic placement decides per start: everything in VRAM when the model fits the card, otherwise all experts in RAM with every layer on the GPU and the MoE GPU cache mirroring the hot ones.", value: profile.cpuMoe === true },
             { field: "cpuMoeLayers", key: "rtProfile_cpuMoeLayers", type: "number", title: "MoE layers on CPU", desc: "Keep the first N layers' experts in system RAM. Empty leaves the split to the automatic placement, which keeps either all experts on the CPU or none.", value: fieldValue(profile.cpuMoeLayers) },
-            { field: "moeCacheMib", key: "rtProfile_moeCacheMib", type: "number", title: "MoE GPU cache (MiB)", desc: "A cache in VRAM for the MoE expert weights that are kept in system RAM (llama.cpp --moe-cache-mib). Experts that fire often are mirrored onto the GPU instead of being re-read from RAM for every token, which can win back much of the speed the CPU placement costs. It only does anything while experts are on the CPU (MoE layers on CPU, or all MoE experts on CPU) and is ignored otherwise. Empty leaves the size to the automatic placement, which sets at least 2048 MiB and expands it to the room left on the card whenever it keeps experts in RAM; a number you enter overrides that size (trimmed to what fits). With several GPUs the cache is split between them like the layers (Tensor split).", value: fieldValue(profile.moeCacheMib) },
+            { field: "moeCacheMib", key: "rtProfile_moeCacheMib", type: "number", title: "MoE GPU cache (MiB)", desc: "A cache in VRAM for the MoE expert weights that are kept in system RAM (llama.cpp --moe-cache-mib). Experts that fire often are mirrored onto the GPU instead of being re-read from RAM for every token, which can win back much of the speed the CPU placement costs. It only does anything while experts are on the CPU (MoE layers on CPU, or all MoE experts on CPU) and is ignored otherwise. Empty leaves the size to the automatic placement, which reserves at least the card's \"MoE cache minimum\" and expands it to the room left whenever it keeps experts in RAM; a number you enter overrides that size (trimmed to what fits). With several GPUs the cache is split between them like the layers (Tensor split).", value: fieldValue(profile.moeCacheMib) },
             { field: "loadMode", key: "rtProfile_loadMode", type: "select", title: "Load mode", desc: "How this model file is read from disk. auto switches to none whenever part of the model's weights is read from system RAM - experts kept on the CPU, or any partially offloaded load, dense or MoE.", options: selectOptionsFrom(this.optionRuntimeLoadMode), value: fieldValue(profile.loadMode) },
             { field: "splitMode", key: "rtProfile_splitMode", type: "select", title: "Split mode", desc: "How this model is split across several GPUs.", options: selectOptionsFrom(this.optionRuntimeSplitMode), value: fieldValue(profile.splitMode) },
             { field: "tensorSplit", key: "rtProfile_tensorSplit", type: "text", title: "Tensor split", desc: "Comma-separated proportions between GPUs, e.g. 0.7,0.3.", value: fieldValue(profile.tensorSplit) },
