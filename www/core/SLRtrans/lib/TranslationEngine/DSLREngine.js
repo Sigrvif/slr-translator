@@ -174,7 +174,7 @@ var _INTEGER_PROFILE_FIELDS = {
     expertCount: true, draftMax: true, draftMin: true, parallelSlots: true,
     draftCpuMoeLayers: true
 };
-var _BOOLEAN_PROFILE_FIELDS = { cpuMoe: true, draftCpuMoe: true };
+var _BOOLEAN_PROFILE_FIELDS = { cpuMoe: true, draftCpuMoe: true, swaFull: true, mmprojOffload: true };
 
 // The schema default a per-model panel field must render from a resolved profile value.
 // Booleans pass through as real booleans: jsonform's checkbox template draws `checked`
@@ -190,7 +190,11 @@ function panelSchemaDefault(value) {
 }
 var _STRING_PROFILE_FIELDS = {
     kvTypeK: true, kvTypeV: true, loadMode: true, splitMode: true, tensorSplit: true,
-    overrideTensor: true
+    overrideTensor: true,
+    // The fork's file-reference and n-gram-cache fields: paths and override lists pass
+    // through as strings (StartConfig validates the served model's file references).
+    extraShards: true, lora: true, overrideKv: true,
+    ngramLookupStatic: true, ngramLookupDynamic: true
 };
 // Strings whose cleared state is the default's own empty string, not null. The stored profile is
 // also checked against ModelProfiles.validate, and for these fields validate's raw-profile guard
@@ -200,7 +204,13 @@ var _EMPTY_STRING_PROFILE_FIELDS = { draftKvType: true };
 // Integers whose cleared state is also the empty string, for the same reason: validate's
 // positiveIntOrEmpty accepts "" or a positive integer and rejects null, so a cleared batch size
 // must store "". The integer class above keeps null because validate accepts null there.
-var _EMPTY_INTEGER_PROFILE_FIELDS = { batchSize: true, ubatchSize: true, moeCacheMib: true, draftUbatchSize: true };
+var _EMPTY_INTEGER_PROFILE_FIELDS = { batchSize: true, ubatchSize: true, moeCacheMib: true, draftUbatchSize: true,
+    // The fork's positive-integer knobs: dense-FFN CPU offload, the vision image token caps,
+    // and the n-gram speculative tuners. Cleared stores "" like the batch sizes above, and a
+    // stored 0/negative normalises back to "" (StartConfig emits only a real positive count).
+    nCpuFfn: true, imageMinTokens: true, imageMaxTokens: true,
+    ngramSizeM: true, ngramSizeN: true, ngramMinHits: true,
+    ngramModMin: true, ngramModMax: true, ngramModMatch: true };
 // The draft probability threshold is a fractional probability, so it is coerced separately below.
 var _NUMBER_PROFILE_FIELDS = { specDraftPMin: true };
 var _MODE_PROFILE_FIELDS = { specMode: true, mmprojMode: true };
@@ -211,7 +221,15 @@ var _PANEL_PROFILE_FIELDS = [
     "contextLength", "parallelSlots", "kvTypeK", "kvTypeV", "batchSize", "ubatchSize",
     "gpuLayers", "cpuMoe", "cpuMoeLayers", "loadMode", "splitMode", "tensorSplit",
     "mainGpu", "overrideTensor", "expertCount", "moeCacheMib", "draftMax", "draftMin",
-    "draftGpuLayers", "draftCpuMoe", "draftCpuMoeLayers", "draftUbatchSize", "draftKvType", "specDraftPMin"
+    "draftGpuLayers", "draftCpuMoe", "draftCpuMoeLayers", "draftUbatchSize", "draftKvType", "specDraftPMin",
+    // The fork's further per-model capabilities (dense-FFN offload, the SWA cache shape,
+    // extra shards, LoRA, metadata overrides, the projector's placement and image caps, and
+    // the n-gram speculative tuners).
+    "nCpuFfn", "swaFull", "extraShards", "lora", "overrideKv",
+    "mmprojOffload", "imageMinTokens", "imageMaxTokens",
+    "ngramSizeM", "ngramSizeN", "ngramMinHits",
+    "ngramModMin", "ngramModMax", "ngramModMatch",
+    "ngramLookupStatic", "ngramLookupDynamic"
 ];
 
 function _profileInteger(raw) {
@@ -307,6 +325,14 @@ function runtimeProfilePatch(field, raw) {
         patch[key] = id;
         return patch;
     }
+    if (key === "specTypeOverride") {
+        // The Speculative decoding select's third key: a valid n-gram family is the forced
+        // spec type; anything else (the mode words, a draft file id) clears it, so exactly
+        // one of draftId / specTypeOverride is ever set.
+        var st = (raw === undefined || raw === null) ? "" : String(raw).trim();
+        patch[key] = (ModelProfiles_1.NGRAM_SPEC_TYPES.indexOf(st) !== -1) ? st : null;
+        return patch;
+    }
     return patch;
 }
 
@@ -354,14 +380,26 @@ function runtimeChoiceOptions(input) {
     var specCandidates = candidateIds(opts.draftCandidates);
     var specValue = "auto";
     if (profile.specMode === "off") specValue = "off";
+    else if (profile.specTypeOverride) specValue = String(profile.specTypeOverride);
     else if (profile.draftId) specValue = String(profile.draftId);
     var specOptions = [
         { value: "auto", title: draft ? "Auto (" + (draft.specType || "detected") + " \u00b7 " + draft.id + ")"
             : (embeddedHead ? "Auto (built-in MTP head)" : "Auto (none detected)") },
         { value: "off", title: "Off (no speculative decoding)" }
     ];
+    // The fork's draft-free n-gram families: they draft from the context itself, so they are
+    // offered for every model, detected draft or not.
+    var NGRAM_CHOICES = [
+        { value: "ngram-simple", title: "n-gram (simple)" },
+        { value: "ngram-map-k", title: "n-gram (map-k)" },
+        { value: "ngram-map-k4v", title: "n-gram (map-k4v)" },
+        { value: "ngram-mod", title: "n-gram (mod)" },
+        { value: "ngram-cache", title: "n-gram (lookup cache)" }
+    ];
+    for (var n = 0; n < NGRAM_CHOICES.length; n++) specOptions.push(NGRAM_CHOICES[n]);
     for (var i = 0; i < specCandidates.length; i++) specOptions.push({ value: specCandidates[i], title: specCandidates[i] });
-    if (specValue !== "auto" && specValue !== "off" && specCandidates.indexOf(specValue) === -1) {
+    if (specValue !== "auto" && specValue !== "off" && specCandidates.indexOf(specValue) === -1 &&
+        !profile.specTypeOverride) {
         specOptions.push({ value: specValue, title: specValue + " (not detected)" });
     }
 
@@ -1362,6 +1400,16 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
         });
 
+        this.optionRuntimeFitCtxMin = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeFitCtxMin',
+            type: 'number',
+            default: '',
+            description: "How far the loader's own fit may lower the context when it makes room on the card (llama.cpp --fit-ctx). The fit normally only trims layers; it reduces the context where a size is left to it - a MoE GPU cache sized from the free VRAM, for example - and never below this floor.\n\nThe shipped default of llama.cpp is 4096. Leave empty to use it; a value only matters on starts where the loader itself adjusts a size.",
+            name: 'Local runtime fit context floor (tokens)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
         this.optionRuntimeMoeCacheMin = new TranslationEngineOption_1.TranslationEngineOption({
             wrapper: this,
             id: 'runtimeMoeCacheMin',
@@ -1380,6 +1428,100 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             name: 'Local runtime MoE: prefer the KV cache when squeezed',
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
             formType: 'checkbox'
+        });
+
+        this.optionRuntimeMoeCacheCpuShare = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeMoeCacheCpuShare',
+            type: 'number',
+            default: '',
+            description: "The share of MoE GPU cache misses that the CPU computes from its own expert weights instead of uploading them to the GPU (llama.cpp --moe-cache-cpu-share, 0 to 1). Once the cache is full, a miss would normally fetch the expert over the bus; this share computes some of those on the CPU instead, trading CPU cycles for bus traffic.\n\nThe shipped default is 0 (every miss is uploaded). Leave empty for it; a value only does anything while experts are kept in system RAM with a MoE GPU cache active. The automatic placement's cache sizing is unaffected.",
+            name: 'Local runtime MoE cache CPU share (0-1)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeFlashAttn = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeFlashAttn',
+            default: 'on',
+            description: "Whether the runtime uses Flash Attention (llama.cpp --flash-attn). on is the shipped setting: quantized KV caches (the K/V cache types above) require it, and it lowers memory use and raises speed on supported cards. off runs the plain attention kernels - only useful when a driver or card produces wrong output or crashes with Flash Attention enabled. auto lets llama.cpp decide per model.\n\nApplies to every model the runtime serves, drafts included.",
+            name: 'Local runtime flash attention',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['on', 'off', 'auto'] },
+            formOptions: {
+                titleMap: {
+                    'on': 'on (shipped; required for quantized KV caches)',
+                    'off': 'off (plain attention kernels)',
+                    'auto': 'auto (llama.cpp decides per model)'
+                }
+            }
+        });
+
+        this.optionRuntimeCpuMask = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCpuMask',
+            default: '',
+            description: "Which CPU cores the generation threads may run on, as a hex affinity mask (llama.cpp --cpu-mask, arbitrarily long; core 0 is the lowest bit). Leave empty for llama.cpp's default, which uses all logical cores.\n\nUseful on hybrid CPUs (E/P cores) and multi-CCD processors, where keeping the generation threads inside one CCD or on the performance cores can be worth several percent. 'Batch CPU affinity' controls the prompt-processing threads separately; when it is empty it inherits this mask.",
+            name: 'Local runtime CPU affinity mask (generation)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeCpuRange = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCpuRange',
+            default: '',
+            description: "Which CPU cores the generation threads may run on, as a range \"lo-hi\" (llama.cpp --cpu-range), e.g. 0-7 for the first eight cores. Complements the hex mask above - use whichever is easier; setting both is pointless. Leave empty for llama.cpp's default.",
+            name: 'Local runtime CPU affinity range (generation)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeCpuMaskBatch = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCpuMaskBatch',
+            default: '',
+            description: "Which CPU cores the prompt-processing (batch) threads may run on, as a hex affinity mask (llama.cpp --cpu-mask-batch). Prompt processing parallelises across far more tokens than generation, so a wider mask here than for generation is a common split. Leave empty to inherit the generation mask.",
+            name: 'Local runtime CPU affinity mask (batch)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeCpuRangeBatch = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCpuRangeBatch',
+            default: '',
+            description: "Which CPU cores the prompt-processing (batch) threads may run on, as a range \"lo-hi\" (llama.cpp --cpu-range-batch). Leave empty to inherit the generation setting.",
+            name: 'Local runtime CPU affinity range (batch)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeCpuStrict = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCpuStrict',
+            default: false,
+            description: "Strict CPU placement (llama.cpp --cpu-strict 1): an affinity mask or range above becomes a hard requirement instead of a preference, so no thread escapes the chosen cores. Off (the default) treats the mask as advisory, which usually performs the same and degrades more gracefully when other programs compete for the pinned cores.",
+            name: 'Local runtime strict CPU placement',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'checkbox'
+        });
+
+        this.optionRuntimeCpuPrio = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCpuPrio',
+            type: 'number',
+            default: '',
+            description: "Thread priority of the inference threads (llama.cpp --prio): -1 low, 0 normal (the default), 1 medium, 2 high, 3 realtime. Higher values keep a generation smooth under load but starve everything else on the machine; realtime (3) needs privileges on Linux and is rarely what you want. Leave empty for normal.",
+            name: 'Local runtime thread priority',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeCpuPoll = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCpuPoll',
+            type: 'number',
+            default: '',
+            description: "How aggressively the inference threads poll for work instead of sleeping (llama.cpp --poll, 0 to 100). Higher values shave latency off each token at the cost of constant CPU burn; 0 sleeps and saves power. The shipped default of llama.cpp is 50. Leave empty for it.",
+            name: 'Local runtime polling level (0-100)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
         });
 
         this.optionRuntimeLoadMode = new TranslationEngineOption_1.TranslationEngineOption({
@@ -1856,6 +1998,26 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 // The squeezed MoE placement opt-out: the checkbox's off is the
                                 // stored false; everything else is the shipped on.
                                 var moeSqueezedKv = readOption(wrapper, 'optionRuntimeMoeSqueezedKv', true) !== false;
+                                // Flash attention: the select's three real values pass through,
+                                // and StartConfig restores the shipped 'on' for anything else.
+                                var flashAttn = readOption(wrapper, 'optionRuntimeFlashAttn', 'on');
+                                // The MoE-cache miss share the CPU computes itself (0 to 1).
+                                // Passed raw: a cleared field reaches the runtime as '', which
+                                // keeps the fork's 0 default.
+                                var moeCacheCpuShare = readOption(wrapper, 'optionRuntimeMoeCacheCpuShare', '');
+                                // How far the loader's fit may lower the context when it makes
+                                // room. Passed raw like the other fit knobs.
+                                var fitCtxMin = readOption(wrapper, 'optionRuntimeFitCtxMin', '');
+                                // The CPU affinity and scheduling knobs. Passed raw: the runtime
+                                // validates each (hex mask, lo-hi range, -1..3 priority, 0..100
+                                // polling) and drops junk to its "unset" default.
+                                var cpuMask = readOption(wrapper, 'optionRuntimeCpuMask', '');
+                                var cpuRange = readOption(wrapper, 'optionRuntimeCpuRange', '');
+                                var cpuMaskBatch = readOption(wrapper, 'optionRuntimeCpuMaskBatch', '');
+                                var cpuRangeBatch = readOption(wrapper, 'optionRuntimeCpuRangeBatch', '');
+                                var cpuStrict = readOption(wrapper, 'optionRuntimeCpuStrict', false) === true;
+                                var cpuPrio = readOption(wrapper, 'optionRuntimeCpuPrio', '');
+                                var cpuPoll = readOption(wrapper, 'optionRuntimeCpuPoll', '');
                                 // Server-level KV cache limits, applied to every child. Passed raw:
                                 // StartConfig parses and range-checks them, and a cleared field
                                 // falls back to the runtime's shipped default.
@@ -1959,6 +2121,16 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     lazyMode: lazyMode,
                                     moeCacheMinMib: moeCacheMin,
                                     moeSqueezedKv: moeSqueezedKv,
+                                    flashAttn: flashAttn,
+                                    moeCacheCpuShare: moeCacheCpuShare,
+                                    fitCtxMin: fitCtxMin,
+                                    cpuMask: cpuMask,
+                                    cpuRange: cpuRange,
+                                    cpuMaskBatch: cpuMaskBatch,
+                                    cpuRangeBatch: cpuRangeBatch,
+                                    cpuStrict: cpuStrict,
+                                    cpuPrio: cpuPrio,
+                                    cpuPoll: cpuPoll,
                                     autoStart: autoStart,
                                     profiles: profiles,
                                     // Content detection for the draft/projector pairing, so a
@@ -4668,7 +4840,9 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
         var map = localRuntimeModelProfiles({ raw: raw, legacy: {}, drafts: {}, selectedId: modelId });
         var profile = ModelProfiles_1.resolveProfile(map, modelId);
         var target = this.translatorEngine || this;
-        target.rtSpecMode = (profile.specMode === "off") ? "off" : (profile.draftId ? String(profile.draftId) : "auto");
+        target.rtSpecMode = (profile.specMode === "off") ? "off"
+            : (profile.specTypeOverride ? String(profile.specTypeOverride)
+                : (profile.draftId ? String(profile.draftId) : "auto"));
         target.rtMmprojMode = (profile.mmprojMode === "off") ? "off" : (profile.mmprojId ? String(profile.mmprojId) : "auto");
         for (var f = 0; f < _PANEL_PROFILE_FIELDS.length; f++) {
             var fieldName = _PANEL_PROFILE_FIELDS[f];
@@ -4904,12 +5078,17 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "gpuLayers", key: "rtProfile_gpuLayers", type: "text", title: "GPU layers", desc: "Layers to keep in VRAM: auto, a count, or all (every layer plus the output weights). Clearing the field falls back to auto.", placeholder: "auto", value: fieldValue(profile.gpuLayers) },
             { field: "cpuMoe", key: "rtProfile_cpuMoe", type: "checkbox", title: "All MoE experts on CPU", desc: "Keep every MoE expert weight in system RAM for this model. Unchecked, the automatic placement decides per start: everything in VRAM when the model fits the card, otherwise all experts in RAM with every layer on the GPU and the MoE GPU cache mirroring the hot ones.", value: profile.cpuMoe === true },
             { field: "cpuMoeLayers", key: "rtProfile_cpuMoeLayers", type: "number", title: "MoE layers on CPU", desc: "Keep the first N layers' experts in system RAM. Empty leaves the split to the automatic placement, which keeps either all experts on the CPU or none.", value: fieldValue(profile.cpuMoeLayers) },
+            { field: "nCpuFfn", key: "rtProfile_nCpuFfn", type: "number", title: "Dense FFN layers on CPU", desc: "Keep the dense feed-forward weights of the first N layers in system RAM (llama.cpp -ncffn). The dense-model counterpart of \"MoE layers on CPU\": on a dense model too big for the card, raise this until the rest fits in VRAM. Empty keeps everything on the GPU as far as it fits.", value: fieldValue(profile.nCpuFfn) },
             { field: "moeCacheMib", key: "rtProfile_moeCacheMib", type: "number", title: "MoE GPU cache (MiB)", desc: "A cache in VRAM for the MoE expert weights that are kept in system RAM (llama.cpp --moe-cache-mib). Experts that fire often are mirrored onto the GPU instead of being re-read from RAM for every token, which can win back much of the speed the CPU placement costs. It only does anything while experts are on the CPU (MoE layers on CPU, or all MoE experts on CPU) and is ignored otherwise. Empty leaves the size to the automatic placement, which reserves at least the card's \"MoE cache minimum\" and expands it to the room left whenever it keeps experts in RAM; a number you enter overrides that size (trimmed to what fits). With several GPUs the cache is split between them like the layers (Tensor split).", value: fieldValue(profile.moeCacheMib) },
             { field: "loadMode", key: "rtProfile_loadMode", type: "select", title: "Load mode", desc: "How this model file is read from disk. auto switches to none whenever part of the model's weights is read from system RAM - experts kept on the CPU, or any partially offloaded load, dense or MoE.", options: selectOptionsFrom(this.optionRuntimeLoadMode), value: fieldValue(profile.loadMode) },
+            { field: "swaFull", key: "rtProfile_swaFull", type: "checkbox", title: "Full-size SWA cache", desc: "Use a full-size attention cache for the sliding-window layers instead of the sliding window (llama.cpp --swa-full). Models with sliding-window attention (SWA) normally keep only a small window per layer, which is what makes huge context sizes affordable; the full cache restores every token for those layers at a large memory cost, which can help quality on very long contexts. Only read by models with sliding-window attention; ignored by everything else.", value: profile.swaFull === true },
             { field: "splitMode", key: "rtProfile_splitMode", type: "select", title: "Split mode", desc: "How this model is split across several GPUs.", options: selectOptionsFrom(this.optionRuntimeSplitMode), value: fieldValue(profile.splitMode) },
             { field: "tensorSplit", key: "rtProfile_tensorSplit", type: "text", title: "Tensor split", desc: "Comma-separated proportions between GPUs, e.g. 0.7,0.3.", value: fieldValue(profile.tensorSplit) },
             { field: "mainGpu", key: "rtProfile_mainGpu", type: "number", title: "Main GPU index", desc: "Index of the main device. Empty uses the first GPU.", value: fieldValue(profile.mainGpu) },
             { field: "overrideTensor", key: "rtProfile_overrideTensor", type: "text", title: "Tensor overrides", desc: "Advanced llama.cpp --override-tensor patterns, e.g. exps=CPU.", value: fieldValue(profile.overrideTensor) },
+            { field: "extraShards", key: "rtProfile_extraShards", type: "text", title: "Extra shards", desc: "Advanced. GGUF shard files to load beside this model (llama.cpp --shard), comma-separated; the paths may live anywhere, including on other drives. This is how a model's cold per-layer-embeddings tensor - the Qwen4 engram - is served from a slow SSD without renaming anything in the models folder: point this at the unsloth-supplied engram shard. A file that does not exist is refused when this model starts.", value: fieldValue(profile.extraShards) },
+            { field: "lora", key: "rtProfile_lora", type: "text", title: "LoRA adapters", desc: "Advanced. LoRA adapter files applied on top of this model at load, comma-separated. Give a scale per adapter as path:scale (e.g. D:\\lora\\speed.gguf:0.8); adapters without a scale load at full strength (llama.cpp --lora and --lora-scaled). A file that does not exist is refused when this model starts.", value: fieldValue(profile.lora) },
+            { field: "overrideKv", key: "rtProfile_overrideKv", type: "text", title: "Metadata overrides", desc: "Advanced llama.cpp --override-kv entries, comma-separated as key=TYPE:VALUE with a TYPE of int, float, bool or str - for example rope.scaling=float:1.5 or llama.context_length=int:65536. These change the model's own metadata before loading and are the free-form way to reach the rope/YaRN knobs. An entry that is not key=TYPE:VALUE is refused when this model starts; a key set here wins over the \"Experts used per token\" override above.", value: fieldValue(profile.overrideKv) },
             { field: "expertCount", key: "rtProfile_expertCount", type: "number", title: "Experts used per token", desc: "MoE experts activated per token; lower is faster for large MoE models.", value: fieldValue(profile.expertCount) },
             { field: "draftMax", key: "rtProfile_draftMax", type: "number", title: "Max draft tokens", desc: "Tokens the draft model proposes per speculative step.", value: fieldValue(profile.draftMax) },
             { field: "draftMin", key: "rtProfile_draftMin", type: "number", title: "Min draft tokens", desc: "Minimum draft tokens proposed per step.", value: fieldValue(profile.draftMin) },
@@ -4923,7 +5102,24 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             // Advanced speculation knobs, kept at the end of the list next to the draft token
             // counts they belong with.
             { field: "specDraftPMin", key: "rtProfile_specDraftPMin", type: "number", title: "Draft probability threshold", desc: "Advanced. Drafts below this probability are dropped (llama.cpp --spec-draft-p-min). 0 disables the check and is the usual setting.", value: fieldValue(profile.specDraftPMin) },
-            { field: "draftKvType", key: "rtProfile_draftKvType", type: "select", title: "Draft KV cache type", desc: "Advanced. KV cache type for the draft model, applied to both K and V. Empty uses the runtime's default.", options: [{ value: "", title: "Default" }].concat(selectOptionsFrom(this.optionRuntimeKvType)), value: fieldValue(profile.draftKvType) }
+            { field: "draftKvType", key: "rtProfile_draftKvType", type: "select", title: "Draft KV cache type", desc: "Advanced. KV cache type for the draft model, applied to both K and V. Empty uses the runtime's default.", options: [{ value: "", title: "Default" }].concat(selectOptionsFrom(this.optionRuntimeKvType)), value: fieldValue(profile.draftKvType) },
+            // The vision projector's placement and image token caps. Only read by a model that
+            // actually carries a projector (see the Vision projector picker below).
+            { field: "mmprojOffload", key: "rtProfile_mmprojOffload", type: "checkbox", title: "Projector on GPU", desc: "Keep the vision projector on the GPU (the default). Untick to run the projector on the CPU (llama.cpp --no-mmproj-offload) - for a large projector on a card that needs the room for the model itself. Vision requests are slower without the GPU, so untick only when the card cannot fit the projector beside the model.", value: profile.mmprojOffload !== false },
+            { field: "imageMinTokens", key: "rtProfile_imageMinTokens", type: "number", title: "Vision: minimum image tokens", desc: "The smallest number of tokens an image may occupy (llama.cpp --image-min-tokens), for vision models with dynamic resolution. Empty uses the model's own default. Raising it keeps detail from small images that would otherwise be squeezed.", value: fieldValue(profile.imageMinTokens) },
+            { field: "imageMaxTokens", key: "rtProfile_imageMaxTokens", type: "number", title: "Vision: maximum image tokens", desc: "The largest number of tokens an image may occupy (llama.cpp --image-max-tokens), for vision models with dynamic resolution. Empty uses the model's own default. Lowering it caps the memory and time a single screenshot can cost, at the price of detail on dense pages.", value: fieldValue(profile.imageMaxTokens) },
+            // The n-gram speculative-decoding tuners. Only the forced family's own fields are
+            // read (see the Speculative decoding picker): the size/ends fields belong to the
+            // simple, map-k and map-k4v families, the mod-n fields to ngram-mod, and the
+            // lookup caches to ngram-cache. Empty keeps each family's own default.
+            { field: "ngramSizeM", key: "rtProfile_ngramSizeM", type: "number", title: "n-gram size M (draft length)", desc: "Advanced. Length of the draft m-gram for the n-gram speculative families (llama.cpp --spec-ngram-simple-size-m and its map-k / map-k4v variants; llama.cpp's default is 48).", value: fieldValue(profile.ngramSizeM) },
+            { field: "ngramSizeN", key: "rtProfile_ngramSizeN", type: "number", title: "n-gram size N (lookup length)", desc: "Advanced. Length of the lookup n-gram for the n-gram speculative families (llama.cpp --spec-ngram-simple-size-n and variants; llama.cpp's default is 12).", value: fieldValue(profile.ngramSizeN) },
+            { field: "ngramMinHits", key: "rtProfile_ngramMinHits", type: "number", title: "n-gram minimum hits", desc: "Advanced. How many times a lookup n-gram must have been seen before it is trusted to draft (llama.cpp --spec-ngram-simple-min-hits and variants; llama.cpp's default is 1). Higher values draft less but waste fewer proposals.", value: fieldValue(profile.ngramMinHits) },
+            { field: "ngramModMin", key: "rtProfile_ngramModMin", type: "number", title: "n-gram mod: minimum draft tokens", desc: "Advanced, ngram-mod family only. The minimum number of tokens the mod-n speculative loop drafts (llama.cpp --spec-ngram-mod-n-min; llama.cpp's default is 48).", value: fieldValue(profile.ngramModMin) },
+            { field: "ngramModMax", key: "rtProfile_ngramModMax", type: "number", title: "n-gram mod: maximum draft tokens", desc: "Advanced, ngram-mod family only. The maximum number of tokens the mod-n speculative loop drafts (llama.cpp --spec-ngram-mod-n-max; llama.cpp's default is 64).", value: fieldValue(profile.ngramModMax) },
+            { field: "ngramModMatch", key: "rtProfile_ngramModMatch", type: "number", title: "n-gram mod: lookup length", desc: "Advanced, ngram-mod family only. The lookup length for the mod-n speculative loop (llama.cpp --spec-ngram-mod-n-match; llama.cpp's default is 24).", value: fieldValue(profile.ngramModMatch) },
+            { field: "ngramLookupStatic", key: "rtProfile_ngramLookupStatic", type: "text", title: "n-gram lookup cache (static)", desc: "Advanced, ngram-cache family only. A lookup cache file to draft from that generation does not update (llama.cpp --lookup-cache-static) - build one once from representative text and reuse it every start.", value: fieldValue(profile.ngramLookupStatic) },
+            { field: "ngramLookupDynamic", key: "rtProfile_ngramLookupDynamic", type: "text", title: "n-gram lookup cache (dynamic)", desc: "Advanced, ngram-cache family only. A lookup cache file that generation keeps updating (llama.cpp --lookup-cache-dynamic) - it warms up as the runtime serves and carries across starts.", value: fieldValue(profile.ngramLookupDynamic) }
         ];
             // Read a panel control's committed value. jsonform passes the field's own node as
             // the second onChange argument; node.getValue() cannot be read off a detached or
@@ -4963,17 +5159,22 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             add(def.key, fieldNode, { type: dataType, title: def.title, description: description, default: "" }, def.value);
         }
 
-        // Speculative decoding: Auto / Off / an explicit detected candidate. The ambiguity note
-        // is data from the detector, so it is shown verbatim above the two controls.
+        // Speculative decoding: Auto / Off / an n-gram family / an explicit detected candidate.
+        // The ambiguity note is data from the detector, so it is shown verbatim above the two
+        // controls. One value drives three profile keys: the mode word (off/auto), the forced
+        // draft file (when a candidate was picked), and the forced n-gram family (when one of
+        // those was picked) - StartConfig reads all three, in that priority.
         var specNode = {
             type: "select", title: "Speculative decoding",
-            description: "Auto pairs the draft model detected for this model; Off disables speculation; a file forces that draft.",
+            description: "Auto pairs the draft model detected for this model; Off disables speculation; an n-gram family drafts from the context itself without any draft model; a file forces that draft.",
             value: choices.spec.value, options: choices.spec.options,
             onChange: function (evt, node) {
                 var raw = panelControlValue(evt, node, "auto");
                 if (raw === undefined || raw === null || raw === "") raw = "auto";
                 applyProfilePatch(liveModelId(selected),
-                    Object.assign(runtimeProfilePatch("specMode", raw), runtimeProfilePatch("draftId", raw)));
+                    Object.assign(runtimeProfilePatch("specMode", raw),
+                        runtimeProfilePatch("draftId", raw),
+                        runtimeProfilePatch("specTypeOverride", raw)));
             }
         };
         add("rtSpecMode", specNode, { type: "string", title: "Speculative decoding", description: specNode.description, default: "auto" }, "auto");
@@ -13763,7 +13964,10 @@ function applyPanelValuesToProfiles(engine, values, baseline) {
     var patch = {};
     if (typeof input.rtSpecMode !== "undefined" && !untouched("rtSpecMode")) {
         var specRaw = (input.rtSpecMode === null || input.rtSpecMode === "") ? "auto" : input.rtSpecMode;
-        Object.assign(patch, runtimeProfilePatch("specMode", specRaw), runtimeProfilePatch("draftId", specRaw));
+        // One select value drives all three profile keys (mode word, forced draft file,
+        // forced n-gram family) - exactly like the picker's own onChange.
+        Object.assign(patch, runtimeProfilePatch("specMode", specRaw),
+            runtimeProfilePatch("draftId", specRaw), runtimeProfilePatch("specTypeOverride", specRaw));
     }
     if (typeof input.rtMmprojMode !== "undefined" && !untouched("rtMmprojMode")) {
         var mmRaw = (input.rtMmprojMode === null || input.rtMmprojMode === "") ? "auto" : input.rtMmprojMode;
@@ -13788,14 +13992,20 @@ function applyPanelValuesToProfiles(engine, values, baseline) {
     // re-emits them. Display strings mirror the panel's own fieldValue().
     try {
         var renderTarget = engine.translatorEngine || engine;
+        // Derived from the MERGED profile, not the patch alone: the select's displayed value
+        // needs all three of its keys (mode, forced draft, forced n-gram family), and only the
+        // ones actually changed are in the patch.
+        var merged = ModelProfiles_1.resolveProfile(next, modelId);
         if (typeof input.rtSpecMode !== "undefined") {
-            renderTarget.rtSpecMode = (patch.specMode === "off") ? "off" : (patch.draftId ? String(patch.draftId) : "auto");
+            renderTarget.rtSpecMode = (merged.specMode === "off") ? "off"
+                : (merged.specTypeOverride ? String(merged.specTypeOverride)
+                    : (merged.draftId ? String(merged.draftId) : "auto"));
         }
         if (typeof input.rtMmprojMode !== "undefined") {
-            renderTarget.rtMmprojMode = (patch.mmprojMode === "off") ? "off" : (patch.mmprojId ? String(patch.mmprojId) : "auto");
+            renderTarget.rtMmprojMode = (merged.mmprojMode === "off") ? "off" : (merged.mmprojId ? String(merged.mmprojId) : "auto");
         }
         for (var patchedField in patch) {
-            renderTarget["rtProfile_" + patchedField] = panelSchemaDefault(patch[patchedField]);
+            renderTarget["rtProfile_" + patchedField] = panelSchemaDefault(merged[patchedField] !== undefined ? merged[patchedField] : patch[patchedField]);
         }
     } catch (e) { /* render defaults are best effort */ }
     return { modelId: modelId, patch: patch };

@@ -63,6 +63,22 @@ const DEFAULT_CONFIG = {
     // 2x faster on a Qwen4-35B-A3B + GTX 1080. The options card can opt out; StartConfig
     // always supplies a real boolean.
     moeSqueezedKv: true,
+    // The MoE-cache miss share the CPU computes from its own experts instead of uploading to
+    // the GPU (--moe-cache-cpu-share). null = the fork's 0 default, no flag sent.
+    moeCacheCpuShare: null,
+    // How far the loader's own fit may lower the context when it makes room (--fit-ctx).
+    // null = llama.cpp's 4096 default, no flag sent.
+    fitCtxMin: null,
+    // The CPU affinity/scheduling knobs (--cpu-mask/-range and their -batch variants,
+    // --cpu-strict, --prio, --poll). null keeps llama.cpp's default, no flag sent; cpuStrict
+    // is the explicit opt-in boolean.
+    cpuMask: null,
+    cpuRange: null,
+    cpuMaskBatch: null,
+    cpuRangeBatch: null,
+    cpuStrict: false,
+    cpuPrio: null,
+    cpuPoll: null,
     slotSavePath: null,
     // Server-level arguments each model's own child receives. flash-attn is on in the shipped
     // settings; prompt caching and idle-slot caching are always requested; cacheReuseChunk is
@@ -550,7 +566,18 @@ class RuntimeManager {
             kvOffload: c.kvOffload,
             // The lazy mode for the cold per-layer embeddings: every child's --lazy-mode.
             lazyMode: c.lazyMode === "on" || c.lazyMode === "off" ? c.lazyMode : "auto",
-            slotSavePath: c.slotSavePath
+            slotSavePath: c.slotSavePath,
+            // The fork's extra server-level knobs. Only real values are folded - a null
+            // reaches ModelArgs and is omitted, which is llama.cpp's own default for each.
+            moeCacheCpuShare: typeof c.moeCacheCpuShare === "number" && c.moeCacheCpuShare > 0 ? c.moeCacheCpuShare : null,
+            fitCtxMin: Number.isInteger(c.fitCtxMin) ? c.fitCtxMin : null,
+            cpuMask: typeof c.cpuMask === "string" && c.cpuMask !== "" ? c.cpuMask : null,
+            cpuRange: typeof c.cpuRange === "string" && c.cpuRange !== "" ? c.cpuRange : null,
+            cpuMaskBatch: typeof c.cpuMaskBatch === "string" && c.cpuMaskBatch !== "" ? c.cpuMaskBatch : null,
+            cpuRangeBatch: typeof c.cpuRangeBatch === "string" && c.cpuRangeBatch !== "" ? c.cpuRangeBatch : null,
+            cpuStrict: c.cpuStrict === true,
+            cpuPrio: Number.isInteger(c.cpuPrio) && c.cpuPrio >= -1 && c.cpuPrio <= 3 ? c.cpuPrio : null,
+            cpuPoll: Number.isInteger(c.cpuPoll) && c.cpuPoll >= 0 && c.cpuPoll <= 100 ? c.cpuPoll : null
         };
     }
 

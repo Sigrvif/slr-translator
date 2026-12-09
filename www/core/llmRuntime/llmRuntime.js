@@ -367,13 +367,12 @@ function entriesSignature() {
 
 function computeModelInfos(dir) {
     var ModelInfo = lib("ModelInfo.js");
-    var names;
-    try { names = fs.readdirSync(dir); } catch (err) { return []; }
+    var files;
+    try { files = ModelInfo.listGgufFiles({ modelsDir: dir, fs: fs }); } catch (err) { return []; }
     var out = [];
-    for (var i = 0; i < names.length; i++) {
-        if (!/\.gguf$/i.test(names[i])) continue;
-        var info = ModelInfo.readModelFile({ filePath: nwPath.join(dir, names[i]), fs: fs });
-        if (info) out.push(info);
+    for (var i = 0; i < files.length; i++) {
+        var info = ModelInfo.readModelFile({ filePath: files[i].path, fs: fs });
+        if (info) { info.id = files[i].id; out.push(info); }
     }
     return out;
 }
@@ -388,10 +387,13 @@ function modelInfosFor(signature) {
 // call on an unchanged folder never re-reads a body. A file the cached scan did not see (added
 // between the signature and this read) falls back to a real read, exactly as before the cache.
 function cachedInfoFor(filePath) {
-    var base = nwPath.basename(filePath);
+    // The cached infos are keyed by the RELATIVE scan id (the folder path for a nested file),
+    // so the lookup must build the same id rather than comparing bare basenames - two folders
+    // may legitimately hold same-named sidecars.
+    var rel = nwPath.relative(modelsDirectory(), filePath).split(nwPath.sep).join("/");
     var infos = modelInfosFor(scanSignature());
     for (var i = 0; i < infos.length; i++) {
-        if (infos[i].id === base) return infos[i];
+        if (infos[i].id === rel) return infos[i];
     }
     return lib("ModelInfo.js").readModelFile({ filePath: filePath, fs: fs });
 }
@@ -1163,6 +1165,20 @@ function startLocalInner(opts) {
         // The squeezed MoE placement opt-out, recorded for the same replay path: a stored
         // false survives as the opt-out, anything else replays as on.
         moeSqueezedKv: cfg.moeSqueezedKv,
+        // Flash attention and the fork's further server-level knobs, recorded like the rest
+        // so an auto-start replay (and the console launcher reading this file) restores them
+        // instead of silently falling back to the shipped defaults. A null share/floor/knob
+        // replays as "no flag", which is the same default on both sides.
+        flashAttn: cfg.managerConfigPatch.flashAttn,
+        moeCacheCpuShare: cfg.managerConfigPatch.moeCacheCpuShare,
+        fitCtxMin: cfg.managerConfigPatch.fitCtxMin,
+        cpuMask: cfg.managerConfigPatch.cpuMask,
+        cpuRange: cfg.managerConfigPatch.cpuRange,
+        cpuMaskBatch: cfg.managerConfigPatch.cpuMaskBatch,
+        cpuRangeBatch: cfg.managerConfigPatch.cpuRangeBatch,
+        cpuStrict: cfg.managerConfigPatch.cpuStrict,
+        cpuPrio: cfg.managerConfigPatch.cpuPrio,
+        cpuPoll: cfg.managerConfigPatch.cpuPoll,
         // The server-level reasoning choice is recorded like every other server-level option, so
         // an auto-start replay (and the console launcher reading the same file) resolves the
         // user's Auto/On instead of StartConfig's "off" fallback. Without this the choice was

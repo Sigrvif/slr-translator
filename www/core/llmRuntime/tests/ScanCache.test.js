@@ -143,3 +143,28 @@ test("clear drops every cached value", () => {
     cache.read("k", "sig", () => { computes++; return computes; });
     assert.strictEqual(computes, 2);
 });
+
+test("the signature walks subfolders with relative-path tokens", () => {
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "slr-sig-"));
+    fs.mkdirSync(path.join(dir, "Qwen4"));
+    fs.writeFileSync(path.join(dir, "top.gguf"), "x");
+    fs.writeFileSync(path.join(dir, "Qwen4", "model.gguf"), "x");
+    const sig = ScanCache.directorySignature({ dir: dir, fs: fs });
+    assert.ok(sig.indexOf("top.gguf:") !== -1);
+    assert.ok(sig.indexOf("Qwen4/model.gguf:") !== -1, "the nested file signs with its relative path");
+    // Renaming a subfolder (same file mtime/size) must move the signature.
+    const before = sig;
+    fs.renameSync(path.join(dir, "Qwen4"), path.join(dir, "Qwen4b"));
+    assert.notStrictEqual(ScanCache.directorySignature({ dir: dir, fs: fs }), before);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("an unreadable root directory still bypasses the cache", () => {
+    const sig = ScanCache.directorySignature({
+        dir: "/whatever",
+        fs: { readdirSync: () => { throw new Error("boom"); }, statSync: () => { throw new Error("boom"); } }
+    });
+    assert.strictEqual(sig, null);
+});

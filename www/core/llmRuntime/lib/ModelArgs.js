@@ -17,6 +17,16 @@ function buildModelArgs(entry, globals) {
     const args = [];
     push(args, "-m", model.modelPath);
     push(args, "--alias", model.id);
+    // Extra GGUF shards loaded beside the model file (llama.cpp --shard; --ple is its alias).
+    // This is how a cold per-layer-embeddings tensor - the Qwen4 engram - is served from any
+    // drive without renaming files in the models folder. StartConfig validated the paths
+    // (strictly for the served model), so a comma-separated list is passed through verbatim.
+    push(args, "--shard", model.extraShards);
+    // LoRA adapters applied on top of the base model at load. StartConfig split the stored
+    // list by form: plain paths ride --lora, "path:scale" pairs ride --lora-scaled, each
+    // flag present only when its list is non-empty.
+    push(args, "--lora", model.loraPlain);
+    push(args, "--lora-scaled", model.loraScaledList);
     push(args, "--host", g.host || "127.0.0.1");
     push(args, "--port", g.port);
     // The device the backend selection resolved (e.g. "Vulkan0"). Omitted when none was
@@ -25,6 +35,10 @@ function buildModelArgs(entry, globals) {
     // The margin fit leaves free on the device. Only meaningful on the GPU path; on the CPU
     // path the flag does nothing, so it is omitted exactly as --device is.
     if (g.device) push(args, "--fit-target", model.fitTarget);
+    // How far the loader's own fit may lower the context when it makes room (llama.cpp's
+    // --fit-ctx; it bites where the fit adjusts sizes, e.g. a MoE cache sized from free VRAM).
+    // Omitted when unset, keeping llama.cpp's 4096 default.
+    push(args, "--fit-ctx", g.fitCtxMin);
     args.push("--jinja", "--offline", "--metrics", "--no-webui");
     // The server-level reasoning default (--reasoning off/auto/on). A default, not a lock: a
     // request that carries chat_template_kwargs.enable_thinking true still thinks even with
@@ -65,33 +79,68 @@ function buildModelArgs(entry, globals) {
     push(args, "--lazy-mode", g.lazyMode);
     push(args, "--chat-template-file", model.chatTemplatePath);
     push(args, "--mmproj", model.mmprojPath);
-    push(args, "--model-draft", model.draftPath);
-    // One draft KV type covers both sides: the draft's cache is small, and a single choice keeps the
-    // control honest about how little it is worth.
-    push(args, "--spec-draft-type-k", model.draftKvType);
-    push(args, "--spec-draft-type-v", model.draftKvType);
-    push(args, "--spec-type", model.specType);
+    // The vision projector's own placement: it follows --device by default, and the fork's
+    // --no-mmproj-offload keeps a large projector off a card that needs the room. Emitted only
+    // for a model that actually carries a projector, and only for the explicit opt-out -
+    // "on" is the flag's own default and needs no argument.
+    if (model.mmprojPath && model.mmprojOffload === false) args.push("--no-mmproj-offload");
+    // Per-image token caps for dynamic-resolution vision models. Only a real positive size is
+    // sent; anything else reads the model's own default.
+    if (Number.isInteger(model.imageMinTokens) && model.imageMinTokens > 0) push(args, "--image-min-tokens", model.imageMinTokens);
+    if (Number.isInteger(model.imageMaxTokens) && model.imageMaxTokens > 0) push(args, "--image-max-tokens", model.imageMaxTokens);
+    // The speculative-decoding type. Detection stamps a draft-... type (a paired draft file, or
+    // an embedded MTP head); a profile can force one of the fork's n-gram families instead,
+    // which draft from the context itself and need no draft file - every draft argument below
+    // is then absent, and the family's own tuners are emitted in its place.
+    const ngramFamily = typeof model.specType === "string" && model.specType.indexOf("ngram-") === 0
+        ? model.specType : null;
     push(args, "--spec-draft-n-max", model.specDraftNMax);
     push(args, "--spec-draft-n-min", model.specDraftNMin);
-    if (typeof model.specDraftPMin === "number") push(args, "--spec-draft-p-min", model.specDraftPMin);
-    // Draft-model offload. A draft is a second model inside this child, so its placement needs
-    // its own flags; the app emitted none before, leaving it entirely to llama.cpp's default.
-    // Gated on the pairing, exactly as the draft's other spec args are: without a draft the
-    // engine rejects them. The broad MoE switch drops the finer layer count, mirroring
-    // --cpu-moe/--n-cpu-moe (Offload.resolveMoEExclusivity resolves the tuned entry the same way).
-    if (model.draftPath) {
-        push(args, "--spec-draft-ngl", model.draftGpuLayers);
-        if (model.draftCpuMoe === true) {
-            args.push("--spec-draft-cpu-moe");
-        } else {
-            push(args, "--spec-draft-n-cpu-moe", model.draftCpuMoeLayers);
+    if (ngramFamily) {
+        push(args, "--spec-type", model.specType);
+        if (ngramFamily === "ngram-simple" || ngramFamily === "ngram-map-k" || ngramFamily === "ngram-map-k4v") {
+            // The flags drop the "ngram-" prefix: --spec-ngram-simple-size-m, not
+            // --spec-ngram-ngram-simple-size-m.
+            const fam = ngramFamily.slice("ngram-".length);
+            push(args, "--spec-ngram-" + fam + "-size-m", model.ngramSizeM);
+            push(args, "--spec-ngram-" + fam + "-size-n", model.ngramSizeN);
+            push(args, "--spec-ngram-" + fam + "-min-hits", model.ngramMinHits);
+        } else if (ngramFamily === "ngram-mod") {
+            push(args, "--spec-ngram-mod-n-min", model.ngramModMin);
+            push(args, "--spec-ngram-mod-n-max", model.ngramModMax);
+            push(args, "--spec-ngram-mod-n-match", model.ngramModMatch);
+        } else if (ngramFamily === "ngram-cache") {
+            push(args, "--lookup-cache-static", model.ngramLookupStatic);
+            push(args, "--lookup-cache-dynamic", model.ngramLookupDynamic);
         }
-        // The draft context's own physical batch. Upstream's default (flag value 0) mirrors the
-        // target's --ubatch-size; a smaller value trims the draft's VRAM footprint when it
-        // competes with the target for a full card. Like the MoE cache, only a positive size is
-        // ever sent - 0 is the upstream default, not a value worth an argument.
-        if (Number.isInteger(model.draftUbatchSize) && model.draftUbatchSize > 0) {
-            push(args, "--spec-draft-n-ubatch", model.draftUbatchSize);
+        if (typeof model.specDraftPMin === "number") push(args, "--spec-draft-p-min", model.specDraftPMin);
+    } else {
+        push(args, "--model-draft", model.draftPath);
+        // One draft KV type covers both sides: the draft's cache is small, and a single choice keeps the
+        // control honest about how little it is worth.
+        push(args, "--spec-draft-type-k", model.draftKvType);
+        push(args, "--spec-draft-type-v", model.draftKvType);
+        push(args, "--spec-type", model.specType);
+        if (typeof model.specDraftPMin === "number") push(args, "--spec-draft-p-min", model.specDraftPMin);
+        // Draft-model offload. A draft is a second model inside this child, so its placement needs
+        // its own flags; the app emitted none before, leaving it entirely to llama.cpp's default.
+        // Gated on the pairing, exactly as the draft's other spec args are: without a draft the
+        // engine rejects them. The broad MoE switch drops the finer layer count, mirroring
+        // --cpu-moe/--n-cpu-moe (Offload.resolveMoEExclusivity resolves the tuned entry the same way).
+        if (model.draftPath) {
+            push(args, "--spec-draft-ngl", model.draftGpuLayers);
+            if (model.draftCpuMoe === true) {
+                args.push("--spec-draft-cpu-moe");
+            } else {
+                push(args, "--spec-draft-n-cpu-moe", model.draftCpuMoeLayers);
+            }
+            // The draft context's own physical batch. Upstream's default (flag value 0) mirrors the
+            // target's --ubatch-size; a smaller value trims the draft's VRAM footprint when it
+            // competes with the target for a full card. Like the MoE cache, only a positive size is
+            // ever sent - 0 is the upstream default, not a value worth an argument.
+            if (Number.isInteger(model.draftUbatchSize) && model.draftUbatchSize > 0) {
+                push(args, "--spec-draft-n-ubatch", model.draftUbatchSize);
+            }
         }
     }
     if (model.cpuMoe === true) args.push("--cpu-moe");
@@ -105,6 +154,20 @@ function buildModelArgs(entry, globals) {
     if (model.expertCount > 0 && Number.isInteger(model.moeCacheMib) && model.moeCacheMib > 0) {
         push(args, "--moe-cache-mib", model.moeCacheMib);
     }
+    // The share of MoE-cache misses the CPU computes from its own experts instead of uploading
+    // them to the GPU once the cache is full (llama.cpp --moe-cache-cpu-share, 0 to 1). The
+    // fork's default is 0, so only a real share is sent.
+    if (typeof g.moeCacheCpuShare === "number" && isFinite(g.moeCacheCpuShare) && g.moeCacheCpuShare > 0) {
+        push(args, "--moe-cache-cpu-share", g.moeCacheCpuShare);
+    }
+    // The dense-model counterpart of --n-cpu-moe: the dense FFN weights of the first N layers
+    // stay in system RAM. Only a real count is sent; llama.cpp's default is none.
+    if (Number.isInteger(model.nCpuFfn) && model.nCpuFfn > 0) {
+        push(args, "-ncffn", model.nCpuFfn);
+    }
+    // Full-size SWA cache instead of the sliding window (a memory-for-context/quality trade
+    // that only models with sliding-window attention read).
+    if (model.swaFull === true) args.push("--swa-full");
     push(args, "--split-mode", model.splitMode);
     push(args, "--tensor-split", model.tensorSplit);
     push(args, "--main-gpu", model.mainGpu);
@@ -116,6 +179,17 @@ function buildModelArgs(entry, globals) {
     }
     push(args, "--threads", g.threads);
     if (g.threadsBatch && g.threadsBatch !== g.threads) push(args, "--threads-batch", g.threadsBatch);
+    // The fork's CPU affinity and scheduling knobs (server-level): where the generation and
+    // batch threads may run, whether placement is strict, and the thread priority and polling
+    // level. Each is omitted when unset, keeping llama.cpp's own defaults; the batch mask and
+    // range default to the generation ones inside llama.cpp when not given here.
+    push(args, "--cpu-mask", g.cpuMask);
+    push(args, "--cpu-range", g.cpuRange);
+    push(args, "--cpu-mask-batch", g.cpuMaskBatch);
+    push(args, "--cpu-range-batch", g.cpuRangeBatch);
+    if (g.cpuStrict === true) args.push("--cpu-strict", "1");
+    if (Number.isInteger(g.cpuPrio) && g.cpuPrio >= -1 && g.cpuPrio <= 3) push(args, "--prio", g.cpuPrio);
+    if (Number.isInteger(g.cpuPoll) && g.cpuPoll >= 0 && g.cpuPoll <= 100) push(args, "--poll", g.cpuPoll);
     // Requests this model handles at once (llama.cpp --parallel). It is a per-model setting that
     // travels on the entry; only a positive integer is emitted. Anything else (empty, 0, negative,
     // non-numeric) leaves llama.cpp's own default.

@@ -23,17 +23,19 @@ function describeSpec(entry) {
         return "Speculative decoding: none (no draft model detected for this model)";
     }
     if (entry.specType && !entry.draftPath) {
-        // The embedded head runs with the same bounds the token fields set (the registry
-        // defaults them like a detected draft), so report them exactly as the draft branch
-        // does - without the numbers a user tuning them cannot tell they took effect.
+        // A forced n-gram family drafts from the context itself - there is no head to name.
+        // The embedded head (and the n-gram families alike) run with the same bounds the token
+        // fields set (the registry defaults them like a detected draft), so the numbers are
+        // reported in both branches - without them a user tuning them cannot tell they took
+        // effect.
+        const isNgram = typeof entry.specType === "string" && entry.specType.indexOf("ngram-") === 0;
         const nMinEmb = (entry.specDraftNMin === undefined || entry.specDraftNMin === null)
             ? 0
             : entry.specDraftNMin;
-        return Number.isInteger(entry.specDraftNMax)
-            ? "Speculative decoding: " + entry.specType +
-                " (head built into the model, n-max " + entry.specDraftNMax +
-                ", n-min " + nMinEmb + ")"
-            : "Speculative decoding: " + entry.specType + " (head built into the model)";
+        const bounds = Number.isInteger(entry.specDraftNMax)
+            ? ", n-max " + entry.specDraftNMax + ", n-min " + nMinEmb : "";
+        return "Speculative decoding: " + entry.specType +
+            (isNgram ? bounds : " (head built into the model" + bounds + ")");
     }
     const nMin = (entry.specDraftNMin === undefined || entry.specDraftNMin === null)
         ? 0

@@ -674,3 +674,37 @@ test("buildModelEntries carries the cold per-layer embedding facts the lazy mode
     assert.strictEqual(plain.find((e) => e.id === "Engram.gguf").coldBytes, null);
     assert.strictEqual(plain.find((e) => e.id === "Engram.gguf").coldLazyBytes, null);
 });
+
+// --- Subfolder scanning ------------------------------------------------------------------
+
+test("buildModelEntries scans subfolders and keys entries by the relative path", () => {
+    // The fake fs returns plain string names from readdirSync, so the walker needs a nested
+    // shape: a real (tmp) directory keeps this honest without a dirent-shaped fake.
+    const real = require("node:fs");
+    const os = require("node:os");
+    const nodePath = require("node:path");
+    const dir = real.mkdtempSync(nodePath.join(os.tmpdir(), "slr-nested-"));
+    real.mkdirSync(nodePath.join(dir, "Qwen4"));
+    real.writeFileSync(nodePath.join(dir, "Qwen4", "model.gguf"), "x");
+    real.writeFileSync(nodePath.join(dir, "Qwen4", "mmproj-model-f16.gguf"), "x");
+    real.writeFileSync(nodePath.join(dir, "top.gguf"), "x");
+    const entries = ModelRegistry.buildModelEntries({
+        modelsDir: dir, registryPath: nodePath.join(dir, "drafts.json"), fs: real,
+        readInfo: function (filePath) {
+            const id = nodePath.relative(dir, filePath).split(nodePath.sep).join("/");
+            if (id === "Qwen4/mmproj-model-f16.gguf") {
+                return Object.assign(stubReadInfo(filePath), {
+                    id: id, kind: "projector", arch: "clip", name: "mmproj", basename: null
+                });
+            }
+            return Object.assign(stubReadInfo(filePath), { id: id, name: id });
+        }
+    });
+    assert.deepStrictEqual(entries.map(function (e) { return e.id; }),
+        ["Qwen4/model.gguf", "top.gguf"], "the projector is never a selectable entry");
+    // The nested model's server arguments carry its real absolute path and its relative id.
+    assert.strictEqual(entries[0].modelPath, nodePath.join(dir, "Qwen4", "model.gguf"));
+    assert.strictEqual(entries[0].hasVision, false,
+        "the same-folder projector pairs through the folder bonus");
+    real.rmSync(dir, { recursive: true, force: true });
+});

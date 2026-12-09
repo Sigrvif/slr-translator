@@ -5,6 +5,7 @@
 // at blockCount-2, which selects the correct target even when several models share an embedding
 // size. An MTP head has no such anchor, so it is scored by name and reported ambiguous on a tie.
 "use strict";
+const nodePath = require("path");
 
 function tokens(text) {
     return String(text || "").toLowerCase().split(/[^a-z0-9]+/).filter(function (part) { return part.length > 1; });
@@ -29,10 +30,25 @@ function pairNameScore(a, b) {
     return nameScore(a.name, b.name) + nameScore(a.id, b.id);
 }
 
+// Folder locality: two sidecar files shipped in the same folder as their model belong together
+// far more often than their names can say - a vision head with a fully generic file name has no
+// token evidence at all, and one model per subfolder is exactly how users keep identically-named
+// heads apart (the model folder is scanned recursively for that reason). The bonus is smaller
+// than the exact-anchor tier gap, so content still beats location: a cross-folder draft with the
+// exact layer anchor outranks a same-folder draft whose anchor merely fits. Both files carry
+// absolute paths from the scan; test stubs without them simply get no bonus.
+function sameFolder(a, b) {
+    if (!a || !b || !a.path || !b.path) return false;
+    try { return nodePath.dirname(a.path) === nodePath.dirname(b.path); } catch (err) { return false; }
+}
+
+const FOLDER_BONUS = 300;
+
 function scoreDraftTarget(draft, target) {
     if (!draft || !target || draft.kind !== "draft" || target.kind !== "model") return null;
     if (!draft.embeddingLength || !target.embeddingLength) return null;
     if (draft.embeddingLength !== target.embeddingLength) return null;
+    const local = sameFolder(draft, target) ? FOLDER_BONUS : 0;
     const layers = draft.targetLayers;
     if (Array.isArray(layers) && layers.length && target.blockCount) {
         for (let i = 1; i < layers.length; i++) if (layers[i] <= layers[i - 1]) return null;
@@ -45,9 +61,9 @@ function scoreDraftTarget(draft, target) {
         const bound = target.loopDepth > target.blockCount ? target.loopDepth : target.blockCount - 1;
         if (layers[0] < 0 || layers[layers.length - 1] > bound) return null;
         const exact = layers[0] === 2 && layers[layers.length - 1] === target.blockCount - 2;
-        return (exact ? 900 : 500) + nameScore(draft.name, target.name);
+        return (exact ? 900 : 500) + nameScore(draft.name, target.name) + local;
     }
-    return 100 + nameScore(draft.name, target.name);
+    return 100 + nameScore(draft.name, target.name) + local;
 }
 
 function scoreMtpTarget(head, target, options) {
@@ -68,22 +84,25 @@ function scoreMtpTarget(head, target, options) {
     } else if (head.arch !== target.arch || !head.embeddingLength || head.embeddingLength !== target.embeddingLength) {
         return null;
     }
-    return 100 + pairNameScore(head, target);
+    return 100 + pairNameScore(head, target) + (sameFolder(head, target) ? FOLDER_BONUS : 0);
 }
 
 function scoreProjectorTarget(projector, target, modelCount) {
     if (!projector || !target || projector.kind !== "projector" || target.kind !== "model") return null;
-    if (projector.basename && target.basename && projector.basename === target.basename) return 900;
-    if (modelCount === 1) return 500;
+    const local = sameFolder(projector, target) ? FOLDER_BONUS : 0;
+    if (projector.basename && target.basename && projector.basename === target.basename) return 900 + local;
+    if (modelCount === 1) return 500 + local;
     // Most quantized projectors declare no general.basename at all (the gemma-4 vision head
     // ships without one), and the flat score below used to tie every model in the folder, so
     // the projector landed on an arbitrary one and every other model showed "none detected".
     // The file names carry the release tokens, so a projector shipped next to its model
-    // outranks the rest - and a projector sharing no release token with a model has no
-    // evidence at all and must not claim it (a gemma vision head has no business on a qwen
-    // model however few models the folder holds).
+    // outranks the rest. And when a projector shares no release token with any model, folder
+    // locality is the one evidence left - the generic-named head sitting in the model's own
+    // folder is exactly what shipped with it. Cross-folder it stays null: a head that shares
+    // neither tokens nor a folder with a model has no business claiming it (a gemma vision
+    // head has no business on a qwen model however few models the folder holds).
     const shared = pairNameScore(projector, target);
-    return shared > 0 ? 100 + shared : null;
+    return shared > 0 ? 100 + shared + local : (local ? 100 + local : null);
 }
 
 // Assign one side (draft or projector) per target. Each side claims only its own

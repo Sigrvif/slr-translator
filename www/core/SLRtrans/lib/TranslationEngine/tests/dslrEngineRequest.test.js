@@ -893,7 +893,9 @@ test("runtimeChoiceOptions offers Auto / Off / explicit FILE candidates and labe
     assert.match(choices.spec.options[0].title, /draft-dflash/);
     assert.match(choices.spec.options[0].title, /target-dflash\.gguf/);
     // The explicit values are the FILE ids from candidateDraftsFor, never the detector's target ids.
-    assert.deepStrictEqual(choices.spec.options.map((o) => o.value), ["auto", "off", "target-dflash.gguf", "other-draft.gguf"]);
+    assert.deepStrictEqual(choices.spec.options.map((o) => o.value),
+        ["auto", "off", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache",
+         "target-dflash.gguf", "other-draft.gguf"]);
     assert.ok(choices.spec.options.every((o) => o.value !== "target-model.gguf" && o.value !== "other-target.gguf"),
         "detection candidates are target ids and must not be offered as explicit drafts");
     assert.strictEqual(choices.spec.ambiguous, false);
@@ -910,7 +912,8 @@ test("runtimeChoiceOptions ignores detection candidate target ids even without e
         detection: { draft: { id: "draft.gguf", specType: "draft-dflash", candidates: ["a-model.gguf", "b-model.gguf"], ambiguous: true } },
         profile: {}
     });
-    assert.deepStrictEqual(choices.spec.options.map((o) => o.value), ["auto", "off"]);
+    assert.deepStrictEqual(choices.spec.options.map((o) => o.value),
+        ["auto", "off", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache"]);
 });
 
 test("runtimeChoiceOptions reflects Off and a forced draft/projector id", () => {
@@ -1726,7 +1729,7 @@ test("applyPanelValuesToProfiles commits the panel's live form values to the sel
         unrelatedKey: "must be ignored"
     });
     assert.deepStrictEqual(result.patch, {
-        specMode: "auto", draftId: "forced-draft.gguf",
+        specMode: "auto", draftId: "forced-draft.gguf", specTypeOverride: null,
         contextLength: 8192, gpuLayers: 12,
         moeCacheMib: 2048, draftUbatchSize: 256
     });
@@ -1762,7 +1765,7 @@ test("applyPanelValuesToProfiles maps Auto/Off and ignores an empty or model-les
     };
     // Picking Off clears the forced draft id, exactly like the select's own handler.
     const off = applyPanelValuesToProfiles(engine, { rtSpecMode: "off" });
-    assert.deepStrictEqual(off.patch, { specMode: "off", draftId: null });
+    assert.deepStrictEqual(off.patch, { specMode: "off", draftId: null, specTypeOverride: null });
     assert.strictEqual(writes, 1);
     assert.strictEqual(engine.rtSpecMode, "off");
     // A flush with no panel keys writes nothing.
@@ -2040,4 +2043,108 @@ test("the stale-model fallback is wired into the picker enum sync and the per-mo
         "the panel must fall back the same way");
     assert.match(src, /if \(self\.optionRuntimeModel\) self\.optionRuntimeModel\.setValue\(selected\);/,
         "the panel must persist the corrected id");
+});
+
+// --- The fork's further options: card knobs, panel fields, the spec select's n-gram values ---
+
+test("the fork's card options are declared, read on start and sent in the payload", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    const declared = [
+        ["runtimeFlashAttn", /default:\s*'on'[\s\S]*?formType:\s*'select'[\s\S]*?schemaOptions:\s*\{ enum: \['on', 'off', 'auto'\] \}/],
+        ["runtimeMoeCacheCpuShare", /default:\s*''/],
+        ["runtimeFitCtxMin", /default:\s*''/],
+        ["runtimeCpuMask", /default:\s*''/],
+        ["runtimeCpuRange", /default:\s*''/],
+        ["runtimeCpuMaskBatch", /default:\s*''/],
+        ["runtimeCpuRangeBatch", /default:\s*''/],
+        ["runtimeCpuStrict", /default:\s*false[\s\S]*?formType:\s*'checkbox'/],
+        ["runtimeCpuPrio", /default:\s*''/],
+        ["runtimeCpuPoll", /default:\s*''/]
+    ];
+    for (const [id, shape] of declared) {
+        // A window past the whole declaration block: formType/schemaOptions follow the
+        // category line, so the slice must not stop there.
+        const at = src.indexOf("id: '" + id + "',");
+        assert.ok(at !== -1, id + " must be a declared option");
+        assert.ok(shape.test(src.slice(at, at + 2500)), id + " must match its expected declaration shape");
+    }
+    for (const [option, variable] of [
+        ["optionRuntimeFlashAttn", "flashAttn"], ["optionRuntimeMoeCacheCpuShare", "moeCacheCpuShare"],
+        ["optionRuntimeFitCtxMin", "fitCtxMin"], ["optionRuntimeCpuMask", "cpuMask"],
+        ["optionRuntimeCpuRange", "cpuRange"], ["optionRuntimeCpuMaskBatch", "cpuMaskBatch"],
+        ["optionRuntimeCpuRangeBatch", "cpuRangeBatch"], ["optionRuntimeCpuStrict", "cpuStrict"],
+        ["optionRuntimeCpuPrio", "cpuPrio"], ["optionRuntimeCpuPoll", "cpuPoll"]
+    ]) {
+        assert.ok(src.indexOf("readOption(wrapper, '" + option + "'") !== -1,
+            option + " must be read in the start handler");
+        assert.ok(src.indexOf(variable + ": " + variable) !== -1,
+            variable + " must be part of the startLocal payload");
+    }
+});
+
+test("the new card options sit in the Bundled Local Runtime general sub-group", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLRTranslationEngineWrapper.js"), "utf8");
+    for (const id of ["runtimeFlashAttn", "runtimeMoeCacheCpuShare", "runtimeFitCtxMin", "runtimeCpuMask",
+        "runtimeCpuRange", "runtimeCpuMaskBatch", "runtimeCpuRangeBatch", "runtimeCpuStrict",
+        "runtimeCpuPrio", "runtimeCpuPoll"]) {
+        assert.ok(src.indexOf("id === '" + id + "'") !== -1, id + " must be sectioned into the runtime card");
+    }
+});
+
+test("the per-model panel carries the fork's fields and coerces them correctly", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    for (const field of ["nCpuFfn", "swaFull", "extraShards", "lora", "overrideKv",
+        "mmprojOffload", "imageMinTokens", "imageMaxTokens",
+        "ngramSizeM", "ngramSizeN", "ngramMinHits", "ngramModMin", "ngramModMax", "ngramModMatch",
+        "ngramLookupStatic", "ngramLookupDynamic"]) {
+        assert.ok(src.indexOf('field: "' + field + '"') !== -1,
+            "the panel must declare " + field);
+        assert.ok(src.indexOf('"' + field + '"') !== -1 && src.indexOf("_PANEL_PROFILE_FIELDS") !== -1);
+    }
+    // The field classes: booleans, positive integers with "" cleared, and the string fields.
+    assert.match(src, /var _BOOLEAN_PROFILE_FIELDS = \{ cpuMoe: true, draftCpuMoe: true, swaFull: true, mmprojOffload: true \}/);
+    assert.match(src, /nCpuFfn: true, imageMinTokens: true, imageMaxTokens: true,/);
+    assert.match(src, /extraShards: true, lora: true, overrideKv: true,/);
+    // The coercion itself: a boolean reaches the profile as a real boolean, a cleared integer
+    // stores "", and a stored 0/negative normalises back to "".
+    const engineModule = require("../DSLREngine.js");
+    assert.strictEqual(engineModule.runtimeProfilePatch("swaFull", true).swaFull, true);
+    assert.strictEqual(engineModule.runtimeProfilePatch("mmprojOffload", false).mmprojOffload, false);
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("nCpuFfn", "6"), { nCpuFfn: 6 });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("nCpuFfn", ""), { nCpuFfn: "" });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("nCpuFfn", "0"), { nCpuFfn: "" });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("extraShards", " /x/a.gguf "), { extraShards: "/x/a.gguf" });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("extraShards", ""), { extraShards: null });
+});
+
+test("runtimeProfilePatch maps the spec select's n-gram values and clears them otherwise", () => {
+    const engineModule = require("../DSLREngine.js");
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("specTypeOverride", "ngram-simple"),
+        { specTypeOverride: "ngram-simple" });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("specTypeOverride", "ngram-cache"),
+        { specTypeOverride: "ngram-cache" });
+    // The mode words and draft file ids are not spec types: the key clears, so exactly one of
+    // draftId / specTypeOverride is ever set.
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("specTypeOverride", "auto"), { specTypeOverride: null });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("specTypeOverride", "off"), { specTypeOverride: null });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("specTypeOverride", "some-draft.gguf"), { specTypeOverride: null });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("specTypeOverride", ""), { specTypeOverride: null });
+});
+
+test("the spec select writes all three profile keys and renders the forced family", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    // The picker's own handler and the close-time flush must write the triple together.
+    assert.match(src, /runtimeProfilePatch\("specMode", raw\),[\s\S]{0,200}?runtimeProfilePatch\("draftId", raw\),[\s\S]{0,200}?runtimeProfilePatch\("specTypeOverride", raw\)/);
+    assert.match(src, /runtimeProfilePatch\("specMode", specRaw\),[\s\S]{0,200}?runtimeProfilePatch\("draftId", specRaw\),[\s\S]{0,200}?runtimeProfilePatch\("specTypeOverride", specRaw\)/);
+    // The rendered value prefers the forced family over a draft id.
+    assert.match(src, /profile\.specTypeOverride \? String\(profile\.specTypeOverride\)/);
+    // The offered options carry the five families for every model.
+    const engineModule = require("../DSLREngine.js");
+    const choices = engineModule.runtimeChoiceOptions({ detection: {}, profile: {} });
+    const values = choices.spec.options.map((o) => o.value);
+    for (const family of ["ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache"]) {
+        assert.ok(values.indexOf(family) !== -1, family + " must be offered");
+    }
+    const forced = engineModule.runtimeChoiceOptions({ detection: {}, profile: { specTypeOverride: "ngram-mod" } });
+    assert.strictEqual(forced.spec.value, "ngram-mod");
 });

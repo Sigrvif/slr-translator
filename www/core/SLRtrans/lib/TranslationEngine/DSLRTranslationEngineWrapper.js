@@ -2122,6 +2122,10 @@ default: [
                 id === 'runtimeKvUnified' || id === 'runtimeKvOffload' ||
                 id === 'runtimeCacheRam' || id === 'runtimeCacheRamAuto' || id === 'runtimeCtxCheckpoints' ||
                 id === 'runtimeCacheReuse' ||
+                id === 'runtimeFlashAttn' || id === 'runtimeMoeCacheCpuShare' ||
+                id === 'runtimeFitCtxMin' || id === 'runtimeCpuMask' || id === 'runtimeCpuRange' ||
+                id === 'runtimeCpuMaskBatch' || id === 'runtimeCpuRangeBatch' ||
+                id === 'runtimeCpuStrict' || id === 'runtimeCpuPrio' || id === 'runtimeCpuPoll' ||
                 id === 'runtimeAutoStart') return { parent: 'localruntime', child: 'general' };
             // The Ask DSLR chat settings card: chat-specific, not translation
             // options, so it keeps its own section right after the runtime card.

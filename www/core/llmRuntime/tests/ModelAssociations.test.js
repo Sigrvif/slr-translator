@@ -168,3 +168,67 @@ test("a looped target bounds draft anchors by its unrolled depth, not its block 
     const PLAIN_24 = info("other-24-block-Q8_0.gguf", { arch: "llama", embeddingLength: 2304, blockCount: 24, name: "Other 24 Block" });
     assert.strictEqual(M.scoreDraftTarget(INKLING_DSPARK, PLAIN_24), null);
 });
+
+// --- Folder locality --------------------------------------------------------------------
+
+function localInfo(id, path, extra) {
+    return Object.assign(info(id, extra), { path: path });
+}
+
+test("a same-folder draft outranks a cross-folder one with the same fit", () => {
+    const draft = localInfo("a/draft.gguf", "/models/a/draft.gguf",
+        { kind: "draft", arch: "dflash", embeddingLength: 2048, blockCount: 4,
+          targetLayers: [3, 9, 15, 21], name: "Draft", specType: "draft-dflash" });
+    const inFolder = localInfo("a/model.gguf", "/models/a/model.gguf",
+        { arch: "llama", embeddingLength: 2048, blockCount: 24, name: "Model" });
+    const elsewhere = localInfo("b/model.gguf", "/models/b/model.gguf",
+        { arch: "llama", embeddingLength: 2048, blockCount: 24, name: "Model" });
+    const inFolderScore = M.scoreDraftTarget(draft, inFolder);
+    const elsewhereScore = M.scoreDraftTarget(draft, elsewhere);
+    assert.strictEqual(inFolderScore - elsewhereScore, 300);
+    assert.ok(inFolderScore > elsewhereScore);
+});
+
+test("a cross-folder exact layer anchor still outranks a same-folder loose one", () => {
+    // The anchor [2..30] is exact for a 32-block target (900 tier); the 24-block target's
+    // bound rejects it entirely, so give both targets 32 blocks and let the folder decide -
+    // the exact anchor on the cross-folder target must win over folder locality alone.
+    // The anchor [2..30] is EXACT for a 32-block target (first 2, last = blocks-2) and only
+    // loose for the 31-block one - exactness is per target, so one draft can be exact for the
+    // cross-folder model and loose for the same-folder one.
+    const draft = localInfo("a/draft.gguf", "/models/a/draft.gguf",
+        { kind: "draft", arch: "dflash", embeddingLength: 2048, blockCount: 4,
+          targetLayers: [2, 12, 22, 30], name: "Draft", specType: "draft-dflash" });
+    const crossExact = localInfo("b/model.gguf", "/models/b/model.gguf",
+        { arch: "llama", embeddingLength: 2048, blockCount: 32, name: "zzzz" });
+    const sameLoose = localInfo("a/model.gguf", "/models/a/model.gguf",
+        { arch: "llama", embeddingLength: 2048, blockCount: 31, name: "aaaa" });
+    // Cross-folder exact: 900 + 0 name tokens. Same-folder non-exact: 500 + 0 + 300 = 800.
+    assert.ok(M.scoreDraftTarget(draft, crossExact) === 900);
+    assert.ok(M.scoreDraftTarget(draft, sameLoose) === 800);
+    assert.ok(M.scoreDraftTarget(draft, crossExact) > M.scoreDraftTarget(draft, sameLoose));
+    assert.ok(M.scoreDraftTarget(draft, crossExact) > M.scoreDraftTarget(draft, sameLoose));
+});
+
+test("a generic-named projector claims the model in its own folder and nothing cross-folder", () => {
+    // Name only - real file ids always share the "gguf" token, so the no-evidence guard is
+    // exercised with a bare name (the shape a caller without an id would have).
+    const projector = localInfo(null, "/models/a/mmproj-f16.gguf",
+        { kind: "projector", name: "mmproj", basename: null });
+    const model = localInfo("a/qwen4.gguf", "/models/a/qwen4.gguf",
+        { arch: "qwen4", name: "Qwen4", basename: null });
+    const other = localInfo("b/gemma4.gguf", "/models/b/gemma4.gguf",
+        { arch: "gemma4", name: "Gemma4", basename: null });
+    // Folder locality is the only evidence: 100 base + 300 bonus cross-checked against the
+    // cross-folder shape, which stays null.
+    assert.strictEqual(M.scoreProjectorTarget(projector, model, 2), 400);
+    assert.strictEqual(M.scoreProjectorTarget(projector, other, 2), null);
+});
+
+test("files without paths (the test-stub shape) score exactly as before the bonus", () => {
+    const draft = info("draft.gguf", { kind: "draft", arch: "dflash", embeddingLength: 2048,
+        blockCount: 4, targetLayers: [3, 9, 15, 21], name: "Draft", specType: "draft-dflash" });
+    const target = info("model.gguf", { arch: "llama", embeddingLength: 2048,
+        blockCount: 24, name: "Model" });
+    assert.strictEqual(M.scoreDraftTarget(draft, target), 500);
+});

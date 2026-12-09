@@ -1,6 +1,7 @@
 // www/core/llmRuntime/lib/ConsoleApp.js
 "use strict";
 const RuntimeState = require("./RuntimeState");
+const RuntimeCommands = require("./RuntimeCommands");
 
 // Exit codes. 2 is distinct so a caller can tell "someone else is already serving" from a
 // genuine failure.
@@ -46,8 +47,45 @@ const HELP = [
     "  node slr-runtime.js --stop         stop a runtime left running",
     "  node slr-runtime.js --help         this text",
     "",
-    "Options come from the last start recorded by SLR Translator."
+    "Options come from the last start recorded by SLR Translator.",
+    "While it serves, the console takes commands: type help to see them."
 ].join("\n");
+
+// The in-session command help. The option vocabulary comes from RuntimeCommands so the help
+// and the option registry cannot drift apart.
+const COMMANDS_HELP = [
+    "Console commands:",
+    "  status                 print the full status block now",
+    "  settings               show the saved runtime options",
+    "  set <option> <value>   change one option (saved at once; a restart applies it)",
+    "  restart                reload the model with the saved options",
+    "  stop                   stop the runtime",
+    "  help                   this text",
+    ""
+].concat(RuntimeCommands.OPTION_HELP, [
+    "",
+    "The running server keeps its current settings until restart. Changes are saved to",
+    "laststart.json at once, so they are used again by SLR Runtime; a start from SLR",
+    "Translator replaces them with the editor's own."
+]).join("\n");
+
+// One typed console line -> { name, args }, or null for a blank line. Names are
+// case-insensitive and accept a few aliases (show/settings, reload|apply/restart,
+// exit|quit/stop, ?/help); anything else is "unknown" so a typo is reported, never run.
+function parseCommandLine(line) {
+    const text = String(line == null ? "" : line).trim();
+    if (!text) return null;
+    const parts = text.split(/\s+/);
+    const name = parts[0].toLowerCase();
+    const args = parts.slice(1);
+    if (name === "help" || name === "?") return { name: "help", args: args };
+    if (name === "status") return { name: "status", args: args };
+    if (name === "settings" || name === "show") return { name: "settings", args: args };
+    if (name === "set") return { name: "set", args: args };
+    if (name === "restart" || name === "reload" || name === "apply") return { name: "restart", args: args };
+    if (name === "stop" || name === "exit" || name === "quit") return { name: "stop", args: args };
+    return { name: "unknown", args: parts };
+}
 
 // --- Console start path: model list and per-model settings -------------------------------
 //
@@ -59,23 +97,24 @@ const HELP = [
 // projector; `startConfigFor` composes the StartConfig input. Keeping the composition here
 // (rather than in the launcher) makes the exact path the console runs unit-testable.
 
-// Every GGUF in the models directory as a content-classified ModelInfo, then paired with
+// Every GGUF in the models directory - subfolders included - as a content-classified
+// ModelInfo whose id is the file's path relative to the models directory, then paired with
 // ModelAssociations. `readInfo` is the same test seam the registry accepts. Never throws: an
-// unreadable directory resolves to null (no associations).
+// unreadable directory resolves to an empty list (no associations).
 function modelAssociations(deps) {
-    const nodePath = require("path");
     const ModelInfo = require("./ModelInfo.js");
     const ModelAssociations = require("./ModelAssociations.js");
     const read = deps.readInfo || function (filePath) {
         return ModelInfo.readModelFile({ filePath: filePath, fs: deps.fs });
     };
-    let names;
-    try { names = deps.fs.readdirSync(deps.modelsDir); } catch (err) { return null; }
+    const files = ModelInfo.listGgufFiles({ modelsDir: deps.modelsDir, fs: deps.fs });
     const infos = [];
-    for (let i = 0; i < names.length; i++) {
-        if (!/\.gguf$/i.test(names[i])) continue;
-        const info = read(nodePath.join(deps.modelsDir, names[i]));
-        if (info) infos.push(info);
+    for (let i = 0; i < files.length; i++) {
+        const info = read(files[i].path);
+        if (info) {
+            info.id = files[i].id;
+            infos.push(info);
+        }
     }
     return ModelAssociations.associate(infos);
 }
@@ -160,6 +199,28 @@ function buildRunner(deps) {
         return true;
     }
 
+    // Fold a console restart's new facts into the ownership record: the served model, the
+    // address and the loaded children's pids. The launcher pid and startedAt stay (this is
+    // the same console session). Best effort: the record exists so a dead-launcher --stop
+    // can find the children; a failure to refresh never affects serving.
+    function refreshRecord(next) {
+        if (!next) return;
+        try {
+            const state = RuntimeState.readState({ path: stateFile, fs: fs });
+            if (!state) return;
+            RuntimeState.writeState({
+                path: stateFile, fs: fs,
+                state: Object.assign({}, state, {
+                    modelId: next.modelId || state.modelId,
+                    baseUrl: next.baseUrl || state.baseUrl,
+                    port: next.port != null ? next.port : state.port,
+                    serverPid: next.serverPid != null ? next.serverPid : state.serverPid,
+                    serverPids: Array.isArray(next.serverPids) ? next.serverPids : state.serverPids
+                })
+            });
+        } catch (err) { /* the record is best effort */ }
+    }
+
     // Change-driven console output. The full status block prints only when it differs
     // from the last printed one (always on the first call), so an idle runtime does not
     // re-print the same block every tick. The optional injected `activityLine(modelId)`
@@ -173,10 +234,12 @@ function buildRunner(deps) {
     let lastStatus = null;
     let lastActivity = null;
     let lastSummary = null;
-    async function printStatus(modelId) {
+    // `force` is the explicit `status` command: the block prints even when it matches the
+    // last printed one (the user asked, so suppression would look like the command failed).
+    async function printStatus(modelId, force) {
         try {
             const text = await deps.describeStatus();
-            if (text && text !== lastStatus) {
+            if (text && (force || text !== lastStatus)) {
                 lastStatus = text;
                 out(text);
             }
@@ -331,11 +394,104 @@ function buildRunner(deps) {
         out("Serving " + (state.baseUrl || "the local runtime") + " - v1/chat/completions is ready.");
         out("Press Ctrl+C to stop.");
         // The model id the start resolved to: the activity line asks the router about it.
-        const modelId = state.modelId || settings.modelId || null;
+        // `let` because a console `restart` can serve a different model; the ticker then
+        // asks the activity probe about the new one.
+        let modelId = state.modelId || settings.modelId || null;
         // Print once up front so a caller (or a test with an already-resolved waitForExit) sees
         // the status even if no tick ever fires.
         await printStatus(modelId);
         const timer = setInterval(function () { printStatus(modelId); }, TICK_MS);
+
+        // --- The console command loop ---------------------------------------------
+        //
+        // Typed lines are handled one at a time, in order, through a promise chain: a
+        // restart takes a model reload's worth of seconds, and a `set` typed behind it
+        // must wait for the restart to finish rather than interleave with it. Handlers
+        // the launcher did not provide answer with a plain "not available" so the loop
+        // works (and reports honestly) even in a stripped-down embedding.
+        let busy = Promise.resolve();
+        function enqueue(handler) {
+            // The second arm keeps the chain alive after a failed handler, so one broken
+            // command cannot swallow every later one.
+            busy = busy.then(handler, handler);
+        }
+        async function runCommand(cmd) {
+            if (cmd.name === "help") { out(COMMANDS_HELP); return; }
+            if (cmd.name === "status") { await printStatus(modelId, true); return; }
+            if (cmd.name === "settings") {
+                if (typeof deps.settings !== "function") { out("The settings are not available in this runtime."); return; }
+                try { out(String(await deps.settings())); }
+                catch (err) { out("Could not show the settings: " + ((err && err.message) || err)); }
+                return;
+            }
+            if (cmd.name === "set") {
+                if (cmd.args.length < 2) {
+                    out('set needs an option and a value - for example: set context 32768');
+                    return;
+                }
+                if (typeof deps.setOption !== "function") { out("Changing options is not available in this runtime."); return; }
+                try { out(String(await deps.setOption(cmd.args[0], cmd.args.slice(1).join(" ")))); }
+                catch (err) { out("The change failed: " + ((err && err.message) || err)); }
+                return;
+            }
+            if (cmd.name === "restart") {
+                if (typeof deps.restart !== "function") { out("Restarting is not available in this runtime."); return; }
+                out("Restarting with the saved settings - the model reloads...");
+                let next = null;
+                try { next = await deps.restart(); }
+                catch (err) {
+                    out("The restart failed: " + ((err && err.message) || err));
+                    out("The saved settings stay as they are; type restart to try again, or stop to shut down.");
+                    return;
+                }
+                // The activity line follows the model now being served, and the ownership
+                // record carries the new children's pids, so a dead-launcher --stop can
+                // still stop them (same reason the start path refreshes serverPids).
+                modelId = (deps.currentModelId && deps.currentModelId()) || (next && next.modelId) || modelId;
+                refreshRecord(next);
+                out("The runtime is serving again" + (next && next.baseUrl ? " on " + next.baseUrl : "") + ".");
+                await printStatus(modelId, true);
+                return;
+            }
+            if (cmd.name === "stop") {
+                if (typeof deps.stop !== "function") { out("Stopping from the console is not available here; use Ctrl+C."); return; }
+                out("Stopping the runtime...");
+                try { await deps.stop(); } catch (err) { /* the stop proceeds regardless */ }
+                return;
+            }
+            out('Unknown command: ' + cmd.args[0] + ' - type help for the commands.');
+        }
+        function handleLine(line) {
+            const cmd = parseCommandLine(line);
+            if (!cmd) return;
+            enqueue(function () { return runCommand(cmd); });
+        }
+        // Lines from the console: only a readable stdin is wired, so an embedding without
+        // one (and the tests that pass none) simply has no commands.
+        let commandsAttached = false;
+        const stdin = deps.stdin;
+        if (stdin && typeof stdin.on === "function") {
+            let buffer = "";
+            try {
+                if (typeof stdin.setEncoding === "function") stdin.setEncoding("utf8");
+                stdin.on("data", function (chunk) {
+                    buffer += String(chunk);
+                    let idx = buffer.indexOf("\n");
+                    while (idx !== -1) {
+                        const line = buffer.slice(0, idx);
+                        buffer = buffer.slice(idx + 1);
+                        handleLine(line.replace(/\r$/, ""));
+                        idx = buffer.indexOf("\n");
+                    }
+                });
+                // A closed console (the pty died) must not take the runtime down with it.
+                stdin.on("error", function () { /* input is gone; commands are unavailable */ });
+                commandsAttached = true;
+            } catch (err) { /* no usable input stream: commands are unavailable */ }
+        }
+        if (commandsAttached) {
+            out("Type help to see the console commands - set changes options, restart applies them.");
+        }
         // Teardown is unconditional: whatever ends the wait (signal, normal exit, or a rejected
         // promise) the child is stopped and the record removed, or the next start would take the
         // stale path and load a duplicate model.
@@ -393,6 +549,6 @@ function buildRunner(deps) {
 }
 
 module.exports = {
-    buildRunner, parseArgs, validPort, modelAssociations, listModels, startConfigFor,
-    EXIT_OK, EXIT_ERROR, EXIT_REFUSED, TICK_MS, HELP
+    buildRunner, parseArgs, validPort, parseCommandLine, modelAssociations, listModels, startConfigFor,
+    EXIT_OK, EXIT_ERROR, EXIT_REFUSED, TICK_MS, HELP, COMMANDS_HELP
 };

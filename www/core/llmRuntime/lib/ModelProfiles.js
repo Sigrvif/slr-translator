@@ -17,8 +17,24 @@ const DEFAULTS = {
     // The paired draft's own placement, per model like every other draft setting. The
     // card-level fields these replace were server-wide, which was wrong for a value that only
     // makes sense relative to the model whose draft it is (and its layer count).
-    draftGpuLayers: "auto", draftCpuMoe: false, draftCpuMoeLayers: "", draftUbatchSize: ""
+    draftGpuLayers: "auto", draftCpuMoe: false, draftCpuMoeLayers: "", draftUbatchSize: "",
+    // The fork's capabilities without a legacy default: dense-FFN CPU offload, the full-size
+    // SWA cache, extra GGUF shards (the cold engram on any drive), LoRA adapters, free-form
+    // metadata overrides, the vision projector's placement and image token caps, and the
+    // n-gram speculative decoding family with its tuners. Blank/false/null keeps llama.cpp's
+    // own default, so an untouched profile emits exactly the arguments it always did.
+    nCpuFfn: "", swaFull: false, extraShards: "", lora: "", overrideKv: "",
+    mmprojOffload: true, imageMinTokens: "", imageMaxTokens: "",
+    specTypeOverride: null,
+    ngramSizeM: "", ngramSizeN: "", ngramMinHits: "",
+    ngramModMin: "", ngramModMax: "", ngramModMatch: "",
+    ngramLookupStatic: "", ngramLookupDynamic: ""
 };
+
+// The speculative-decoding types the runtime can force without a draft model: the fork's
+// n-gram families. Anything else (a draft-... type) is detection's business, not a stored
+// choice; "off"/"auto" remain the spec select's own two mode words.
+const NGRAM_SPEC_TYPES = ["ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache"];
 
 // The KV types the runtime accepts. Kept here rather than imported from StartConfig so a profile can
 // be validated without loading the runtime.
@@ -149,4 +165,4 @@ function validate(profile, info) {
     return { ok: errors.length === 0, errors: errors };
 }
 
-module.exports = { DEFAULTS, LEGACY_OPTION_MAP, resolveProfile, setProfile, migrate, validate };
+module.exports = { DEFAULTS, LEGACY_OPTION_MAP, NGRAM_SPEC_TYPES, resolveProfile, setProfile, migrate, validate };

@@ -558,3 +558,66 @@ test("readModelFile detects cold per-layer embeddings by name prefix", () => {
     assert.strictEqual(plain.coldBytes, null);
     assert.strictEqual(plain.coldLazyBytes, null);
 });
+
+// --- The recursive scan and the second loop vocabulary ----------------------------------
+
+test("listGgufFiles walks subfolders and ids files by their relative path", () => {
+    const real = require("node:fs");
+    const os = require("node:os");
+    const nodePath = require("node:path");
+    const dir = real.mkdtempSync(nodePath.join(os.tmpdir(), "slr-walk-"));
+    real.mkdirSync(nodePath.join(dir, "Qwen4"));
+    real.mkdirSync(nodePath.join(dir, "Qwen4", "deep"));
+    real.writeFileSync(nodePath.join(dir, "top.gguf"), "x");
+    real.writeFileSync(nodePath.join(dir, "Qwen4", "mmproj-Florence-2B.gguf"), "x");
+    real.writeFileSync(nodePath.join(dir, "Qwen4", "deep", "nested.gguf"), "x");
+    real.writeFileSync(nodePath.join(dir, "Qwen4", "notes.txt"), "x");
+    const files = ModelInfo.listGgufFiles({ modelsDir: dir, fs: real });
+    assert.deepStrictEqual(files.map((f) => f.id),
+        ["Qwen4/deep/nested.gguf", "Qwen4/mmproj-Florence-2B.gguf", "top.gguf"]);
+    assert.strictEqual(files[2].path, nodePath.join(dir, "top.gguf"));
+    real.rmSync(dir, { recursive: true, force: true });
+});
+
+test("listGgufFiles keeps plain-string readdir results as flat files", () => {
+    // The shape the test fakes (and an embedding without dirent support) provide.
+    const files = ModelInfo.listGgufFiles({
+        modelsDir: "/models",
+        fs: { readdirSync: () => ["a.gguf", "b.txt"], statSync: () => ({ isFile: () => true }) }
+    });
+    assert.deepStrictEqual(files.map((f) => f.id), ["a.gguf"]);
+});
+
+test("classifyModel reads the UD loop vocabulary (num_loops / core_start / core_end)", () => {
+    // The Inkling 2 Mini UD requants name their loop keys differently from the compact quants;
+    // without this vocabulary the DSpark draft's [5, 23, 41, 48] anchors fail the bound by one
+    // and the pairing silently never happens.
+    const meta = {
+        "general.architecture": "inkling2",
+        "inkling2.block_count": 48,
+        "inkling2.embedding_length": 2304,
+        "inkling2.num_loops": 3,
+        "inkling2.loop.core_start": 6,
+        "inkling2.loop.core_end": 18
+    };
+    const info = ModelInfo.classifyModel(meta, 10, null);
+    assert.strictEqual(info.loopDepth, 72, "48 blocks + (18-6) * (3-1)");
+    // The compact vocabulary is unchanged.
+    const compact = ModelInfo.classifyModel(Object.assign({}, meta, {
+        "inkling2.block_count": 24,
+        "inkling2.loop.start": 6,
+        "inkling2.loop.end": 18,
+        "inkling2.loop.count": 3,
+        "inkling2.num_loops": undefined,
+        "inkling2.loop.core_start": undefined,
+        "inkling2.loop.core_end": undefined
+    }), 10, null);
+    assert.strictEqual(compact.loopDepth, 48);
+    // And with both vocabularies present the compact keys win (same formula, same numbers).
+    const both = ModelInfo.classifyModel(Object.assign({}, meta, {
+        "inkling2.loop.start": 6,
+        "inkling2.loop.end": 18,
+        "inkling2.loop.count": 3
+    }), 10, null);
+    assert.strictEqual(both.loopDepth, 72);
+});

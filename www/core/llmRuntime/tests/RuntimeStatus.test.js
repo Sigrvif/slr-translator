@@ -845,3 +845,13 @@ test("describeOffload names where the cold per-layer embeddings live", () => {
         "Offload: GPU layers: auto"
     );
 });
+
+test("describeSpec names a forced n-gram family without claiming a built-in head", () => {
+    const line = RuntimeStatus.describeSpec({ specType: "ngram-simple", specDraftNMax: 2, specDraftNMin: 0 });
+    assert.match(line, /^Speculative decoding: ngram-simple, n-max 2, n-min 0$/);
+    assert.doesNotMatch(line, /head/);
+    // And an embedded head keeps its own wording, bounds inside the parentheses.
+    assert.strictEqual(
+        RuntimeStatus.describeSpec({ specType: "draft-mtp", specDraftNMax: 2, specDraftNMin: 0 }),
+        "Speculative decoding: draft-mtp (head built into the model, n-max 2, n-min 0)");
+});

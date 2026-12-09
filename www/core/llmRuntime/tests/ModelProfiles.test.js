@@ -180,3 +180,24 @@ test("validation rejects bad batch sizes, p-min and KV types", () => {
     assert.strictEqual(bad({ draftUbatchSize: -1 }), false);
     assert.strictEqual(bad({ draftUbatchSize: 1.5 }), false);
 });
+
+test("the fork's per-model fields resolve to their blank defaults", () => {
+    const p = P.resolveProfile({}, "a.gguf");
+    assert.strictEqual(p.nCpuFfn, "");
+    assert.strictEqual(p.swaFull, false);
+    assert.strictEqual(p.extraShards, "");
+    assert.strictEqual(p.lora, "");
+    assert.strictEqual(p.overrideKv, "");
+    assert.strictEqual(p.mmprojOffload, true);
+    assert.strictEqual(p.imageMinTokens, "");
+    assert.strictEqual(p.imageMaxTokens, "");
+    assert.strictEqual(p.specTypeOverride, null);
+    assert.strictEqual(p.ngramSizeM, "");
+    assert.strictEqual(p.ngramModMatch, "");
+    assert.strictEqual(p.ngramLookupStatic, "");
+    // A stored override passes through, and an unknown spec type override is kept as stored:
+    // StartConfig decides whether it is a real family.
+    const stored = P.resolveProfile({ "a.gguf": { nCpuFfn: 4, specTypeOverride: "ngram-mod" } }, "a.gguf");
+    assert.strictEqual(stored.nCpuFfn, 4);
+    assert.strictEqual(stored.specTypeOverride, "ngram-mod");
+});

@@ -451,9 +451,24 @@ test("a start with only a serverPid still records a one-element serverPids list"
 function modelFs(files) {
     return {
         existsSync: (p) => Object.prototype.hasOwnProperty.call(files, p),
-        readdirSync: (dir) => Object.keys(files).filter(
-            (p) => p.indexOf(dir + "/") === 0 && p.slice(dir.length + 1).indexOf("/") === -1
-        ).map((p) => p.slice(dir.length + 1)),
+        // Dirent-shaped when asked, so the recursive walker sees subfolders: the keys of the
+        // path map are the truth, and a directory is anything that is a prefix of a key.
+        readdirSync: (dir, opts) => {
+            const direct = new Set();
+            for (const p of Object.keys(files)) {
+                if (p.indexOf(dir + "/") !== 0) continue;
+                const rest = p.slice(dir.length + 1);
+                if (!rest) continue;
+                const slash = rest.indexOf("/");
+                direct.add(slash === -1 ? rest : rest.slice(0, slash));
+            }
+            const names = Array.from(direct).sort();
+            if (!opts || !opts.withFileTypes) return names;
+            return names.map((name) => {
+                const isDir = Object.keys(files).some((p) => p.indexOf(dir + "/" + name + "/") === 0);
+                return { name: name, isFile: () => !isDir, isDirectory: () => isDir, isSymbolicLink: () => false };
+            });
+        },
         statSync: () => ({ isDirectory: () => true })
     };
 }
@@ -558,4 +573,245 @@ test("a console start resolves a forced draftId's spec type through the computed
     assert.strictEqual(args[args.indexOf("--spec-type") + 1], "draft-dspark");
     assert.strictEqual(args[args.indexOf("--spec-draft-n-max") + 1], "5");
     assert.strictEqual(args[args.indexOf("--spec-draft-n-min") + 1], "2");
+});
+
+// --- The in-session console commands ---------------------------------------------------
+
+// A fake stdin: an emitter the test pushes complete lines into, shaped like the real
+// stream enough for the command loop (setEncoding, on("data"), on("error")). Unlike the
+// real stream it does not buffer pre-attach data, so every push waits one settle for the
+// serve phase to have attached its listener.
+function fakeStdin() {
+    const EventEmitter = require("node:events");
+    const stream = new EventEmitter();
+    stream.setEncoding = () => {};
+    stream.push = (line) => stream.emit("data", line + "\n");
+    return stream;
+}
+
+// Like makeDeps, but with a serve-shaped waitForExit: the returned deps.resolveExit ends
+// the wait (like a Ctrl+C). The resolver is lazy - waitForExit is only called once the
+// serve phase starts, so deps.resolveExit closes over the variable, not its startup null.
+function serveDeps(over) {
+    let resolveExit = null;
+    const deps = makeDeps(Object.assign({
+        stdin: fakeStdin(),
+        waitForExit: () => new Promise((resolve) => { resolveExit = resolve; })
+    }, over || {}));
+    deps.resolveExit = () => resolveExit();
+    return deps;
+}
+
+async function settle(ms) { await new Promise((resolve) => setTimeout(resolve, ms || 40)); }
+
+test("help lists the commands, unknown lines are reported, status prints on demand", async () => {
+    const deps = serveDeps();
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("help");
+    deps.stdin.push("");
+    deps.stdin.push("nonsense");
+    await settle();
+    // The explicit status prints even though nothing changed since the startup block.
+    deps.stdin.push("status");
+    await settle();
+    deps.resolveExit();
+    assert.strictEqual(await run, ConsoleApp.EXIT_OK);
+    const printed = deps.lines.join("\n");
+    assert.match(printed, /Console commands:/);
+    assert.match(printed, /set <option> <value>/);
+    assert.match(printed, /restart/);
+    assert.match(printed, /Unknown command: nonsense - type help for the commands\./);
+    // A blank line answers nothing.
+    assert.strictEqual(deps.lines.filter((l) => /Unknown command/.test(l)).length, 1);
+    const statusBlocks = deps.lines.filter((l) => l.indexOf("Status: ready") !== -1);
+    assert.strictEqual(statusBlocks.length, 2, "the startup block plus the forced one");
+});
+
+test("the serve banner points at the commands when input is attached", async () => {
+    const deps = serveDeps();
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.resolveExit();
+    await run;
+    assert.match(deps.lines.join("\n"), /Type help to see the console commands/);
+});
+
+test("no stdin still serves without the banner", async () => {
+    const deps = makeDeps();
+    await ConsoleApp.buildRunner(deps).run([]);
+    assert.doesNotMatch(deps.lines.join("\n"), /console commands/);
+});
+
+test("set reaches the launcher with option and value, and the answer prints", async () => {
+    const calls = [];
+    const deps = serveDeps({
+        setOption: (option, value) => { calls.push([option, value]); return "Context length: " + value + " (was 32768). Restart to apply."; }
+    });
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("set context 4096");
+    await settle();
+    deps.resolveExit();
+    await run;
+    assert.deepStrictEqual(calls, [["context", "4096"]]);
+    assert.match(deps.lines.join("\n"), /Restart to apply\./);
+});
+
+test("set without a value is refused before the launcher is called", async () => {
+    let called = 0;
+    const deps = serveDeps({ setOption: () => { called++; return "should not happen"; } });
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("set context");
+    await settle();
+    deps.resolveExit();
+    await run;
+    assert.strictEqual(called, 0);
+    assert.match(deps.lines.join("\n"), /set needs an option and a value/);
+});
+
+test("restart restarts through the launcher, follows the new model and refreshes the record", async () => {
+    const deps = serveDeps({
+        restart: async () => ({ modelId: "m2", baseUrl: "http://127.0.0.1:1235", port: 1235, serverPid: 99, serverPids: [99] }),
+        currentModelId: () => "m2"
+    });
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("restart");
+    await settle();
+    // The record refresh happened while the console is still up: the teardown below clears
+    // the record, so the restart's facts are read before that, not after the exit.
+    const record = JSON.parse(deps.fs.readFileSync("/app/data/llama/runtime.json"));
+    assert.strictEqual(record.modelId, "m2");
+    assert.deepStrictEqual(record.serverPids, [99]);
+    assert.strictEqual(record.serverPid, 99);
+    assert.strictEqual(record.pid, 4242, "the launcher pid and startedAt survive a restart");
+    assert.strictEqual(record.startedAt, "2026-09-25T11:00:00.000Z");
+    deps.resolveExit();
+    assert.strictEqual(await run, ConsoleApp.EXIT_OK);
+    const printed = deps.lines.join("\n");
+    assert.match(printed, /Restarting with the saved settings/);
+    assert.match(printed, /serving again on http:\/\/127\.0\.0\.1:1235/);
+});
+
+test("a failed restart reports, keeps the console up and runs the next command", async () => {
+    const deps = serveDeps({
+        restart: async () => { throw new Error("the model did not fit"); },
+        setOption: () => "Context length: 4096 (was 32768). Restart to apply."
+    });
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("restart");
+    await settle();
+    deps.stdin.push("set context 4096");
+    await settle();
+    deps.resolveExit();
+    assert.strictEqual(await run, ConsoleApp.EXIT_OK);
+    const printed = deps.lines.join("\n");
+    assert.match(printed, /The restart failed: the model did not fit/);
+    assert.match(printed, /restart to try again/);
+    // The chain survived the failure: the set after it still ran.
+    assert.match(printed, /Restart to apply\./);
+});
+
+test("stop runs the launcher's own teardown path", async () => {
+    let stopped = 0;
+    const deps = serveDeps({ stop: () => { stopped++; deps.resolveExit(); } });
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("stop");
+    const code = await run;
+    assert.strictEqual(code, ConsoleApp.EXIT_OK);
+    assert.strictEqual(stopped, 1);
+    assert.match(deps.lines.join("\n"), /Stopping the runtime\.\.\./);
+    assert.match(deps.lines.join("\n"), /Stopped\./);
+});
+
+test("commands run one at a time, in order, even when a handler is slow", async () => {
+    const order = [];
+    const deps = serveDeps({
+        setOption: async (option, value) => {
+            await new Promise((resolve) => setTimeout(resolve, value === "slow" ? 120 : 5));
+            order.push(value);
+            return "applied " + value;
+        }
+    });
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("set a slow");
+    deps.stdin.push("set b fast");
+    await settle(220);
+    deps.resolveExit();
+    await run;
+    assert.deepStrictEqual(order, ["slow", "fast"], "the second command waited for the first");
+});
+
+test("a launcher without the command handlers answers honestly instead of failing", async () => {
+    const deps = serveDeps();
+    delete deps.setOption;
+    delete deps.restart;
+    delete deps.stop;
+    delete deps.settings;
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("set context 4096");
+    deps.stdin.push("restart");
+    deps.stdin.push("settings");
+    deps.stdin.push("stop");
+    await settle();
+    deps.resolveExit();
+    assert.strictEqual(await run, ConsoleApp.EXIT_OK);
+    const printed = deps.lines.join("\n");
+    assert.match(printed, /Changing options is not available/);
+    assert.match(printed, /Restarting is not available/);
+    assert.match(printed, /The settings are not available/);
+    assert.match(printed, /Stopping from the console is not available/);
+    assert.strictEqual(deps.lines.filter((l) => /Stopped\./.test(l)).length, 1, "only the final teardown");
+});
+
+test("parseCommandLine maps aliases and keeps unknown words reportable", () => {
+    assert.strictEqual(ConsoleApp.parseCommandLine(""), null);
+    assert.strictEqual(ConsoleApp.parseCommandLine("   "), null);
+    assert.strictEqual(ConsoleApp.parseCommandLine("?").name, "help");
+    assert.strictEqual(ConsoleApp.parseCommandLine("SHOW").name, "settings");
+    assert.strictEqual(ConsoleApp.parseCommandLine("apply").name, "restart");
+    assert.strictEqual(ConsoleApp.parseCommandLine("quit").name, "stop");
+    const set = ConsoleApp.parseCommandLine("Set Context 4096");
+    assert.strictEqual(set.name, "set");
+    assert.deepStrictEqual(set.args, ["Context", "4096"]);
+    assert.deepStrictEqual(ConsoleApp.parseCommandLine("nonsense").args, ["nonsense"]);
+});
+
+test("the console serves nested models and pairs a same-folder projector by folder locality", () => {
+    const files = {
+        "/models": true,
+        "/models/Qwen4/alpha.gguf": true,
+        "/models/Qwen4/mmproj-f16.gguf": true,
+        "/models/Gemma4/beta.gguf": true,
+        "/models/Gemma4/mmproj-f16.gguf": true
+    };
+    const infos = {
+        "/models/Qwen4/alpha.gguf": classified("/models/Qwen4/alpha.gguf", { name: "Alpha", basename: null }),
+        "/models/Qwen4/mmproj-f16.gguf": classified("/models/Qwen4/mmproj-f16.gguf",
+            { kind: "projector", arch: "clip", name: "mmproj", basename: null }),
+        "/models/Gemma4/beta.gguf": classified("/models/Gemma4/beta.gguf", { name: "Beta", basename: null }),
+        "/models/Gemma4/mmproj-f16.gguf": classified("/models/Gemma4/mmproj-f16.gguf",
+            { kind: "projector", arch: "clip", name: "mmproj", basename: null })
+    };
+    const cfg = ConsoleApp.startConfigFor({
+        settings: { modelId: "Qwen4/alpha.gguf" },
+        modelsDir: "/models", fs: modelFs(files), readInfo: reader(infos),
+        templatesDir: null, defaultPort: 1234
+    });
+    assert.strictEqual(cfg.targetId, "Qwen4/alpha.gguf");
+    // Two identical generic-named vision heads cannot collide anymore: each pairs inside its
+    // own folder (folder locality is the only evidence either has).
+    assert.strictEqual(cfg.tunedTarget.mmprojPath, path.join("/models", "Qwen4", "mmproj-f16.gguf"));
+    // hasVision stays the model's own GGUF fact (false here); the PAIRING is mmprojPath above.
+    assert.strictEqual(cfg.tunedTarget.hasVision, false);
+    // And a nested model reaches the child's argv with its real absolute path.
+    const args = ModelArgs.buildModelArgs(cfg.tunedTarget, { host: "127.0.0.1", port: 8730 });
+    assert.strictEqual(args[args.indexOf("-m") + 1], path.join("/models", "Qwen4", "alpha.gguf"));
+    assert.strictEqual(args[args.indexOf("--alias") + 1], "Qwen4/alpha.gguf");
 });

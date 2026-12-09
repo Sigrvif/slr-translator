@@ -71,6 +71,99 @@ function findDraftInfo(associations, draftId) {
     return null;
 }
 
+// The fork's CPU affinity/scheduling values. A hex mask, a "lo-hi" range and a signed
+// priority in llama.cpp's ladder; anything else a caller stored is dropped, so junk can
+// never reach the child's argv.
+const CPU_MASK_RE = /^[0-9a-fA-F]+$/;
+const CPU_RANGE_RE = /^[0-9]+-[0-9]+$/;
+function affinityText(value, re) {
+    if (typeof value !== "string") return null;
+    const text = value.trim();
+    return text !== "" && re.test(text) ? text : null;
+}
+
+function affinityInt(value, min, max) {
+    if (value === undefined || value === null || String(value).trim() === "") return null;
+    const n = parseInt(value, 10);
+    if (!isFinite(n) || Math.floor(n) !== n || n < min || n > max) return null;
+    return n;
+}
+
+// The stored metadata overrides as a { key: "TYPE:VALUE" } map, one comma-separated
+// "key=TYPE:VALUE" part per entry (llama.cpp --override-kv). A malformed part throws for
+// the model being served (a typo is reported at once, like the extra library folder) and
+// is skipped for any other entry, whose overrides only matter when it is switched to.
+function parseOverrideKv(text, strict, entryId) {
+    const t = String(text == null ? "" : text).trim();
+    if (!t) return null;
+    const pairs = {};
+    for (const part of t.split(",")) {
+        const p = part.trim();
+        if (!p) continue;
+        const eq = p.indexOf("=");
+        const key = eq === -1 ? "" : p.slice(0, eq).trim();
+        const rest = eq === -1 ? "" : p.slice(eq + 1).trim();
+        if (!key || !/^(int|float|bool|str):/.test(rest)) {
+            if (strict) {
+                throw new Error('Invalid metadata override "' + p + '" for ' + entryId +
+                    " - use key=TYPE:VALUE with TYPE one of int, float, bool, str.");
+            }
+            continue;
+        }
+        pairs[key] = rest;
+    }
+    return Object.keys(pairs).length ? pairs : null;
+}
+
+// The LoRA adapter list as the two flag forms llama.cpp accepts: plain paths on --lora and
+// "path:scale" pairs on --lora-scaled. The scale is everything after the LAST colon when it
+// parses as a number (so a Windows drive letter never reads as a scale). A mixed list is
+// split by form, each form arriving on its own flag.
+function parseLora(text, strict, entryId, fs) {
+    const t = String(text == null ? "" : text).trim();
+    if (!t) return { plain: null, scaled: null };
+    const plain = [];
+    const scaled = [];
+    for (const part of t.split(",")) {
+        const p = part.trim();
+        if (!p) continue;
+        const colon = p.lastIndexOf(":");
+        const scale = colon === -1 ? null : Number(p.slice(colon + 1));
+        const path = colon !== -1 && isFinite(scale) && p.slice(colon + 1).trim() !== "" ? p.slice(0, colon) : p;
+        let stat = null;
+        try { stat = fs.statSync(path); } catch (err) { stat = null; }
+        if (!stat || !stat.isFile()) {
+            if (strict) throw new Error("The LoRA adapter file does not exist: " + path);
+            continue;
+        }
+        if (path !== p) scaled.push(path + ":" + p.slice(colon + 1).trim());
+        else plain.push(path);
+    }
+    return {
+        plain: plain.length ? plain.join(",") : null,
+        scaled: scaled.length ? scaled.join(",") : null
+    };
+}
+
+// The selected model's file references (extra shards) are checked at start so a typo is
+// reported at once - the same contract as the extra library folder - and the list is
+// normalised to clean comma-separated paths.
+function validateExtraShards(entry, fs) {
+    const raw = typeof entry.extraShards === "string" ? entry.extraShards.trim() : "";
+    if (!raw) { delete entry.extraShards; return; }
+    const paths = [];
+    for (const part of raw.split(",")) {
+        const p = part.trim();
+        if (!p) continue;
+        let stat = null;
+        try { stat = fs.statSync(p); } catch (err) { stat = null; }
+        if (!stat || !stat.isFile()) throw new Error("The extra shard file does not exist: " + p);
+        paths.push(p);
+    }
+    if (paths.length) entry.extraShards = paths.join(",");
+    else delete entry.extraShards;
+}
+
 // The draft bounds from a profile. draftMax must be a positive integer, draftMin a non-negative
 // one; the min is clamped to the max, exactly as the legacy tuning did. Meaningful for any entry
 // with speculation active: a paired draft file, or a model drafting for itself with an embedded
@@ -141,6 +234,35 @@ function applyProfile(entry, profile) {
     if (typeof profile.draftKvType === "string" && VALID_KV_TYPES.indexOf(profile.draftKvType) !== -1) {
         out.draftKvType = profile.draftKvType;
     }
+    // The fork's dense-FFN CPU offload (llama.cpp -ncffn): the dense-model counterpart of the
+    // MoE layer split above. Only a positive integer is emitted.
+    if (Number.isInteger(profile.nCpuFfn) && profile.nCpuFfn > 0) out.nCpuFfn = profile.nCpuFfn;
+    // Full-size SWA cache instead of the sliding window (llama.cpp --swa-full); emitted only
+    // for the explicit opt-in, since the flag's own default is off.
+    if (profile.swaFull === true) out.swaFull = true;
+    // Extra GGUF shards beside this model's file (llama.cpp --shard): the cold per-layer
+    // embeddings - the Qwen4 engram - served from any drive. Passed through as stored here;
+    // buildStartConfig validates and normalises the list for the model being served.
+    if (typeof profile.extraShards === "string" && profile.extraShards.trim() !== "") {
+        out.extraShards = profile.extraShards.trim();
+    }
+    // LoRA adapters on top of the base model. parseLora (in buildStartConfig) splits them
+    // into the plain and "path:scale" flag forms and checks the files for the served model.
+    if (typeof profile.lora === "string" && profile.lora.trim() !== "") out.lora = profile.lora.trim();
+    // The vision projector follows --device by default; the explicit opt-out keeps it on the
+    // CPU (emitted only when the model actually carries a projector).
+    if (profile.mmprojOffload === false) out.mmprojOffload = false;
+    // Per-image token caps for dynamic-resolution vision models; blank keeps the model's own.
+    if (Number.isInteger(profile.imageMinTokens) && profile.imageMinTokens > 0) out.imageMinTokens = profile.imageMinTokens;
+    if (Number.isInteger(profile.imageMaxTokens) && profile.imageMaxTokens > 0) out.imageMaxTokens = profile.imageMaxTokens;
+    // The n-gram speculative decoding tuners. They ride the entry raw; ModelArgs emits only
+    // the ones the forced family reads.
+    for (const key of ["ngramSizeM", "ngramSizeN", "ngramMinHits", "ngramModMin", "ngramModMax", "ngramModMatch"]) {
+        if (Number.isInteger(profile[key]) && profile[key] > 0) out[key] = profile[key];
+    }
+    for (const key of ["ngramLookupStatic", "ngramLookupDynamic"]) {
+        if (typeof profile[key] === "string" && profile[key].trim() !== "") out[key] = profile[key].trim();
+    }
     out = Offload.applyOffloadTuning(out, {
         gpuLayers: profile.gpuLayers,
         cpuMoe: profile.cpuMoe,
@@ -173,6 +295,12 @@ function applyProfile(entry, profile) {
 function applySpecProjectorOverride(entry, profile, associations, modelsDir) {
     const out = Object.assign({}, entry);
     const dir = modelsDir || "";
+    // An n-gram override forces one of the fork's draft-free speculative families: they draft
+    // from the context itself, so the detected draft file (if any) stays unused and the
+    // embedded-head flag is dropped - the status line then names the family, not a head. The
+    // token bounds still apply: the fork reads them for every speculative family.
+    const ngramOverride = ModelProfiles.NGRAM_SPEC_TYPES.indexOf(profile.specTypeOverride) !== -1
+        ? profile.specTypeOverride : null;
     if (profile.specMode === "off") {
         delete out.specType;
         delete out.draftPath;
@@ -184,6 +312,11 @@ function applySpecProjectorOverride(entry, profile, associations, modelsDir) {
         delete out.draftKvType;
         delete out.draftUbatchSize;
         delete out.specDraftPMin;
+    } else if (ngramOverride) {
+        out.specType = ngramOverride;
+        delete out.draftPath;
+        delete out.mtpCapable;
+        applyDraftBounds(out, profile);
     } else if (profile.draftId) {
         out.draftPath = nodePath.join(dir, profile.draftId);
         const info = findDraftInfo(associations, profile.draftId);
@@ -345,6 +478,22 @@ function buildStartConfig(opts) {
                     overrideKv = expert.overrideKv;
                 }
             }
+            // The stored file references and metadata overrides. The served model's are
+            // checked and normalised here (a typo is a start error, not a mystery at load);
+            // any other entry keeps its list for the switch that actually uses it, where
+            // llama.cpp reports a missing file itself.
+            const lora = parseLora(next.lora, entry.id === targetId, entry.id, fs);
+            delete next.lora;
+            if (lora.plain) next.loraPlain = lora.plain;
+            if (lora.scaled) next.loraScaledList = lora.scaled;
+            if (entry.id === targetId) validateExtraShards(next, fs);
+            // The user's metadata overrides merge over the expert-count override, so a
+            // user-set key wins on a conflict.
+            const userKv = parseOverrideKv(profile.overrideKv, entry.id === targetId, entry.id);
+            if (userKv) {
+                next.overrideKv = Object.assign({}, next.overrideKv || {}, userKv);
+                if (entry.id === targetId) overrideKv = next.overrideKv;
+            }
             if (entry.id === targetId && chatTemplatePath) next.chatTemplatePath = chatTemplatePath;
             tunedModels.push(next);
         }
@@ -423,6 +572,32 @@ function buildStartConfig(opts) {
     // the checkbox's opt-out is the stored false.
     const moeSqueezedKv = settings.moeSqueezedKv !== false;
     patch.moeSqueezedKv = moeSqueezedKv;
+    // Flash attention: shipped "on", the select's three real values pass through, anything
+    // else (an unset option from a start that predates it) restores "on".
+    const flashAttn = ["on", "off", "auto"].indexOf(settings.flashAttn) === -1 ? "on" : settings.flashAttn;
+    patch.flashAttn = flashAttn;
+    // The share of MoE-cache misses the CPU computes from its own experts instead of uploading
+    // them to the GPU (llama.cpp --moe-cache-cpu-share, 0 to 1). A cleared field keeps the
+    // fork's 0 default, which the child then receives as no flag at all.
+    let moeCacheCpuShare = null;
+    if (settings.moeCacheCpuShare != null && String(settings.moeCacheCpuShare).trim() !== "") {
+        const share = Number(settings.moeCacheCpuShare);
+        if (isFinite(share) && share > 0 && share <= 1) moeCacheCpuShare = share;
+    }
+    patch.moeCacheCpuShare = moeCacheCpuShare;
+    // How far the loader's own fit may lower the context when it makes room
+    // (llama.cpp --fit-ctx). Normalised with fitTarget's helper: integer or nothing.
+    patch.fitCtxMin = Offload.normalizeFitTarget(settings.fitCtxMin);
+    // The CPU affinity and scheduling knobs. Junk restores "unset", which is llama.cpp's own
+    // default for every one of them (the batch mask and range inherit the generation ones
+    // inside llama.cpp when not given here).
+    patch.cpuMask = affinityText(settings.cpuMask, CPU_MASK_RE);
+    patch.cpuRange = affinityText(settings.cpuRange, CPU_RANGE_RE);
+    patch.cpuMaskBatch = affinityText(settings.cpuMaskBatch, CPU_MASK_RE);
+    patch.cpuRangeBatch = affinityText(settings.cpuRangeBatch, CPU_RANGE_RE);
+    patch.cpuStrict = settings.cpuStrict === true;
+    patch.cpuPrio = affinityInt(settings.cpuPrio, -1, 3);
+    patch.cpuPoll = affinityInt(settings.cpuPoll, 0, 100);
     // Reasoning is a server-side default, not a lock: a request that explicitly asks for
     // thinking still gets it (measured on the pinned build). Anything outside the three real
     // values - including an unset option from a start that predates it - falls back to the

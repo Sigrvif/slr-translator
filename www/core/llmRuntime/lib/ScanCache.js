@@ -21,29 +21,50 @@ function directorySignature(opts) {
     var dir = opts && opts.dir;
     var fs = opts && opts.fs;
     if (!dir || !fs) return null;
-    var names;
-    try {
-        names = fs.readdirSync(dir);
-    } catch (err) {
-        return null;
-    }
+    // The walk mirrors ModelInfo.listGgufFiles (subfolders included; the token carries the
+    // relative path so two folders' same-named files sign differently), but it fails closed:
+    // where the listing walk degrades to [], an unreadable ROOT directory returns null so the
+    // cache bypasses itself instead of pinning a value to an unreadable folder. A broken
+    // SUBfolder is skipped - it must not invalidate the whole scan.
     var entries = [];
-    try {
-        for (var i = 0; i < names.length; i++) {
-            var name = names[i];
+    var failed = false;
+    function walk(abs, rel, depth) {
+        if (depth > 8) return;
+        var dirents;
+        try {
+            dirents = fs.readdirSync(abs, { withFileTypes: true });
+        } catch (err) {
+            if (depth === 0) failed = true;
+            return;
+        }
+        if (!dirents) { if (depth === 0) failed = true; return; }
+        for (var i = 0; i < dirents.length; i++) {
+            var e = dirents[i];
+            var name = typeof e === "string" ? e : e.name;
+            if (!name) continue;
+            var childAbs = nodePath.join(abs, name);
+            var childRel = rel ? rel + "/" + name : name;
+            var isDir = typeof e === "object" && typeof e.isDirectory === "function" ? e.isDirectory() : false;
+            if (isDir) { walk(childAbs, childRel, depth + 1); continue; }
             if (!/\.gguf$/i.test(name)) continue;
-            var stat = fs.statSync(nodePath.join(dir, name));
+            var stat;
+            try {
+                stat = fs.statSync(childAbs);
+            } catch (err) {
+                failed = true;
+                return;
+            }
             var mtime = (stat.mtimeMs !== undefined && stat.mtimeMs !== null)
                 ? stat.mtimeMs
                 : (stat.mtime && typeof stat.mtime.getTime === "function" ? stat.mtime.getTime() : 0);
             var ctime = (stat.ctimeMs !== undefined && stat.ctimeMs !== null)
                 ? stat.ctimeMs
                 : (stat.ctime && typeof stat.ctime.getTime === "function" ? stat.ctime.getTime() : 0);
-            entries.push(name + ":" + stat.size + ":" + mtime + ":" + ctime);
+            entries.push(childRel + ":" + stat.size + ":" + mtime + ":" + ctime);
         }
-    } catch (err) {
-        return null;
     }
+    walk(dir, "", 0);
+    if (failed) return null;
     entries.sort();
     return entries.join("|");
 }

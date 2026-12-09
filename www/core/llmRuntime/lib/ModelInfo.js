@@ -12,7 +12,12 @@ const COMMON_KEYS = [
     "general.type", "general.architecture", "general.name", "general.basename", "general.size_label",
     "general.file_type", "general.quantized_by", "clip.has_vision_encoder", "clip.projector_type"
 ];
-const ARCH_KEYS = ["block_count", "embedding_length", "expert_count", "expert_used_count", "context_length", "nextn_predict_layers", "attention.key_length", "attention.value_length", "loop.start", "loop.end", "loop.count"];
+const ARCH_KEYS = ["block_count", "embedding_length", "expert_count", "expert_used_count", "context_length", "nextn_predict_layers", "attention.key_length", "attention.value_length",
+    // Two loop vocabularies exist for the looped architectures (the unrolled layer depth a
+    // draft anchors against): the compact Inkling 2 quants declare loop.start/loop.end/
+    // loop.count, the UD requants num_loops/loop.core_start/loop.core_end. Both feed the same
+    // unroll formula.
+    "loop.start", "loop.end", "loop.count", "num_loops", "loop.core_start", "loop.core_end"];
 const DFLASH_KEYS = ["sample_from_anchor", "has_confidence_head", "block_size", "target_layers", "dspark.markov_rank"];
 
 // llama.cpp calls a DFlash draft a DSpark draft when it carries a Markov head, and it recognises
@@ -134,9 +139,15 @@ function classifyModel(meta, tensorCount, tensors) {
         projectorType: meta["clip.projector_type"] || null,
         flavorSource: "none"
     };
-    const loopStart = intOrNull(meta[arch + ".loop.start"]);
-    const loopEnd = intOrNull(meta[arch + ".loop.end"]);
-    const loopCount = intOrNull(meta[arch + ".loop.count"]);
+    const loopStart = intOrNull(meta[arch + ".loop.start"]) !== null
+        ? intOrNull(meta[arch + ".loop.start"])
+        : intOrNull(meta[arch + ".loop.core_start"]);
+    const loopEnd = intOrNull(meta[arch + ".loop.end"]) !== null
+        ? intOrNull(meta[arch + ".loop.end"])
+        : intOrNull(meta[arch + ".loop.core_end"]);
+    const loopCount = intOrNull(meta[arch + ".loop.count"]) !== null
+        ? intOrNull(meta[arch + ".loop.count"])
+        : intOrNull(meta[arch + ".num_loops"]);
     if (loopStart !== null && loopEnd !== null && loopCount !== null &&
         loopEnd > loopStart && loopCount >= 1 && info.blockCount !== null && info.blockCount > loopEnd) {
         info.loopDepth = info.blockCount + (loopEnd - loopStart) * (loopCount - 1);
@@ -291,4 +302,51 @@ function readModelFile({ filePath, fs, readMetadata, readTensorNames }) {
     return info;
 }
 
-module.exports = { COMMON_KEYS, ARCH_KEYS, DFLASH_KEYS, DSPARK_TENSOR, AUTO_LAZY_MIN_BYTES, COLD_TENSOR_RE, intOrNull, tensorCountOf, classifyModel, parseSplitShard, readModelFile };
+// Every .gguf under a models directory, subfolders included, as the ids the runtime keys on:
+// the path RELATIVE to the models directory with forward slashes. The folder is the user's
+// namespace - release folders keep identically-named sidecar files apart (two models whose
+// vision heads both ship as "mmproj-Florence-2B.gguf" cannot share one flat folder at all).
+// Flat files keep the bare filename ids they always had, so an existing install's drafts.json,
+// per-model profiles and selected model keep working unchanged. Sorted by id for a
+// deterministic scan. Fail-soft: an unreadable directory yields [] (the callers report or
+// degrade), symlinked directories are not followed (a cycle would walk forever), symlinked
+// files are read, and the walk is depth-capped as a further guard.
+function listGgufFiles(opts) {
+    const dir = opts && opts.modelsDir;
+    const fs = opts && opts.fs;
+    if (!dir || !fs) return [];
+    const out = [];
+    const walk = function (abs, rel, depth) {
+        if (depth > 8) return;
+        let entries;
+        try { entries = fs.readdirSync(abs, { withFileTypes: true }); } catch (err) { return; }
+        if (!entries) return;
+        for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            // Plain strings (a readdirSync without dirent support - some embeddings, some
+            // tests) can only mean files in the caller's flat vocabulary.
+            const name = typeof e === "string" ? e : e.name;
+            if (!name) continue;
+            const childAbs = nodePath.join(abs, name);
+            const childRel = rel ? rel + "/" + name : name;
+            if (typeof e !== "string" && typeof e.isDirectory === "function" && e.isDirectory()) {
+                walk(childAbs, childRel, depth + 1);
+                continue;
+            }
+            let isFile = typeof e !== "string" && typeof e.isFile === "function" ? e.isFile() : true;
+            if (!isFile && typeof e === "object" && typeof e.isSymbolicLink === "function" && e.isSymbolicLink()) {
+                let stat = null;
+                try { stat = fs.statSync(childAbs); } catch (err) { stat = null; }
+                isFile = !!(stat && stat.isFile());
+            }
+            if (!isFile) continue;
+            if (!/\.gguf$/i.test(name)) continue;
+            out.push({ id: childRel, path: childAbs });
+        }
+    };
+    walk(dir, "", 0);
+    out.sort(function (a, b) { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; });
+    return out;
+}
+
+module.exports = { COMMON_KEYS, ARCH_KEYS, DFLASH_KEYS, DSPARK_TENSOR, AUTO_LAZY_MIN_BYTES, COLD_TENSOR_RE, intOrNull, tensorCountOf, classifyModel, parseSplitShard, listGgufFiles, readModelFile };

@@ -46,6 +46,8 @@ const DEFAULT_CONFIG_PORT = 1234;
 const ConsoleApp = lib("ConsoleApp.js");
 const RuntimeStatus = lib("RuntimeStatus.js");
 const RuntimeState = lib("RuntimeState.js");
+const RuntimeCommands = lib("RuntimeCommands.js");
+const ModelRegistry = lib("ModelRegistry.js");
 const Payload = lib("Payload.js");
 const GgufMeta = lib("GgufMeta.js");
 const Ports = lib("Ports.js");
@@ -347,6 +349,16 @@ const signals = (function () {
         if (awaited) { settle(null); return; }
         finishEarly();
     }
+    // The console's `stop` command: exactly the signal path with its own message, so the
+    // same teardown runs (wait resolved after startDone, or the still-starting stop) and
+    // the two exits below can never both run.
+    function requestStop() {
+        if (stopping) return;
+        stopping = true;
+        writeOut("Stop requested from the console - stopping the runtime...");
+        if (awaited) { settle(null); return; }
+        finishEarly();
+    }
     // The still-starting teardown shared by every close path: stop the (possibly
     // half-loaded) server, print, then drain (never process.exit from signal context).
     // No record was written yet, so none needs clearing. Note: draining lets the in-flight
@@ -390,6 +402,8 @@ const signals = (function () {
         // as a failure before the normal teardown. A signal resolves with no reason, so the
         // console can tell the two apart.
         serverExit: settleOnce,
+        // The console's `stop` command (see above): the signal teardown without a signal.
+        requestStop: requestStop,
         // Windows only (see the watchdog below): the console window went away.
         consoleClosed: consoleClosed
     };
@@ -458,6 +472,17 @@ function targetModels() {
 // that forces a draftId/mmprojId resolves that file's detected spec type. The manager here
 // is fresh per process, so applying the patch cannot inherit values from an earlier start.
 async function startLocal(settings) {
+    // The working copy the console commands read and change: whatever this start was given
+    // (the recorded settings with --port folded in), cloned so a later `set` can never
+    // rewrite the file's own record object. recordedPort keeps the RECORDED port so
+    // persisting a change does not make a --port override permanent - it stays what the
+    // comment above promises, an override for that one run.
+    if (!runtimeSettings) {
+        try { runtimeSettings = JSON.parse(JSON.stringify(settings || {})); }
+        catch (err) { runtimeSettings = Object.assign({}, settings || {}); }
+        const recorded = readStartState();
+        recordedPort = recorded.settings && recorded.settings.port != null ? recorded.settings.port : null;
+    }
     const cfg = ConsoleApp.startConfigFor({
         settings: settings,
         entries: targetModels(),
@@ -934,16 +959,25 @@ async function activityText(modelId) {
 }
 
 // The console's teardown wait, over the shared signal wiring installed above (the handlers
-// themselves run from process start, so a signal during the start is ours too).
-function makeWaitForExit() {
-    const wait = signals.awaitPhase();
+// themselves run from process start, so a signal during the start is ours too). The server's
+// own exit promise is wired through an identity-checked bridge: a deliberate console restart
+// disarms the watch before stopping the old server, so that exit - which the restart itself
+// causes - cannot resolve the wait and tear the whole console down. After a successful
+// restart the new server is armed in the old one's place.
+let exitWatch = null;
+function armExitWatch() {
     const server = manager.server;
-    if (server && server.exitPromise) {
-        server.exitPromise.then(function (result) {
-            signals.serverExit(result || { code: null, signal: null });
-        });
-    }
-    return wait;
+    if (!server || !server.exitPromise) return;
+    exitWatch = server;
+    server.exitPromise.then(function (result) {
+        if (exitWatch !== server) return;
+        signals.serverExit(result || { code: null, signal: null });
+    });
+}
+function disarmExitWatch() { exitWatch = null; }
+function makeWaitForExit() {
+    armExitWatch();
+    return signals.awaitPhase();
 }
 
 // --stop stops the recorded PID, which is the launcher's. On Linux that one SIGTERM is
@@ -967,6 +1001,116 @@ function stopByPid(pid) {
     return Promise.resolve();
 }
 
+// --- The console commands' state and handlers ------------------------------------------
+//
+// While the runtime serves, the console takes typed commands (ConsoleApp owns the loop and
+// the wording; these handlers own the effects). The source of truth is runtimeSettings, the
+// working copy startLocal made: `set` validates and patches it through RuntimeCommands and
+// persists it to laststart.json at once, `restart` stops the server and starts it again
+// from those settings, and `stop` runs the same teardown a Ctrl+C runs. A change is a
+// start-time argument, so nothing here touches the running server - the restart applies.
+
+let runtimeSettings = null;
+let recordedPort = null;
+
+function persistSettings() {
+    try {
+        const payload = JSON.parse(JSON.stringify(runtimeSettings || {}));
+        if (recordedPort !== null && recordedPort !== undefined) payload.port = recordedPort;
+        else delete payload.port;
+        const previous = readStartState();
+        fs.writeFileSync(nodePath.join(dataDirPath, "laststart.json"),
+            JSON.stringify({ autoStart: previous.autoStart === true, settings: payload }), "utf8");
+        return true;
+    } catch (err) {
+        writeErr("[llama] could not save the console change: " + ((err && err.message) || err));
+        return false;
+    }
+}
+
+// The model a start would serve right now, resolved exactly the way StartConfig resolves
+// one (preferred id, else a model with a paired draft, else the first entry) - so `set`
+// writes the per-model settings of the model they will actually apply to, including after
+// a `set model` that has not been restarted yet.
+function currentTargetId() {
+    if (!runtimeSettings) return null;
+    try {
+        return ModelRegistry.selectTargetModel({
+            entries: targetModels(),
+            preferredId: runtimeSettings.modelId || undefined
+        }) || null;
+    } catch (err) {
+        return null;
+    }
+}
+
+// The servable models as the summaries RuntimeCommands consumes: ids for `set model`, the
+// detected expert counts for the `set experts` availability check. Read fresh every time,
+// so files swapped while the runtime serves are seen.
+function modelSummaries() {
+    let entries = [];
+    try { entries = targetModels(); } catch (err) { entries = []; }
+    return entries.map(function (e) {
+        return { id: e.id, expertCount: e.expertCount };
+    });
+}
+
+function showSettings() {
+    return RuntimeCommands.describeSettings(runtimeSettings, currentTargetId());
+}
+
+function setOption(option, value) {
+    if (!runtimeSettings) return "No runtime settings have been recorded, so there is nothing to change.";
+    const result = RuntimeCommands.applyOption(runtimeSettings, option, value, {
+        targetId: currentTargetId(),
+        models: modelSummaries()
+    });
+    if (!result.ok) return result.error;
+    runtimeSettings = result.settings;
+    if (result.unchanged) return result.message;
+    const saved = persistSettings();
+    return saved ? result.message
+        : result.message + " (writing laststart.json failed, so the change lives only in this session)";
+}
+
+// Stop the current server, then start again from the working settings. The exit watch is
+// disarmed first: the old server's death is this restart's doing, not a failure to report
+// (see armExitWatch). On a failed start the manager is reset and the error travels to the
+// console, which stays up - the settings keep standing, and a fixed `restart` can try again.
+async function restartRuntime() {
+    disarmExitWatch();
+    try {
+        const s = manager.server;
+        if (s) await s.stop({ timeoutMs: 3000 });
+        await manager.stop();
+        const state = await startLocal(runtimeSettings);
+        armExitWatch();
+        return {
+            modelId: state.modelId || null,
+            baseUrl: state.baseUrl || null,
+            port: state.port != null ? state.port : null,
+            serverPid: state.serverPid != null ? state.serverPid : null,
+            serverPids: Array.isArray(state.serverPids) ? state.serverPids : []
+        };
+    } catch (err) {
+        try { await manager.stop(); } catch (err2) { /* already down */ }
+        throw err;
+    }
+}
+
+// A readable stdin for the command loop, or null: an embedding without a console (and the
+// tests) passes nothing, and the commands are simply unavailable. Guarded throughout - a
+// stream that cannot be set up must never take the launcher down.
+function consoleStdin() {
+    try {
+        if (!process.stdin || typeof process.stdin.on !== "function") return null;
+        if (process.stdin.readable === false) return null;
+        return process.stdin;
+    } catch (err) {
+        return null;
+    }
+}
+
 const app = ConsoleApp.buildRunner({
     fs: fs,
     dataDir: dataDirPath,
@@ -988,7 +1132,17 @@ const app = ConsoleApp.buildRunner({
     now: function () { return new Date(); },
     pid: process.pid,
     out: writeOut,
-    waitForExit: makeWaitForExit
+    waitForExit: makeWaitForExit,
+    // The console commands. stdin is null when there is no readable console, and the
+    // command loop then never attaches (see ConsoleApp).
+    stdin: consoleStdin(),
+    settings: showSettings,
+    setOption: setOption,
+    restart: restartRuntime,
+    stop: function () { signals.requestStop(); },
+    currentModelId: function () {
+        return lastStartRecord && lastStartRecord.modelId ? lastStartRecord.modelId : null;
+    }
 });
 
 app.run(process.argv.slice(2)).then(function (code) {

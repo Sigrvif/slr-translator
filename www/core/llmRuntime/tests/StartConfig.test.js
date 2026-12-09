@@ -51,6 +51,14 @@ test("maps the recorded settings onto a manager config patch without touching an
         moeCacheMinMib: 256,
         // The squeezed MoE placement is on unless explicitly off.
         moeSqueezedKv: true,
+        // Flash attention and the fork's further server-level knobs, in their resting values:
+        // the shipped flash-attn "on", and "unset" (null/false) for every knob the options
+        // card leaves empty, which the child then receives as no flag at all.
+        flashAttn: "on",
+        moeCacheCpuShare: null,
+        fitCtxMin: undefined,
+        cpuMask: null, cpuRange: null, cpuMaskBatch: null, cpuRangeBatch: null,
+        cpuStrict: false, cpuPrio: null, cpuPoll: null,
         modelsMax: 2, sleepIdleSeconds: 300, threads: 6, threadsBatch: 3,
         waitIdleSeconds: DEFAULT_CONFIG.waitIdleSeconds,
         port: 4567, backendPreference: "cuda", libDir: null,
@@ -898,4 +906,131 @@ test("the squeezed MoE opt-out survives the mapping only as a real false", () =>
         assert.strictEqual(cfg.managerConfigPatch.moeSqueezedKv, want, String(value));
         assert.strictEqual(cfg.moeSqueezedKv, want, String(value));
     }
+});
+
+// --- The fork's further options ---------------------------------------------------------
+
+test("the new server-level settings validate and land on the patch", () => {
+    const cfg = build({ opts: {
+        flashAttn: "off", moeCacheCpuShare: "0.5", fitCtxMin: 2048,
+        cpuMask: "00ff", cpuRange: "0-7", cpuMaskBatch: "junk!!", cpuRangeBatch: "8-15",
+        cpuStrict: true, cpuPrio: "-1", cpuPoll: 300
+    } });
+    const p = cfg.managerConfigPatch;
+    assert.strictEqual(p.flashAttn, "off");
+    assert.strictEqual(p.moeCacheCpuShare, 0.5);
+    assert.strictEqual(p.fitCtxMin, 2048);
+    assert.strictEqual(p.cpuMask, "00ff");
+    assert.strictEqual(p.cpuRange, "0-7");
+    assert.strictEqual(p.cpuMaskBatch, null, "a junk mask is dropped");
+    assert.strictEqual(p.cpuRangeBatch, "8-15");
+    assert.strictEqual(p.cpuStrict, true);
+    assert.strictEqual(p.cpuPrio, -1);
+    assert.strictEqual(p.cpuPoll, null, "an out-of-range polling level is dropped");
+});
+
+test("unknown flash-attn values restore the shipped on", () => {
+    assert.strictEqual(build({ opts: { flashAttn: "maybe" } }).managerConfigPatch.flashAttn, "on");
+    assert.strictEqual(build({ opts: {} }).managerConfigPatch.flashAttn, "on");
+    assert.strictEqual(build({ opts: { flashAttn: "auto" } }).managerConfigPatch.flashAttn, "auto");
+});
+
+test("a MoE cache share outside 0-1 is dropped, 0 stays unset", () => {
+    assert.strictEqual(build({ opts: { moeCacheCpuShare: 1.5 } }).managerConfigPatch.moeCacheCpuShare, null);
+    assert.strictEqual(build({ opts: { moeCacheCpuShare: 0 } }).managerConfigPatch.moeCacheCpuShare, null);
+    assert.strictEqual(build({ opts: { moeCacheCpuShare: "" } }).managerConfigPatch.moeCacheCpuShare, null);
+    assert.strictEqual(build({ opts: { moeCacheCpuShare: 0.25 } }).managerConfigPatch.moeCacheCpuShare, 0.25);
+});
+
+test("an n-gram specTypeOverride forces the family and drops the detected draft", () => {
+    const target = entry("m1.gguf", { draftPath: "/models/draft.gguf", specType: "draft-dspark", mtpCapable: false });
+    const cfg = build({
+        opts: { modelId: "m1.gguf" },
+        profiles: { "m1.gguf": { specTypeOverride: "ngram-simple", draftMax: 5, draftMin: 1 } },
+        entries: [target]
+    });
+    assert.strictEqual(cfg.tunedTarget.specType, "ngram-simple");
+    assert.strictEqual(cfg.tunedTarget.draftPath, undefined, "the detected draft is not served");
+    assert.strictEqual(cfg.tunedTarget.mtpCapable, undefined);
+    assert.strictEqual(cfg.tunedTarget.specDraftNMax, 5, "the token bounds still apply");
+    assert.strictEqual(cfg.tunedTarget.specDraftNMin, 1);
+    const args = ModelArgs.buildModelArgs(cfg.tunedTarget, { host: "127.0.0.1", port: 8730 });
+    assert.ok(args.indexOf("--spec-type") !== -1 && args[args.indexOf("--spec-type") + 1] === "ngram-simple");
+    assert.strictEqual(args.indexOf("--model-draft"), -1);
+});
+
+test("specMode off still wins over an n-gram override", () => {
+    const cfg = build({
+        opts: { modelId: "m1.gguf" },
+        profiles: { "m1.gguf": { specMode: "off", specTypeOverride: "ngram-simple" } }
+    });
+    assert.strictEqual(cfg.tunedTarget.specType, undefined);
+    const args = ModelArgs.buildModelArgs(cfg.tunedTarget, { host: "127.0.0.1", port: 8730 });
+    assert.strictEqual(args.indexOf("--spec-type"), -1);
+});
+
+test("the served model's extra shards and LoRA files are checked at start", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slr-extras-"));
+    const real = path.join(dir, "real.gguf");
+    fs.writeFileSync(real, "x");
+    assert.throws(
+        () => build({ opts: { modelId: "m1.gguf" }, profiles: { "m1.gguf": { extraShards: " /nope/engram.gguf " } } }),
+        /The extra shard file does not exist: \/nope\/engram\.gguf/
+    );
+    assert.throws(
+        () => build({ opts: { modelId: "m1.gguf" }, profiles: { "m1.gguf": { lora: "/nope/adapter.gguf" } } }),
+        /The LoRA adapter file does not exist: \/nope\/adapter\.gguf/
+    );
+    const ok = build({ opts: { modelId: "m1.gguf" }, profiles: { "m1.gguf": {
+        extraShards: " " + real + " ,  " + real,
+        lora: real + ":0.8," + real
+    } } });
+    assert.strictEqual(ok.tunedTarget.extraShards, real + "," + real, "the list is normalised");
+    assert.strictEqual(ok.tunedTarget.loraPlain, real);
+    assert.strictEqual(ok.tunedTarget.loraScaledList, real + ":0.8");
+    // A Windows-style path with a drive letter must not read as a scale.
+    const win = build({ opts: { modelId: "m1.gguf" }, profiles: { "m1.gguf": { lora: real } } });
+    assert.strictEqual(win.tunedTarget.loraPlain, real);
+    assert.strictEqual(win.tunedTarget.loraScaledList, undefined);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a metadata override merges over the expert override and validates its parts", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slr-ovkv-"));
+    const modelPath = path.join(dir, "m1.gguf");
+    writeTinyGguf(modelPath, "llama", 8, 4);
+    const cfg = build({
+        opts: { modelId: "m1.gguf" },
+        profiles: { "m1.gguf": { expertCount: 6, overrideKv: "llama.context_length=int:65536,rope.scaling=float:1.5" } },
+        entries: [entry("m1.gguf", { modelPath: modelPath })]
+    });
+    assert.deepStrictEqual(cfg.tunedTarget.overrideKv, {
+        "llama.expert_used_count": "int:6",
+        "llama.context_length": "int:65536",
+        "rope.scaling": "float:1.5"
+    });
+    assert.throws(
+        () => build({ opts: { modelId: "m1.gguf" }, profiles: { "m1.gguf": { overrideKv: "nope" } } }),
+        /Invalid metadata override "nope"/
+    );
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("the per-model fork fields ride the profile onto the entry", () => {
+    const cfg = build({
+        opts: { modelId: "m1.gguf" },
+        profiles: { "m1.gguf": { nCpuFfn: 6, swaFull: true, mmprojOffload: false,
+            imageMinTokens: 64, imageMaxTokens: 4096, ngramSizeN: 10 } }
+    });
+    const t = cfg.tunedTarget;
+    assert.strictEqual(t.nCpuFfn, 6);
+    assert.strictEqual(t.swaFull, true);
+    assert.strictEqual(t.mmprojOffload, false);
+    assert.strictEqual(t.imageMinTokens, 64);
+    assert.strictEqual(t.imageMaxTokens, 4096);
+    assert.strictEqual(t.ngramSizeN, 10);
+    // A dense model with no mmproj still carries mmprojOffload false; ModelArgs only emits
+    // the flag beside an actual projector.
+    const args = ModelArgs.buildModelArgs(t, { host: "127.0.0.1", port: 8730 });
+    assert.strictEqual(args.indexOf("--no-mmproj-offload"), -1);
 });

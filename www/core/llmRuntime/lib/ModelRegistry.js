@@ -75,9 +75,13 @@ function loadRegistry({ registryPath, fs, onError }) {
 // tests inject detection without real GGUF bytes.
 function buildModelEntries({ modelsDir, registryPath, fs, onError, readInfo }) {
     if (!modelsDir || !fs || !fs.existsSync(modelsDir)) return [];
-    let names;
+    // Subfolders included: the folder is the user's namespace for release trees whose sidecar
+    // files share generic names, and each file's id is its path RELATIVE to the models
+    // directory (flat files keep their bare-filename ids, so nothing stored by an older
+    // install breaks).
+    let files;
     try {
-        names = fs.readdirSync(modelsDir);
+        files = ModelInfo.listGgufFiles({ modelsDir: modelsDir, fs: fs });
     } catch (err) {
         report(onError, err);
         return [];
@@ -87,10 +91,12 @@ function buildModelEntries({ modelsDir, registryPath, fs, onError, readInfo }) {
         return ModelInfo.readModelFile({ filePath: filePath, fs: fs });
     };
     const all = [];
-    for (let i = 0; i < names.length; i++) {
-        if (!/\.gguf$/i.test(names[i])) continue;
-        const info = read(nodePath.join(modelsDir, names[i]));
-        if (info) all.push(info);
+    for (let i = 0; i < files.length; i++) {
+        const info = read(files[i].path);
+        if (info) {
+            info.id = files[i].id;
+            all.push(info);
+        }
     }
     // Every classified file by id, so an entry can consult its paired draft's own facts.
     const infoById = {};

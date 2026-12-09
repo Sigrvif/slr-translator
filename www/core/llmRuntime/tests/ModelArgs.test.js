@@ -320,3 +320,97 @@ test("the lazy mode for the cold per-layer embeddings is a real argument of ever
     const bare = ModelArgs.buildModelArgs(ENTRY, GLOBALS);
     assert.strictEqual(bare.indexOf("--lazy-mode"), -1);
 });
+
+// --- The fork's further options ---------------------------------------------------------
+
+test("the new server-level knobs reach the child only when set", () => {
+    const g = Object.assign({}, GLOBALS, {
+        flashAttn: "auto", moeCacheCpuShare: 0.25, fitCtxMin: 2048,
+        cpuMask: "00ff", cpuRange: "0-7", cpuMaskBatch: "ff00", cpuRangeBatch: "8-15",
+        cpuStrict: true, cpuPrio: -1, cpuPoll: 30
+    });
+    const a = ModelArgs.buildModelArgs(ENTRY, g);
+    for (const [flag, value] of [["--flash-attn", "auto"], ["--moe-cache-cpu-share", "0.25"],
+        ["--fit-ctx", "2048"], ["--cpu-mask", "00ff"], ["--cpu-range", "0-7"],
+        ["--cpu-mask-batch", "ff00"], ["--cpu-range-batch", "8-15"], ["--cpu-strict", "1"],
+        ["--prio", "-1"], ["--poll", "30"]]) {
+        assert.ok(has(a, flag, value), flag + " must be emitted with " + value);
+    }
+});
+
+test("unset server-level knobs are omitted, and a zero MoE share stays omitted", () => {
+    const a = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, {
+        flashAttn: "on", moeCacheCpuShare: 0, fitCtxMin: null, cpuMask: null, cpuRange: null,
+        cpuMaskBatch: null, cpuRangeBatch: null, cpuStrict: false, cpuPrio: null, cpuPoll: null
+    }));
+    for (const flag of ["--moe-cache-cpu-share", "--fit-ctx", "--cpu-mask", "--cpu-range",
+        "--cpu-mask-batch", "--cpu-range-batch", "--cpu-strict", "--prio", "--poll"]) {
+        assert.strictEqual(a.indexOf(flag), -1, flag + " must be omitted when unset");
+    }
+    // The shipped flash-attn "on" is named explicitly, as it always was.
+    assert.ok(has(a, "--flash-attn", "on"));
+    // An out-of-range priority or polling level is dropped, never forwarded.
+    const bad = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, { cpuPrio: 9, cpuPoll: 300 }));
+    assert.strictEqual(bad.indexOf("--prio"), -1);
+    assert.strictEqual(bad.indexOf("--poll"), -1);
+});
+
+test("dense FFN offload, the full SWA cache and the projector opt-out are per model", () => {
+    const a = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, {
+        nCpuFfn: 6, swaFull: true, mmprojPath: "/models/mmproj.gguf", mmprojOffload: false,
+        imageMinTokens: 64, imageMaxTokens: 4096
+    }), GLOBALS);
+    for (const [flag, value] of [["-ncffn", 6], ["--swa-full", undefined], ["--no-mmproj-offload", undefined],
+        ["--image-min-tokens", 64], ["--image-max-tokens", 4096]]) {
+        assert.ok(has(a, flag, value), flag + " must be emitted");
+    }
+});
+
+test("extra shards ride --shard as one comma-separated list", () => {
+    const a = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, { extraShards: "/ssd/engram.gguf,/other/more.gguf" }), GLOBALS);
+    assert.ok(has(a, "--shard", "/ssd/engram.gguf,/other/more.gguf"));
+    assert.strictEqual(ModelArgs.buildModelArgs(ENTRY, GLOBALS).indexOf("--shard"), -1);
+});
+
+test("LoRA adapters split by form: plain paths on --lora, scaled pairs on --lora-scaled", () => {
+    const both = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, {
+        loraPlain: "/lora/a.gguf", loraScaledList: "/lora/b.gguf:0.8,/lora/c.gguf:1.25"
+    }), GLOBALS);
+    assert.ok(has(both, "--lora", "/lora/a.gguf"));
+    assert.ok(has(both, "--lora-scaled", "/lora/b.gguf:0.8,/lora/c.gguf:1.25"));
+    const none = ModelArgs.buildModelArgs(ENTRY, GLOBALS);
+    assert.strictEqual(none.indexOf("--lora"), -1);
+    assert.strictEqual(none.indexOf("--lora-scaled"), -1);
+});
+
+test("an n-gram spec type emits the family's own arguments and never a draft model", () => {
+    const simple = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, {
+        specType: "ngram-simple", ngramSizeM: 32, ngramSizeN: 8, ngramMinHits: 2, specDraftNMax: 4
+    }), GLOBALS);
+    assert.ok(has(simple, "--spec-type", "ngram-simple"));
+    assert.ok(has(simple, "--spec-ngram-simple-size-m", 32));
+    assert.ok(has(simple, "--spec-ngram-simple-size-n", 8));
+    assert.ok(has(simple, "--spec-ngram-simple-min-hits", 2));
+    assert.ok(has(simple, "--spec-draft-n-max", 4), "the token bounds still apply");
+    assert.strictEqual(simple.indexOf("--model-draft"), -1);
+    assert.strictEqual(simple.indexOf("--spec-draft-ngl"), -1);
+
+    const mod = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, {
+        specType: "ngram-mod", ngramModMin: 16, ngramModMax: 48, ngramModMatch: 32
+    }), GLOBALS);
+    assert.ok(has(mod, "--spec-type", "ngram-mod"));
+    assert.ok(has(mod, "--spec-ngram-mod-n-min", 16));
+    assert.ok(has(mod, "--spec-ngram-mod-n-max", 48));
+    assert.ok(has(mod, "--spec-ngram-mod-n-match", 32));
+    assert.strictEqual(mod.indexOf("--spec-ngram-simple-size-m"), -1);
+
+    const cache = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, {
+        specType: "ngram-cache", ngramLookupStatic: "/cache/static.bin", ngramLookupDynamic: "/cache/dyn.bin"
+    }), GLOBALS);
+    assert.ok(has(cache, "--lookup-cache-static", "/cache/static.bin"));
+    assert.ok(has(cache, "--lookup-cache-dynamic", "/cache/dyn.bin"));
+
+    // The tuners of a family that is not active are never emitted.
+    const untuned = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, { specType: "ngram-simple", ngramModMatch: 32 }), GLOBALS);
+    assert.strictEqual(untuned.indexOf("--spec-ngram-mod-n-match"), -1);
+});

@@ -112,6 +112,25 @@ runtime in SLR Translator, then run it again. The recorded model is preferred, b
 hard requirement: if that model file is no longer on disk, the launcher serves another
 available model rather than failing - a model with a paired draft first, otherwise the first
 GGUF file in the model folder. It fails only when the folder holds no GGUF files at all.</p>
+<p>While the runtime serves, the console also takes commands. They adjust the recorded options
+without opening SLR Translator: <code>settings</code> shows the saved options,
+<code>set &lt;option&gt; &lt;value&gt;</code> changes one (for example
+<code>set context 32768</code>, <code>set gpu-layers auto</code>,
+<code>set kv-offload on</code>), <code>restart</code> reloads the model with the saved
+options, <code>status</code> prints the full status block on demand, and <code>stop</code>
+stops the runtime - <code>help</code> lists every command and every settable option.
+A change is a start-time argument, so it never disturbs the running server: it is saved to
+<code>laststart.json</code> at once, and the next <code>restart</code> applies it (the model
+reloads, which takes a start's worth of time). The per-model options - context length, KV
+cache type, GPU layers, MoE cache, experts - apply to the model the launcher is serving, so
+a <code>set model</code> typed before them orders them correctly; the rest (KV placement,
+cold storage streaming, the MoE cache floor, squeezed KV, threads, the fit margin, the
+backend) are server-wide. Speculation and projector settings stay editor-only.</p>
+<div class="note">Typed commands and live status output share one console, so a status line
+may print while you are typing - the line you are typing still arrives complete. Console
+changes are used again by SLR Runtime itself, but they are not the editor's settings: the
+next start from SLR Translator records its own options over them, exactly as the launcher
+has always used the last recorded start.</div>
 <p>The port is <b>1234</b> by default, the same convention other local-inference tools such as
 LM Studio use. It is the <b>Local runtime port</b> option in the Bundled Local Runtime card,
 and the same port is used no matter which side starts the runtime. A taken port is never
@@ -580,6 +599,22 @@ reads each GGUF's <b>own file content</b>, so a draft, MTP head or projector sit
 automatically with the target model it belongs to. A normal setup needs nothing configured;
 the runtime rebuilds each model's own server arguments from the detected pairings on every
 start.</p>
+<p><b>Subfolders are part of the model folder.</b> Many releases ship sidecar files with
+identical generic names (two models whose vision heads both come as
+<code>mmproj-Florence-2B.gguf</code> cannot sit next to each other in one flat folder at all),
+so the scan walks subfolders too, and a nested file's id is its path relative to the models
+directory (<code>Qwen4/model.gguf</code>) - flat files keep the bare filenames they always had,
+so nothing an existing install has stored changes meaning. Pairing gains a <b>same-folder
+rule</b> with it: files shipped in the model's own folder pair with that model even when their
+names carry no release tokens, which is exactly the generic-vision-head case, while a file in
+another folder still needs content or name evidence to claim a model. The pickers, the console
+and the saved settings all show and store the folder path where there is one; a
+<code>drafts.json</code> entry may name a nested draft the same way
+(<code>"draft": "Qwen4/dspark-Inkling-2-Mini-Q4_0.gguf"</code>). Draft pairing also reads the
+second loop-key vocabulary the UD requants declare (<code>num_loops</code> /
+<code>loop.core_start</code> / <code>loop.core_end</code> beside the compact quants'
+<code>loop.start</code> / <code>loop.end</code> / <code>loop.count</code>), so a release's
+DSpark draft now pairs with those files automatically instead of only through a forced pick.</p>
 <table>
 	<tr><th>File</th><th>What it is, and how the runtime detects it</th></tr>
 	<tr>
@@ -673,6 +708,34 @@ which GGUF the bundled runtime serves; the list fills in automatically, and
 or removing files. Your choice is remembered in <code>data/llama/selected.json</code>. If a file
 changes or is removed, a paired model is preferred and otherwise the first model in the list is
 used.</p>
+<p>The <b>Speculative decoding</b> picker also offers the pinned engine's <b>n-gram</b> families -
+<code>n-gram (simple)</code>, <code>n-gram (map-k)</code>, <code>n-gram (map-k4v)</code>,
+<code>n-gram (mod)</code> and <code>n-gram (lookup cache)</code>. These draft from n-grams of the
+context itself and need no draft model at all, which makes them interesting for translation work:
+repeated lines, glossary terms and shared phrasing are exactly what an n-gram drafter can predict.
+They force the family for that model (the detected draft stays unused, and the engine's own
+defaults apply unless you tune the per-model <b>n-gram size M / size N / minimum hits</b>,
+<b>n-gram mod</b> or <b>lookup cache</b> fields beneath the draft token counts); <b>Auto</b>
+returns to detection. Whether an n-gram family beats a trained draft is a per-model question -
+watch the status line's throughput and draft acceptance numbers.</p>
+<p>The engine's remaining knobs are exposed too. Server-wide, in the Bundled Local Runtime card:
+<b>flash attention</b> (shipped <code>on</code>; required by the quantized KV cache types),
+the <b>MoE cache CPU share</b> (the fraction of cache misses the CPU computes from its own
+experts instead of fetching them over the bus), the <b>fit context floor</b> (how far the
+loader's own fit may lower the context when it makes room), and the CPU affinity and scheduling
+set - <b>CPU affinity mask / range</b> for the generation and batch threads separately (a hex
+mask or a <code>lo-hi</code> core range, worth trying on hybrid and multi-CCD processors),
+<b>strict CPU placement</b>, <b>thread priority</b> and the <b>polling level</b>. Per model, in
+the Models panel: <b>Dense FFN layers on CPU</b> (<code>-ncffn</code>, the dense-model
+counterpart of the MoE layer split), <b>Full-size SWA cache</b> (<code>--swa-full</code>), the
+<b>Projector on GPU</b> switch and <b>Vision: minimum / maximum image tokens</b> for models with
+a vision projector, <b>Extra shards</b>, <b>LoRA adapters</b> and free-form <b>Metadata
+overrides</b> (<code>key=TYPE:VALUE</code> entries on <code>--override-kv</code>, which also
+cover the rope/YaRN knobs). <b>Extra shards</b> is the clean way to keep a model's cold
+per-layer-embeddings tensor - the Qwen4 engram - on another drive: point the field at the
+unsloth-supplied engram shard instead of renaming files in the models folder; the shard list,
+LoRA files and metadata overrides of the model being served are checked at start, so a typo is
+reported immediately.</p>
 <p>The <b>Local runtime status</b> line (and the <b>Runtime Status</b> button) reports the
 context size and KV cache type the running server was started with, where the KV cache lives
 (unified or per-slot, in VRAM or system RAM), how the model is placed (<b>Offload:</b> GPU
