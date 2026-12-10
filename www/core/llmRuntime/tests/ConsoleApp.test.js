@@ -671,6 +671,90 @@ test("set without a value is refused before the launcher is called", async () =>
     assert.match(deps.lines.join("\n"), /set needs an option and a value/);
 });
 
+// `unload [model]` / `load [model]`: the launcher resolves the name, so the console hands
+// over exactly what was typed (null when no name was given) and prints the answer's terms.
+test("unload hands the launcher the typed name (or null) and prints what was freed", async () => {
+    const calls = [];
+    const deps = serveDeps({
+        unload: (input) => { calls.push(input); return { unloaded: ["a.gguf"], busy: ["b.gguf"] }; }
+    });
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("unload a.gguf");
+    await settle();
+    deps.stdin.push("unload");
+    await settle();
+    deps.resolveExit();
+    await run;
+    assert.deepStrictEqual(calls, ["a.gguf", null]);
+    assert.match(deps.lines.join("\n"),
+        /Unloaded: a\.gguf\. Left up \(a request is in flight\): b\.gguf\./);
+});
+
+test("unload with nothing loaded says so, and a failure reports and keeps the console up", async () => {
+    let n = 0;
+    const deps = serveDeps({
+        unload: () => { n += 1; if (n === 1) return { unloaded: [], busy: [] }; throw new Error("the runtime is not serving"); }
+    });
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("unload");
+    await settle();
+    deps.stdin.push("unload");
+    await settle();
+    // The chain survived the failed handler: the next command still runs.
+    deps.stdin.push("settings");
+    await settle();
+    deps.resolveExit();
+    await run;
+    const printed = deps.lines.join("\n");
+    assert.match(printed, /Nothing was loaded, so there was nothing to unload\./);
+    assert.match(printed, /The unload failed: the runtime is not serving/);
+    // The next command ran after the failure (the harness's makeDeps wires no settings).
+    assert.match(printed, /The settings are not available in this runtime\./);
+});
+
+test("load prints what it loaded, and an already-loaded model is said so", async () => {
+    const calls = [];
+    const deps = serveDeps({
+        load: (input) => {
+            calls.push(input);
+            return input === "a.gguf" ? { loaded: "a.gguf", alreadyLoaded: false }
+                                      : { loaded: "b.gguf", alreadyLoaded: true };
+        }
+    });
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("load a.gguf");
+    await settle();
+    deps.stdin.push("load b.gguf");
+    await settle();
+    deps.resolveExit();
+    await run;
+    assert.deepStrictEqual(calls, ["a.gguf", "b.gguf"]);
+    const printed = deps.lines.join("\n");
+    assert.match(printed, /Loading a\.gguf - a large model can take a while\.\.\./);
+    assert.match(printed, /Loaded a\.gguf\./);
+    assert.match(printed, /b\.gguf was already loaded\./);
+});
+
+test("unload and load without the launcher's handlers answer honestly", async () => {
+    const deps = serveDeps();
+    delete deps.unload;
+    delete deps.load;
+    const run = ConsoleApp.buildRunner(deps).run([]);
+    await settle();
+    deps.stdin.push("unload");
+    await settle();
+    deps.stdin.push("load");
+    await settle();
+    deps.resolveExit();
+    await run;
+    const printed = deps.lines.join("\n");
+    assert.match(printed, /Unloading from the console is not available in this runtime\./);
+    assert.match(printed, /Loading from the console is not available in this runtime\./);
+});
+
 test("restart restarts through the launcher, follows the new model and refreshes the record", async () => {
     const deps = serveDeps({
         restart: async () => ({ modelId: "m2", baseUrl: "http://127.0.0.1:1235", port: 1235, serverPid: 99, serverPids: [99] }),

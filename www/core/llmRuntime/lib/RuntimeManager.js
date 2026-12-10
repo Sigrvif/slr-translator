@@ -294,6 +294,9 @@ class RuntimeManager {
         // Last time a request was routed to each loaded model (ms). Drives the idle-unload
         // policy; 0/absent sleepIdleSeconds means the map is never swept.
         this._lastUsed = {};
+        // The start's resolvable models, by id. POST /load resolves the entry it must start
+        // from here; cleared wherever the children are, so a stopped runtime cannot serve one.
+        this._entries = {};
         this._idleTimer = null;
         this._lastChildId = null;
         this._defaultId = "";
@@ -788,6 +791,90 @@ class RuntimeManager {
         });
     }
 
+    // --- Explicit unload and load (the tool-call harness use case) --------------------------
+    //
+    // An API caller on the same machine can free a loaded model's RAM and VRAM without
+    // switching models and without stopping the runtime: POST /unload stops the child (the
+    // next request for the model starts it again, in full), and POST /load starts a model
+    // ahead of the first request so a harness can prewarm it after its tool call ends.
+    // This is the idle-unload sweep's stop on demand: the pool removes the model, the
+    // child's exit drops its port mapping and cached documents, and the door stays up.
+
+    // Wait for the stopped child's exit to actually land. pool.stop only queues the kill;
+    // the API answer means "the memory is free" only once the process is gone. Bounded, so
+    // a wedged kill cannot hang the caller forever - and the pool has already removed the
+    // model either way, so the runtime's own state is correct regardless.
+    _awaitChildExit(id, capMs) {
+        const record = this.children && this.children[id];
+        if (!record || !record.server || !record.server.exitPromise) return Promise.resolve();
+        return new Promise(function (resolve) {
+            let settled = false;
+            const done = function () { if (!settled) { settled = true; resolve(); } };
+            const timer = setTimeout(done, capMs || 15000);
+            if (timer && typeof timer.unref === "function") timer.unref();
+            Promise.resolve(record.server.exitPromise).then(function () { clearTimeout(timer); done(); },
+                function () { clearTimeout(timer); done(); });
+        });
+    }
+
+    // Stop `id`'s child, or every loaded child when `id` is absent. A model with a request
+    // in flight is reported busy instead of stopped: the caller wants memory now, but a
+    // generation it does not know about is not ours to truncate - the busy list is the
+    // signal to retry once that request has ended. Unloading an unloaded model is a
+    // success with nothing to do, so a retry after a race is harmless.
+    async unloadModel(id) {
+        if (this.state.status !== "ready" || !this.pool) {
+            throw new Error("The runtime is not serving, so there is no model to unload.");
+        }
+        const wanted = (id === undefined || id === null || id === "") ? null : String(id);
+        if (wanted !== null && (!this._entries || !this._entries[wanted])) {
+            throw new Error("unknown model: " + wanted);
+        }
+        const pool = this.pool;
+        const targets = wanted ? [wanted] : pool.loadedIds().slice();
+        const result = { unloaded: [], busy: [] };
+        for (let i = 0; i < targets.length; i++) {
+            const target = targets[i];
+            if (pool.loadedIds().indexOf(target) === -1) continue;
+            const active = (this.frontDoor && typeof this.frontDoor.activeRequests === "function")
+                ? this.frontDoor.activeRequests(target) : 0;
+            if (active > 0) { result.busy.push(target); continue; }
+            await pool.stop(target);
+            await this._awaitChildExit(target);
+            result.unloaded.push(target);
+        }
+        return result;
+    }
+
+    // Start `id`'s child now, ahead of the first request. Already-loaded is a success (the
+    // pool refreshes its recency, which also shields the model from eviction). A cold load
+    // resolves when the child reports healthy - minutes for a large model, so the request
+    // stays open that long by design.
+    async loadModel(id) {
+        if (this.state.status !== "ready" || !this.pool) {
+            throw new Error("The runtime is not serving, so there is no model to load.");
+        }
+        const wanted = String(id === undefined || id === null ? "" : id);
+        const entry = this._entries ? this._entries[wanted] : null;
+        if (!entry) throw new Error("unknown model: " + wanted);
+        const already = this.pool.loadedIds().indexOf(wanted) !== -1;
+        try {
+            await this.pool.ensure(wanted, entry);
+        } catch (err) {
+            // Surface the failed child's own stderr, in full - the same account a request
+            // that triggers the load receives (see ensureModel's wiring).
+            const tail = this._stderrTail(wanted);
+            const wrapped = new Error(tail || (err && err.message) || "failed to load");
+            wrapped.cause = err;
+            wrapped.stderrTail = tail;
+            throw wrapped;
+        }
+        // A load the caller asked for counts as a use, exactly like the start preload: the
+        // idle sweep must not stop a freshly loaded model on its first tick.
+        this._touchUse(wanted);
+        return { loaded: wanted, alreadyLoaded: already };
+    }
+
     async start(models, opts) {
         if (this.state.status === "starting" || this.state.status === "ready") {
             throw new Error(`Runtime is already ${this.state.status}`);
@@ -800,6 +887,7 @@ class RuntimeManager {
         this._lastUsed = {};
             this._childProps = {};
             this._reasoningCaps = {};
+            this._entries = {};
             this._set({ status: "starting", error: null, note: null });
         let door = null;
         let pool = null;
@@ -941,6 +1029,7 @@ class RuntimeManager {
                 const entry = resolvedModels[i];
                 if (entry && entry.id) { entryById[entry.id] = entry; ids.push(entry.id); }
             }
+            this._entries = entryById;
             this._defaultId = (opts && opts.defaultId) ? String(opts.defaultId) : (ids[0] || "");
 
             const self = this;
@@ -1171,6 +1260,11 @@ class RuntimeManager {
                         throw wrapped;
                     });
                 },
+                // The control routes (POST /unload and /load): the same stop the idle sweep
+                // makes, on demand, and a start ahead of the first request. Absent `id`
+                // unloads every loaded model.
+                unloadModel: function (id) { return self.unloadModel(id); },
+                loadModel: function (id) { return self.loadModel(id); },
                 // Read-only: must never start a model as a side effect of a status read.
                 loadedPort: function (id) {
                     if (pool.loadedIds().indexOf(id) === -1) return null;
@@ -1280,6 +1374,7 @@ class RuntimeManager {
             this._childProps = {};
             this._reasoningCaps = {};
             this._lastUsed = {};
+            this._entries = {};
             this._lastChildId = null;
             this._defaultId = "";
             this._resolveExit();
@@ -1342,6 +1437,7 @@ class RuntimeManager {
         this._childProps = {};
         this._reasoningCaps = {};
         this._lastUsed = {};
+        this._entries = {};
         this._lastChildId = null;
         this._defaultId = "";
         this.server = null;

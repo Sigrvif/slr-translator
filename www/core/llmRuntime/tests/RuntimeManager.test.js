@@ -74,7 +74,14 @@ function makeDeps(overrides) {
                 // so the stderr-tail capture is exercised.
                 emitLog(stream, text) { if (opts && typeof opts.onLog === "function") opts.onLog(stream, text); },
                 start() { this.started = true; },
-                async stop(stopOpts) { this.stopped = true; this.stopOpts = stopOpts; this.running = false; }
+                // A real ServerProcess.stop only resolves once the child has exited (it waits
+                // on the kill tree and the exit promise), so the fake settles its exit here:
+                // POST /unload's answer means "the process is gone", and the exit-wiring
+                // assertions below read that settled promise.
+                async stop(stopOpts) {
+                    this.stopped = true; this.stopOpts = stopOpts; this.running = false;
+                    this._exit({ code: 0, signal: null });
+                }
             };
             servers.push(server);
             return server;
@@ -1131,6 +1138,148 @@ test("with idle unload 0 a loaded child is never stopped", async () => {
         assert.deepStrictEqual(manager.pool.loadedIds(), ["a.gguf"]);
         assert.strictEqual(deps._servers.length, 1);
         assert.strictEqual(manager._idleTimer, null, "no sweep is scheduled when idle unload is off");
+    } finally {
+        await manager.stop();
+    }
+});
+
+// --- Explicit unload and load over the API (the tool-call harness use case) ---------------
+//
+// A harness on the same machine frees a loaded model's memory around a heavy tool call:
+// POST /unload stops the child without a switch and without stopping the runtime, and
+// POST /load starts it again ahead of the next request. The answer to /unload means "the
+// process is gone", which is why the fakes above settle their exit promise on stop.
+
+test("POST /unload stops the loaded child, keeps the door up, and a request reloads", async () => {
+    const deps = makeDeps();
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "a.gguf", contextSize: 4096 }], { defaultId: "a.gguf" });
+    try {
+        const res = await request(state.port, "POST", "/unload");
+        assert.strictEqual(res.status, 200);
+        assert.deepStrictEqual(JSON.parse(res.text), { unloaded: ["a.gguf"], busy: [] });
+        assert.strictEqual(deps._servers[0].stopped, true, "the child must be stopped");
+        assert.deepStrictEqual(manager.pool.loadedIds(), [], "the door stays up with nothing resident");
+        const health = await getJson(state.port, "/health");
+        assert.strictEqual(health.status, 200, "the runtime itself is not gone, only the model");
+        // The next request for the model starts a fresh child, exactly as after an idle unload.
+        await request(state.port, "POST", "/v1/chat/completions",
+            { model: "a.gguf", messages: [{ role: "user", content: "hi" }] });
+        assert.strictEqual(deps._servers.length, 2);
+        assert.deepStrictEqual(manager.pool.loadedIds(), ["a.gguf"]);
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("POST /unload names one model, is idempotent, 404s an unknown name, and answers all when asked", async () => {
+    const deps = makeDeps({
+        config: { platformKey: "linux-x64", modelsDir: "/models", port: 0, modelsMax: 2 }
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start(
+        [{ id: "a.gguf", contextSize: 4096 }, { id: "b.gguf", contextSize: 4096 }],
+        { defaultId: "a.gguf" }
+    );
+    try {
+        await request(state.port, "POST", "/v1/chat/completions",
+            { model: "b.gguf", messages: [{ role: "user", content: "hi" }] });
+        assert.deepStrictEqual(manager.pool.loadedIds().slice().sort(), ["a.gguf", "b.gguf"]);
+        const res = await request(state.port, "POST", "/unload", { model: "a.gguf" });
+        assert.strictEqual(res.status, 200);
+        assert.deepStrictEqual(JSON.parse(res.text), { unloaded: ["a.gguf"], busy: [] });
+        assert.deepStrictEqual(manager.pool.loadedIds(), ["b.gguf"], "only the named model went down");
+        // Unloading an unloaded model is a success with nothing to do: a retry after a race.
+        const again = await request(state.port, "POST", "/unload", { model: "a.gguf" });
+        assert.strictEqual(again.status, 200);
+        assert.deepStrictEqual(JSON.parse(again.text), { unloaded: [], busy: [] });
+        // An unknown name is the same 404 every other route gives.
+        const unknown = await request(state.port, "POST", "/unload", { model: "nope.gguf" });
+        assert.strictEqual(unknown.status, 404);
+        // The remaining model unloads too; a further call has nothing left to free.
+        const rest = await request(state.port, "POST", "/unload");
+        assert.deepStrictEqual(JSON.parse(rest.text), { unloaded: ["b.gguf"], busy: [] });
+        const empty = await request(state.port, "POST", "/unload");
+        assert.deepStrictEqual(JSON.parse(empty.text), { unloaded: [], busy: [] });
+        // A GET is not an unload: it falls through to the pass-through like any other path.
+        const wrongMethod = await request(state.port, "GET", "/unload");
+        assert.notStrictEqual(wrongMethod.status, 200);
+    } finally {
+        await manager.stop();
+    }
+});
+
+// A model with a request in flight is reported busy instead of stopped: the caller wants
+// memory now, but a generation it does not know about is not ours to truncate. The real
+// streaming children prove the in-flight count is the genuine proxied-request count.
+test("POST /unload reports busy rather than stopping a model with a request in flight", async () => {
+    const backs = streamingBackends({ chunks: 6, intervalMs: 30 });
+    const deps = makeDeps({
+        createServer: backs.create,
+        waitForHealth: () => backs.servers[backs.servers.length - 1].listening.then(() => ({ status: 200 }))
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "a.gguf", contextSize: 4096 }], { defaultId: "a.gguf" });
+    try {
+        const aDone = streamRequest(state.port, "a.gguf");
+        while (manager.frontDoor.activeRequests("a.gguf") === 0) await new Promise((r) => setTimeout(r, 5));
+        const res = await request(state.port, "POST", "/unload");
+        assert.strictEqual(res.status, 200);
+        assert.deepStrictEqual(JSON.parse(res.text), { unloaded: [], busy: ["a.gguf"] });
+        assert.deepStrictEqual(manager.pool.loadedIds(), ["a.gguf"], "the child stays up while generating");
+        const a = await aDone;
+        assert.strictEqual(a.status, 200, "the stream itself was never touched");
+        // The stream has ended; the same call now unloads.
+        const after = await request(state.port, "POST", "/unload");
+        assert.deepStrictEqual(JSON.parse(after.text), { unloaded: ["a.gguf"], busy: [] });
+        assert.deepStrictEqual(manager.pool.loadedIds(), []);
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("POST /load starts a model ahead of the first request, and the default answers an empty body", async () => {
+    const deps = makeDeps();
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "a.gguf", contextSize: 4096 }], { defaultId: "a.gguf" });
+    try {
+        await request(state.port, "POST", "/unload");
+        assert.deepStrictEqual(manager.pool.loadedIds(), []);
+        const res = await request(state.port, "POST", "/load", { model: "a.gguf" });
+        assert.strictEqual(res.status, 200);
+        assert.deepStrictEqual(JSON.parse(res.text), { loaded: "a.gguf", alreadyLoaded: false });
+        assert.deepStrictEqual(manager.pool.loadedIds(), ["a.gguf"]);
+        assert.strictEqual(deps._servers.length, 2, "a fresh child was started by the load");
+        // Loading a loaded model is a success that starts nothing.
+        const again = await request(state.port, "POST", "/load", { model: "a.gguf" });
+        assert.strictEqual(again.status, 200);
+        assert.deepStrictEqual(JSON.parse(again.text), { loaded: "a.gguf", alreadyLoaded: true });
+        assert.strictEqual(deps._servers.length, 2);
+        // An unknown name is the same 404 every other route gives.
+        const unknown = await request(state.port, "POST", "/load", { model: "nope.gguf" });
+        assert.strictEqual(unknown.status, 404);
+        // Unload, then an empty body: the default (selected) model is the one that loads.
+        await request(state.port, "POST", "/unload");
+        const bare = await request(state.port, "POST", "/load");
+        assert.strictEqual(bare.status, 200);
+        assert.deepStrictEqual(JSON.parse(bare.text), { loaded: "a.gguf", alreadyLoaded: false });
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("unload and load refuse when the runtime is not serving, and an unknown name is refused", async () => {
+    const deps = makeDeps();
+    const manager = new RuntimeManager(deps);
+    await assert.rejects(() => manager.unloadModel(null), /not serving/);
+    await assert.rejects(() => manager.loadModel("a.gguf"), /not serving/);
+    await manager.start([{ id: "a.gguf", contextSize: 4096 }], { defaultId: "a.gguf" });
+    try {
+        await assert.rejects(() => manager.unloadModel("nope.gguf"), /unknown model/);
+        await assert.rejects(() => manager.loadModel("nope.gguf"), /unknown model/);
+        // The direct manager call carries the same unload semantics the route does.
+        const result = await manager.unloadModel(null);
+        assert.deepStrictEqual(result, { unloaded: ["a.gguf"], busy: [] });
     } finally {
         await manager.stop();
     }
@@ -2206,17 +2355,23 @@ function streamingBackends(options) {
             srv.on("connection", (s) => { sockets.add(s); s.on("close", () => sockets.delete(s)); });
             let resolveListening = null;
             const listening = new Promise((r) => { resolveListening = r; });
+            let resolveExit = null;
             const idx = servers.length;
             const server = {
                 opts: opts, child: { pid: 9500 + idx },
-                exitPromise: new Promise(() => {}),
+                exitPromise: new Promise((r) => { resolveExit = r; }),
                 listening: listening,
                 modelBuffers: { gpuMiB: 0, cpuMiB: 0, found: false },
                 start() { srv.listen(childPort, "127.0.0.1", resolveListening); },
                 stop() {
                     return new Promise((r) => {
                         sockets.forEach((s) => { try { s.destroy(); } catch (err) { /* gone */ } });
-                        srv.close(r);
+                        srv.close(() => {
+                            // A real child's exit settles its exit promise once the process is
+                            // gone; the fake mirrors that when its server has closed.
+                            if (resolveExit) resolveExit({ code: 0, signal: null });
+                            r();
+                        });
                     });
                 }
             };

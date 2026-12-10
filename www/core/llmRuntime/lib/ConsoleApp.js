@@ -58,6 +58,9 @@ const COMMANDS_HELP = [
     "  status                 print the full status block now",
     "  settings               show the saved runtime options",
     "  set <option> <value>   change one option (saved at once; a restart applies it)",
+    "  unload [model]         free a loaded model's memory (every loaded model when no",
+    "                         name is given; a model with a request in flight is left up)",
+    "  load [model]           load a model now, ahead of the first request",
     "  restart                reload the model with the saved options",
     "  stop                   stop the runtime",
     "  help                   this text",
@@ -82,6 +85,8 @@ function parseCommandLine(line) {
     if (name === "status") return { name: "status", args: args };
     if (name === "settings" || name === "show") return { name: "settings", args: args };
     if (name === "set") return { name: "set", args: args };
+    if (name === "unload") return { name: "unload", args: args };
+    if (name === "load") return { name: "load", args: args };
     if (name === "restart" || name === "reload" || name === "apply") return { name: "restart", args: args };
     if (name === "stop" || name === "exit" || name === "quit") return { name: "stop", args: args };
     return { name: "unknown", args: parts };
@@ -415,6 +420,17 @@ function buildRunner(deps) {
             // command cannot swallow every later one.
             busy = busy.then(handler, handler);
         }
+        // What `unload` did, in the result's own terms: what was freed, and what stayed up
+        // because a request was still in flight for it.
+        function describeUnloadResult(result) {
+            const r = result || {};
+            const unloaded = (r.unloaded || []).join(", ");
+            const busyIds = (r.busy || []).join(", ");
+            if (!unloaded && !busyIds) return "Nothing was loaded, so there was nothing to unload.";
+            if (unloaded && busyIds) return "Unloaded: " + unloaded + ". Left up (a request is in flight): " + busyIds + ".";
+            if (unloaded) return "Unloaded: " + unloaded + ".";
+            return "Nothing was unloaded - a request is in flight for: " + busyIds + ".";
+        }
         async function runCommand(cmd) {
             if (cmd.name === "help") { out(COMMANDS_HELP); return; }
             if (cmd.name === "status") { await printStatus(modelId, true); return; }
@@ -432,6 +448,27 @@ function buildRunner(deps) {
                 if (typeof deps.setOption !== "function") { out("Changing options is not available in this runtime."); return; }
                 try { out(String(await deps.setOption(cmd.args[0], cmd.args.slice(1).join(" ")))); }
                 catch (err) { out("The change failed: " + ((err && err.message) || err)); }
+                return;
+            }
+            if (cmd.name === "unload") {
+                if (typeof deps.unload !== "function") { out("Unloading from the console is not available in this runtime."); return; }
+                try {
+                    const result = await deps.unload(cmd.args[0] || null);
+                    out(describeUnloadResult(result));
+                    await printStatus(modelId, true);
+                } catch (err) { out("The unload failed: " + ((err && err.message) || err)); }
+                return;
+            }
+            if (cmd.name === "load") {
+                if (typeof deps.load !== "function") { out("Loading from the console is not available in this runtime."); return; }
+                out(cmd.args[0] ? ("Loading " + cmd.args[0] + " - a large model can take a while...")
+                                : "Loading - a large model can take a while...");
+                try {
+                    const result = await deps.load(cmd.args[0] || null);
+                    out(result && result.alreadyLoaded ? (result.loaded + " was already loaded.")
+                                                       : ("Loaded " + ((result && result.loaded) || "") + "."));
+                    await printStatus(modelId, true);
+                } catch (err) { out("The load failed: " + ((err && err.message) || err)); }
                 return;
             }
             if (cmd.name === "restart") {

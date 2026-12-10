@@ -160,6 +160,45 @@ function createFrontDoor(opts) {
                 if (route.error) return sendJson(res, 404, { error: { message: route.error.message, type: "invalid_request_error", code: route.error.code } });
                 return sendJson(res, 200, o.getProps(route.id));
             }
+            // The control routes: an explicit unload frees a loaded model's memory without a
+            // switch (the next request reloads it), and an explicit load starts one ahead of
+            // the first request. Both validate the model name exactly like every other route;
+            // neither touches the in-flight counts, since neither serves model traffic.
+            if (req.method === "POST" && path === "/unload") {
+                return readBody(req, function (r) {
+                    if (r.tooLarge) return sendJson(res, 413, { error: { message: "request body too large to route" } });
+                    if (r.error) return sendJson(res, 400, { error: { message: "could not read request body" } });
+                    const parsed = parseBody(r.body);
+                    const wanted = modelFromBody(parsed);
+                    let target = null;
+                    if (wanted) {
+                        const route = RouteModel.routeModel({ requested: wanted, defaultId: defaultId(), knownIds: o.getModels() });
+                        if (route.error) return sendJson(res, 404, { error: { message: route.error.message, type: "invalid_request_error", code: route.error.code } });
+                        target = route.id;
+                    }
+                    if (typeof o.unloadModel !== "function") return sendJson(res, 501, { error: { message: "unloading is not available in this runtime" } });
+                    Promise.resolve().then(function () { return o.unloadModel(target); }).then(function (result) {
+                        sendJson(res, 200, result);
+                    }, function (err) {
+                        sendJson(res, 503, { error: { message: String((err && err.message) || err) } });
+                    });
+                });
+            }
+            if (req.method === "POST" && path === "/load") {
+                return readBody(req, function (r) {
+                    if (r.tooLarge) return sendJson(res, 413, { error: { message: "request body too large to route" } });
+                    if (r.error) return sendJson(res, 400, { error: { message: "could not read request body" } });
+                    const parsed = parseBody(r.body);
+                    const route = RouteModel.routeModel({ requested: modelFromBody(parsed), defaultId: defaultId(), knownIds: o.getModels() });
+                    if (route.error) return sendJson(res, 404, { error: { message: route.error.message, type: "invalid_request_error", code: route.error.code } });
+                    if (typeof o.loadModel !== "function") return sendJson(res, 501, { error: { message: "loading is not available in this runtime" } });
+                    Promise.resolve().then(function () { return o.loadModel(route.id); }).then(function (result) {
+                        sendJson(res, 200, result);
+                    }, function (err) {
+                        sendJson(res, 500, { error: { message: route.id + " failed to load: " + String((err && err.message) || err) } });
+                    });
+                });
+            }
             const wantsModel = !!MODEL_PATHS[path];
             if (!wantsModel) {
                 // metrics/slots and anything else: proxy to the instance of the model named by

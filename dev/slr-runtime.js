@@ -1073,6 +1073,26 @@ function setOption(option, value) {
         : result.message + " (writing laststart.json failed, so the change lives only in this session)";
 }
 
+// The explicit unload/load console commands. A name resolves exactly like `set model`'s
+// does - full id, its stem, or a unique basename; no name unloads every loaded model and
+// loads the selected one. The manager answers honestly when the runtime is not serving.
+function resolveConsoleModelId(input) {
+    if (input === null || input === undefined || input === "") return null;
+    const id = RuntimeCommands.resolveModelId(modelSummaries(), String(input));
+    if (!id) throw new Error('No model matches "' + input + '"');
+    return id;
+}
+
+function unloadModels(input) {
+    return manager.unloadModel(resolveConsoleModelId(input));
+}
+
+function loadModelNow(input) {
+    const id = resolveConsoleModelId(input) || currentTargetId();
+    if (!id) throw new Error("No model is recorded to load.");
+    return manager.loadModel(id);
+}
+
 // Stop the current server, then start again from the working settings. The exit watch is
 // disarmed first: the old server's death is this restart's doing, not a failure to report
 // (see armExitWatch). On a failed start the manager is reset and the error travels to the
@@ -1138,6 +1158,8 @@ const app = ConsoleApp.buildRunner({
     stdin: consoleStdin(),
     settings: showSettings,
     setOption: setOption,
+    unload: unloadModels,
+    load: loadModelNow,
     restart: restartRuntime,
     stop: function () { signals.requestStop(); },
     currentModelId: function () {

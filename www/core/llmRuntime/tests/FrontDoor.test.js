@@ -320,6 +320,64 @@ test("an unknown model is 404 with model_not_found, and an absent model routes t
     assert.deepStrictEqual(ensured, ["b.gguf"]);
 });
 
+// The control routes: POST /unload (an absent model meaning "everything loaded") and
+// POST /load (an absent model meaning the default), both validated exactly like every
+// other route, and both answering 501 when the embedding wires no handler.
+test("POST /unload and /load reach the manager, validate names, and answer 501 unwired", async (t) => {
+    const unloaded = [];
+    const loaded = [];
+    const door = FrontDoor.createFrontDoor({
+        host: "127.0.0.1", port: 0,
+        getModels: () => ["a.gguf", "b.gguf"],
+        defaultId: () => "b.gguf",
+        unloadModel: async (id) => { unloaded.push(id); return { unloaded: [id || "b.gguf"], busy: [] }; },
+        loadModel: async (id) => { loaded.push(id); return { loaded: id, alreadyLoaded: false }; },
+        getProps: () => ({}),
+        getModelsList: () => ({ object: "list", data: [] })
+    });
+    const addr = await door.start();
+    t.after(() => door.stop());
+    // No body: unload everything (null reaches the manager, not the default model).
+    const all = await getJson(addr.port, "/unload", "POST", {});
+    assert.strictEqual(all.status, 200);
+    assert.deepStrictEqual(all.unloaded, ["b.gguf"], "the manager was asked for everything (null)");
+    assert.deepStrictEqual(unloaded, [null]);
+    // A named model travels as the resolved id; an unknown one is the shared 404.
+    const one = await getJson(addr.port, "/unload", "POST", { model: "a.gguf" });
+    assert.strictEqual(one.status, 200);
+    assert.deepStrictEqual(unloaded, [null, "a.gguf"]);
+    const unknown = await getJson(addr.port, "/unload", "POST", { model: "nope.gguf" });
+    assert.strictEqual(unknown.status, 404);
+    assert.strictEqual(unknown.error.code, "model_not_found");
+    // /load: an empty body means the default model; a named one travels as given.
+    const loadDefault = await getJson(addr.port, "/load", "POST", {});
+    assert.strictEqual(loadDefault.status, 200);
+    assert.deepStrictEqual(loaded, ["b.gguf"]);
+    const loadNamed = await getJson(addr.port, "/load", "POST", { model: "a.gguf" });
+    assert.strictEqual(loadNamed.status, 200);
+    assert.deepStrictEqual(loaded, ["b.gguf", "a.gguf"]);
+    const loadUnknown = await getJson(addr.port, "/load", "POST", { model: "nope.gguf" });
+    assert.strictEqual(loadUnknown.status, 404);
+});
+
+test("control routes answer 501 when the embedding wires no unload or load handler", async (t) => {
+    const door = FrontDoor.createFrontDoor({
+        host: "127.0.0.1", port: 0,
+        getModels: () => ["a.gguf"],
+        ensureModel: async (id) => ({ port: 1 }),
+        getProps: () => ({}),
+        getModelsList: () => ({ object: "list", data: [] })
+    });
+    const addr = await door.start();
+    t.after(() => door.stop());
+    const unload = await getJson(addr.port, "/unload", "POST", {});
+    assert.strictEqual(unload.status, 501);
+    assert.match(unload.error.message, /unloading is not available/);
+    const load = await getJson(addr.port, "/load", "POST", { model: "a.gguf" });
+    assert.strictEqual(load.status, 501);
+    assert.match(load.error.message, /loading is not available/);
+});
+
 // Task 10: each loaded model's own instance is reached by ?model=, not whatever happens to be
 // the default, and a status read never starts a model.
 test("metrics and slots route to the model named by ?model=, and never start one", async (t) => {

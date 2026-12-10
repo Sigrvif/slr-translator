@@ -119,6 +119,9 @@ without opening SLR Translator: <code>settings</code> shows the saved options,
 <code>set kv-offload on</code>), <code>restart</code> reloads the model with the saved
 options, <code>status</code> prints the full status block on demand, and <code>stop</code>
 stops the runtime - <code>help</code> lists every command and every settable option.
+<code>unload [model]</code> frees a loaded model's memory while the runtime stays up (every
+loaded model when no name is given), and <code>load [model]</code> starts one again ahead of
+the first request.
 A change is a start-time argument, so it never disturbs the running server: it is saved to
 <code>laststart.json</code> at once, and the next <code>restart</code> applies it (the model
 reloads, which takes a start's worth of time). The per-model options - context length, KV
@@ -126,6 +129,20 @@ cache type, GPU layers, MoE cache, experts - apply to the model the launcher is 
 a <code>set model</code> typed before them orders them correctly; the rest (KV placement,
 cold storage streaming, the MoE cache floor, squeezed KV, threads, the fit margin, the
 backend) are server-wide. Speculation and projector settings stay editor-only.</p>
+<p>A harness on the same machine can borrow the loaded model's memory around a heavy tool
+call without stopping the runtime: <code>POST /unload</code> on the serving port stops the
+loaded model's process and frees its RAM and VRAM - the body is optional, and
+<code>{"model": "name.gguf"}</code> names one model where no body unloads every loaded one.
+The answer reports <code>"unloaded"</code> and <code>"busy"</code> lists: a model with a
+request in flight is reported busy rather than stopped, so a generation the caller does not
+know about is never truncated - once it has ended, a repeat of the call succeeds. The next
+request for an unloaded model simply loads it again, and <code>POST /load</code> (a body
+naming the model, or no body for the selected one) starts it ahead of the first request,
+answering only when it serves - a start's worth of time for a large model.
+<code>GET /v1/models</code> reports each model as <code>loaded</code> or
+<code>unloaded</code>, so a harness can wait out a load without polling the generation
+endpoint. The console's <code>unload</code> and <code>load</code> commands do the same
+things.</p>
 <div class="note">Typed commands and live status output share one console, so a status line
 may print while you are typing - the line you are typing still arrives complete. Console
 changes are used again by SLR Runtime itself, but they are not the editor's settings: the
