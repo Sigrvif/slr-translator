@@ -302,7 +302,18 @@ function describe(opts) {
     }
     lines.push("URL: " + (state.baseUrl || "-"));
     lines.push("Model: " + ((entry && entry.id) || state.modelId || "-"));
-    if (loadedId) lines.push("Loaded model: " + loadedId);
+    // The bound model's residency, named in both directions: "Loaded model" when a child is
+    // up, and - for our own ready runtime with nothing resident (an API unload, the idle
+    // sweep, an eviction) - a plain "unloaded", so the block cannot read as if the model
+    // were still up. An attached runtime owns no children of its own, so it stays silent
+    // here rather than claim a state it cannot know; a load in flight says "loading" below
+    // instead.
+    if (loadedId) {
+        lines.push("Loaded model: " + loadedId);
+    } else if (state.status === "ready" && !state.attached && (entry || state.modelId) &&
+        !(progress && progress.model === "loading")) {
+        lines.push("Model state: unloaded (a request for the model, or POST /load, starts it again)");
+    }
     // The instance's own n_ctx is preferred when it is known: it is what the server really runs
     // with, while the entry's contextSize is only what it was asked for. The configured value is
     // still the fallback for when no instance is loaded (a /slots read answers 503 then).
@@ -359,9 +370,11 @@ function describe(opts) {
     }
     if (progress) {
         // "loaded" is the steady state and adds nothing; "loading" is worth naming because
-        // it explains a long wait.
+        // it explains a long wait. "unloaded" is not printed here - the static block above
+        // already names the unloaded state with its remedy, and printing both would say it
+        // twice.
         if (progress.model === "loading") lines.push("Model state: loading into memory...");
-        else if (progress.model && progress.model !== "loaded") lines.push("Model state: " + progress.model);
+        else if (progress.model && progress.model !== "loaded" && progress.model !== "unloaded") lines.push("Model state: " + progress.model);
         const activity = progress.activity;
         if (activity && activity.phase === "prompt") {
             // The server does report how much of the prompt it has read, so a real percentage

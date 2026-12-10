@@ -142,6 +142,49 @@ function newFitReport() {
     return { lines: [], offloaded: [], breakdown: [] };
 }
 
+// --- Memory breakdown table ---------------------------------------------------------------
+//
+// The engine ends a load with a per-device memory breakdown ("memory breakdown [MiB]"): one
+// row per GPU device reading "total = free + (self = model + context + compute) +
+// unaccounted", and one Host row reading "self = model + context + compute". `self` is what
+// this server holds there - model weights, the (fully pre-allocated) KV cache, and compute
+// buffers - so it is exactly what stopping the child frees. ServerProcess keeps the last
+// table (the winning placement) as raw lines; this parses those into numbers. Rows that do
+// not match the format are skipped, so an engine wording change degrades to an empty report
+// rather than wrong numbers. The captured lines carry the stderr log prefix, so the match
+// anchors on the table's own pipes, not the line start.
+const BREAKDOWN_DEVICE_RE = /\|\s*-\s*(.+?)\s*\|\s*(-?\d+)\s*=\s*(-?\d+)\s*\+\s*\(\s*(-?\d+)\s*=\s*(-?\d+)\s*\+\s*(-?\d+)\s*\+\s*(-?\d+)\s*\)\s*\+\s*(-?\d+)\s*\|\s*$/;
+const BREAKDOWN_HOST_RE = /\|\s*-\s*(.+?)\s*\|\s*(-?\d+)\s*=\s*(-?\d+)\s*\+\s*(-?\d+)\s*\+\s*(-?\d+)\s*\|\s*$/;
+
+function parseMemoryBreakdown(lines) {
+    const out = { devices: [], host: null };
+    const rows = Array.isArray(lines) ? lines : [];
+    for (let i = 0; i < rows.length; i++) {
+        const text = String(rows[i] || "");
+        if (text.indexOf("memory breakdown [MiB]") !== -1) continue;
+        const device = BREAKDOWN_DEVICE_RE.exec(text);
+        if (device) {
+            out.devices.push({
+                device: device[1],
+                totalMiB: Number(device[2]), freeMiB: Number(device[3]),
+                selfMiB: Number(device[4]), modelMiB: Number(device[5]),
+                contextMiB: Number(device[6]), computeMiB: Number(device[7]),
+                unaccountedMiB: Number(device[8])
+            });
+            continue;
+        }
+        const host = BREAKDOWN_HOST_RE.exec(text);
+        if (host) {
+            out.host = {
+                device: host[1],
+                selfMiB: Number(host[2]), modelMiB: Number(host[3]),
+                contextMiB: Number(host[4]), computeMiB: Number(host[5])
+            };
+        }
+    }
+    return out;
+}
+
 function applyFitLine(report, line, currentModel) {
     const text = String(line || "");
     const m = OFFLOADED_RE.exec(text);
@@ -323,4 +366,4 @@ ServerProcess.flattenModelBuffers = flattenModelBuffers;
 ServerProcess.newFitReport = newFitReport;
 ServerProcess.applyFitLine = applyFitLine;
 
-module.exports = { ServerProcess, defaultKillTree, applyModelBufferLine, placementLooksPossible, sanitiseBuffers, MODEL_BUFFER_RE, newModelBuffers, flattenModelBuffers, newFitReport, applyFitLine };
+module.exports = { ServerProcess, defaultKillTree, applyModelBufferLine, placementLooksPossible, sanitiseBuffers, MODEL_BUFFER_RE, newModelBuffers, flattenModelBuffers, newFitReport, applyFitLine, parseMemoryBreakdown };

@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert");
 const { EventEmitter } = require("node:events");
 const { PassThrough } = require("node:stream");
-const { ServerProcess, applyModelBufferLine, placementLooksPossible, sanitiseBuffers, newFitReport, applyFitLine } = require("../lib/ServerProcess");
+const { ServerProcess, applyModelBufferLine, placementLooksPossible, sanitiseBuffers, newFitReport, applyFitLine, parseMemoryBreakdown } = require("../lib/ServerProcess");
 
 function fakeChild(pid) {
     const child = new EventEmitter();
@@ -379,4 +379,66 @@ test("fit capture attributes each offloaded line to the model block it belongs t
         { model: "target", n: 33, m: 33 }
     ]);
     assert.strictEqual(r.lines.length, 0);
+});
+
+// --- Memory breakdown parsing ------------------------------------------------------------
+//
+// The lines exactly as the engine prints them and ServerProcess captures them: stderr log
+// lines (the prefix length varies - a multi-line log entry continues without a timestamp),
+// kept verbatim. Real numbers from a measured load (Qwen3-0.6B at 65536 context on an 8 GiB
+// card with a desktop holding VRAM beside it).
+const BREAKDOWN_LINES = [
+    "[llama/stderr] 0.00.367.699 I common_memory_breakdown_print: | memory breakdown [MiB]              | total   free    self   model   context   compute    unaccounted |",
+    "[llama/stderr] 0.00.367.703 I common_memory_breakdown_print: |   - Vulkan0 (RX Vega (RADV VEGA10)) |  8192 = 7431 + (4505 =   604 +    3810 +      91) +       -3744 |",
+    "[llama/stderr] I common_memory_breakdown_print: |   - Host                            |                  230 =   157 +       0 +      73                |"
+];
+
+test("parseMemoryBreakdown reads the device row: self is what the child holds", () => {
+    const out = parseMemoryBreakdown(BREAKDOWN_LINES);
+    assert.strictEqual(out.devices.length, 1);
+    const d = out.devices[0];
+    assert.strictEqual(d.device, "Vulkan0 (RX Vega (RADV VEGA10))");
+    assert.strictEqual(d.totalMiB, 8192);
+    assert.strictEqual(d.freeMiB, 7431);
+    assert.strictEqual(d.selfMiB, 4505);
+    assert.strictEqual(d.modelMiB, 604);
+    assert.strictEqual(d.contextMiB, 3810);
+    assert.strictEqual(d.computeMiB, 91);
+    assert.strictEqual(d.unaccountedMiB, -3744);
+});
+
+test("parseMemoryBreakdown reads the host row: self is the resident system RAM", () => {
+    const out = parseMemoryBreakdown(BREAKDOWN_LINES);
+    assert.ok(out.host, "expected a host row");
+    assert.strictEqual(out.host.device, "Host");
+    assert.strictEqual(out.host.selfMiB, 230);
+    assert.strictEqual(out.host.modelMiB, 157);
+    assert.strictEqual(out.host.contextMiB, 0);
+    assert.strictEqual(out.host.computeMiB, 73);
+});
+
+test("parseMemoryBreakdown skips the header and unparseable rows, and survives junk", () => {
+    const out = parseMemoryBreakdown([
+        "[prefix] I common_memory_breakdown_print: | memory breakdown [MiB]              | total   free    self   model   context   compute    unaccounted |",
+        "some unrelated stderr line",
+        "[prefix] I common_memory_breakdown_print: |   - Vulkan0 (GPU) | 8192 = 7431 + (4505 = 604 + 3810 + 91) + -3744 |",
+        "",
+        null,
+        "[prefix] I common_memory_breakdown_print: | a future engine rewording | goes here |"
+    ]);
+    assert.strictEqual(out.devices.length, 1);
+    assert.strictEqual(out.devices[0].selfMiB, 4505);
+    assert.strictEqual(out.host, null);
+});
+
+test("parseMemoryBreakdown handles bare lines (no log prefix) and non-array input", () => {
+    const out = parseMemoryBreakdown([
+        "|   - Vulkan0 (GPU) |  8192 = 7431 + (4505 =   604 +    3810 +      91) +       -3744 |",
+        "|   - Host                            |                  230 =   157 +       0 +      73                |"
+    ]);
+    assert.strictEqual(out.devices[0].selfMiB, 4505);
+    assert.strictEqual(out.host.selfMiB, 230);
+    assert.deepStrictEqual(parseMemoryBreakdown(), { devices: [], host: null });
+    assert.deepStrictEqual(parseMemoryBreakdown(null), { devices: [], host: null });
+    assert.deepStrictEqual(parseMemoryBreakdown("not an array"), { devices: [], host: null });
 });

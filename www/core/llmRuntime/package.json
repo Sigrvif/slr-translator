@@ -2,7 +2,7 @@
   "builtin": true,
   "name": "llmRuntime",
   "title": "Local Runtime",
-  "version": "3.093 (Last Related Change)",
+  "version": "3.094 (Last Related Change)",
   "description": "Bundled, offline llama.cpp runtime (llama-server) for GGUF models with DFlash/DSpark speculative decoding. Managed automatically so no external inference app is needed.",
   "optionsDisplay": "general",
   "optionsSectionTitle": "Local Runtime",

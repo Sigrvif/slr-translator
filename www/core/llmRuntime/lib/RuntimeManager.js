@@ -9,6 +9,7 @@ const FrontDoor = require("./FrontDoor");
 const ReasoningCaps = require("./ReasoningCaps");
 const ThinkingMarker = require("./ThinkingMarker");
 const RuntimeInfo = require("./RuntimeInfo");
+const { parseMemoryBreakdown } = require("./ServerProcess");
 
 const DEFAULT_CONFIG = {
     modelsDir: null,
@@ -875,6 +876,44 @@ class RuntimeManager {
         return { loaded: wanted, alreadyLoaded: already };
     }
 
+    // What an unload would free, per loaded model: the engine's own memory breakdown, parsed
+    // (see parseMemoryBreakdown). The numbers come from the load's winning placement, and the
+    // KV cache is allocated in full up front, so the load-time figure is what the child holds
+    // steady until it stops. An unloaded model frees nothing; a named unknown id throws (the
+    // door's route validation answers 404 before this runs). Absent `id` reports every loaded
+    // model; a named loaded-one answers with only that entry, `loaded: false` when it is down.
+    memoryFor(id) {
+        const wanted = (id === undefined || id === null || id === "") ? null : String(id);
+        if (wanted !== null && (!this._entries || !this._entries[wanted])) {
+            throw new Error("unknown model: " + wanted);
+        }
+        const loadedIds = this.pool ? this.pool.loadedIds() : [];
+        const ids = wanted ? [wanted] : loadedIds.slice();
+        const models = [];
+        let totalVram = 0;
+        let totalRam = 0;
+        for (let i = 0; i < ids.length; i++) {
+            const target = ids[i];
+            if (loadedIds.indexOf(target) === -1) {
+                models.push({ id: target, loaded: false });
+                continue;
+            }
+            const record = this.children ? this.children[target] : null;
+            const lines = (record && record.server && record.server.fitReport &&
+                record.server.fitReport.breakdown) || [];
+            const parsed = parseMemoryBreakdown(lines);
+            let vramSelf = 0;
+            for (let d = 0; d < parsed.devices.length; d++) vramSelf += parsed.devices[d].selfMiB;
+            const ramSelf = parsed.host ? parsed.host.selfMiB : 0;
+            totalVram += vramSelf;
+            totalRam += ramSelf;
+            models.push(Object.assign({ id: target, loaded: true, vramMiB: vramSelf, ramMiB: ramSelf },
+                (parsed.devices.length || parsed.host) ? { breakdown: parsed } : {}));
+        }
+        return { models: models, totalVramMiB: totalVram, totalRamMiB: totalRam,
+            basis: "engine memory breakdown at load" };
+    }
+
     async start(models, opts) {
         if (this.state.status === "starting" || this.state.status === "ready") {
             throw new Error(`Runtime is already ${this.state.status}`);
@@ -1265,6 +1304,9 @@ class RuntimeManager {
                 // unloads every loaded model.
                 unloadModel: function (id) { return self.unloadModel(id); },
                 loadModel: function (id) { return self.loadModel(id); },
+                // GET /memory: what an unload would free, per loaded model. A status read -
+                // never starts or stops anything.
+                memoryFor: function (id) { return self.memoryFor(id); },
                 // Read-only: must never start a model as a side effect of a status read.
                 loadedPort: function (id) {
                     if (pool.loadedIds().indexOf(id) === -1) return null;

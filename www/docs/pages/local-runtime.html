@@ -141,8 +141,18 @@ naming the model, or no body for the selected one) starts it ahead of the first 
 answering only when it serves - a start's worth of time for a large model.
 <code>GET /v1/models</code> reports each model as <code>loaded</code> or
 <code>unloaded</code>, so a harness can wait out a load without polling the generation
-endpoint. The console's <code>unload</code> and <code>load</code> commands do the same
-things.</p>
+endpoint; each entry also carries the generic capacity names third-party readers look for -
+<code>context_length</code>, <code>context_window</code> and <code>max_output_tokens</code>,
+all the runtime's effective context for that model, so a client can size its requests
+without knowing SLR's own <code>meta</code> shape. <code>GET /memory</code> reports, per
+loaded model, the VRAM and system RAM an
+unload would free - the engine's own memory breakdown at load (<code>vramMiB</code> and
+<code>ramMiB</code>, with the per-part breakdown behind them and totals over every loaded
+model; <code>?model=name.gguf</code> asks about one model, answering
+<code>loaded: false</code> for one that is down). The console's <code>unload</code> and
+<code>load</code> commands do the same things, and the status block names the state in both
+directions: <code>Loaded model: ...</code> when a child is up,
+<code>Model state: unloaded ...</code> when nothing is resident.</p>
 <div class="note">Typed commands and live status output share one console, so a status line
 may print while you are typing - the line you are typing still arrives complete. Console
 changes are used again by SLR Runtime itself, but they are not the editor's settings: the

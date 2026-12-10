@@ -57,6 +57,17 @@ function makeDeps(overrides) {
         createServer: (opts) => {
             let resolveExit = null;
             const idx = servers.length;
+            // A per-child engine memory breakdown (GET /memory parses it): device self
+            // 1000+idx, host self 200+idx, so totals are distinguishable per child.
+            const child = 1000 + idx;
+            const fitReport = {
+                lines: [], offloaded: [],
+                breakdown: [
+                    "0.00.000.000 I common_memory_breakdown_print: | memory breakdown [MiB]              | total   free    self   model   context   compute    unaccounted |",
+                    "0.00.000.000 I common_memory_breakdown_print: |   - Vulkan0 (Test GPU) |  8192 = 7000 + (" + child + " =   500 +    400 +      100) +  " + (192 - idx) + " |",
+                    "0.00.000.000 I common_memory_breakdown_print: |   - Host                            |                  " + (200 + idx) + " =   150 +       0 +      50                |"
+                ]
+            };
             const server = {
                 opts: opts, started: false, stopped: false,
                 // Mirrors ServerProcess: alive until stopped. The health wait checks this to
@@ -68,7 +79,9 @@ function makeDeps(overrides) {
                 exitPromise: new Promise((r) => { resolveExit = r; }),
                 // Distinguishable per-child placement numbers, so a test can tell which child
                 // the compatibility handle's modelBuffers describes.
-                modelBuffers: { gpuMiB: 1000 + idx, cpuMiB: 0, found: true },
+                modelBuffers: { gpuMiB: child, cpuMiB: 0, found: true },
+                // The engine's captured fit report (the breakdown is what /memory reports).
+                fitReport: fitReport,
                 _exit(result) { resolveExit(result || { code: 0, signal: null }); },
                 // A real ServerProcess pushes its log lines through opts.onLog; the fake does too
                 // so the stderr-tail capture is exercised.
@@ -1280,6 +1293,105 @@ test("unload and load refuse when the runtime is not serving, and an unknown nam
         // The direct manager call carries the same unload semantics the route does.
         const result = await manager.unloadModel(null);
         assert.deepStrictEqual(result, { unloaded: ["a.gguf"], busy: [] });
+    } finally {
+        await manager.stop();
+    }
+});
+
+// --- GET /memory: what an unload would free ------------------------------------------------
+//
+// The engine's own memory breakdown (captured at the winning placement; the KV cache is
+// allocated in full up front, so the load-time figure is what the child holds steady),
+// parsed per loaded model, with totals. A status read: never starts or stops anything.
+
+test("GET /memory reports each loaded model's VRAM and RAM with totals", async () => {
+    const deps = makeDeps({
+        config: { platformKey: "linux-x64", modelsDir: "/models", port: 0, modelsMax: 2 }
+    });
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start(
+        [{ id: "a.gguf", contextSize: 4096 }, { id: "b.gguf", contextSize: 4096 }],
+        { defaultId: "a.gguf" }
+    );
+    try {
+        await request(state.port, "POST", "/v1/chat/completions",
+            { model: "b.gguf", messages: [{ role: "user", content: "hi" }] });
+        const res = await getJson(state.port, "/memory");
+        assert.strictEqual(res.status, 200);
+        assert.strictEqual(res.body.basis, "engine memory breakdown at load");
+        assert.deepStrictEqual(res.body.models.map((m) => m.id).sort(), ["a.gguf", "b.gguf"]);
+        const a = res.body.models.find((m) => m.id === "a.gguf");
+        const b = res.body.models.find((m) => m.id === "b.gguf");
+        assert.strictEqual(a.loaded, true);
+        assert.strictEqual(a.vramMiB, 1000);
+        assert.strictEqual(a.ramMiB, 200);
+        assert.strictEqual(b.vramMiB, 1001);
+        assert.strictEqual(b.ramMiB, 201);
+        assert.strictEqual(a.breakdown.devices[0].device, "Vulkan0 (Test GPU)");
+        assert.strictEqual(a.breakdown.host.selfMiB, 200);
+        assert.strictEqual(res.body.totalVramMiB, 2001);
+        assert.strictEqual(res.body.totalRamMiB, 401);
+        // A named model answers alone; unknown names are the shared 404.
+        const named = await getJson(state.port, "/memory?model=b.gguf");
+        assert.deepStrictEqual(named.body.models.map((m) => m.id), ["b.gguf"]);
+        assert.strictEqual(named.body.totalVramMiB, 1001);
+        const unknown = await getJson(state.port, "/memory?model=nope.gguf");
+        assert.strictEqual(unknown.status, 404);
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("GET /memory shows an unloaded model as loaded:false and empties the totals", async () => {
+    const deps = makeDeps();
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "a.gguf", contextSize: 4096 }], { defaultId: "a.gguf" });
+    try {
+        assert.strictEqual((await getJson(state.port, "/memory")).body.totalVramMiB, 1000);
+        await request(state.port, "POST", "/unload");
+        const res = await getJson(state.port, "/memory");
+        assert.strictEqual(res.status, 200);
+        // The all-models form lists what is loaded; with nothing resident it is empty.
+        assert.deepStrictEqual(res.body.models, []);
+        assert.strictEqual(res.body.totalVramMiB, 0);
+        assert.strictEqual(res.body.totalRamMiB, 0);
+        // The named form of an unloaded model says so directly.
+        const named = await getJson(state.port, "/memory?model=a.gguf");
+        assert.deepStrictEqual(named.body.models, [{ id: "a.gguf", loaded: false }]);
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("GET /v1/models serves the generic capacities the start configured", async () => {
+    const deps = makeDeps();
+    const manager = new RuntimeManager(deps);
+    const state = await manager.start([{ id: "a.gguf", contextSize: 4096 }], { defaultId: "a.gguf" });
+    try {
+        const res = await getJson(state.port, "/v1/models");
+        const entry = res.body.data.find((m) => m.id === "a.gguf");
+        assert.strictEqual(entry.context_length, 4096);
+        assert.strictEqual(entry.context_window, 4096);
+        assert.strictEqual(entry.max_output_tokens, 4096);
+        assert.strictEqual(entry.meta.n_ctx, 4096);
+        assert.strictEqual(entry.status.value, "loaded");
+    } finally {
+        await manager.stop();
+    }
+});
+
+test("memoryFor refuses an unknown id and answers an empty report when not serving", async () => {
+    const deps = makeDeps();
+    const manager = new RuntimeManager(deps);
+    await assert.rejects(async () => manager.memoryFor("nope.gguf"), /unknown model/);
+    const down = manager.memoryFor(null);
+    assert.deepStrictEqual(down.models, []);
+    assert.strictEqual(down.totalVramMiB, 0);
+    await manager.start([{ id: "a.gguf", contextSize: 4096 }], { defaultId: "a.gguf" });
+    try {
+        const named = manager.memoryFor("a.gguf");
+        assert.strictEqual(named.models[0].loaded, true);
+        assert.strictEqual(named.models[0].vramMiB, 1000);
     } finally {
         await manager.stop();
     }

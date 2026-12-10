@@ -319,6 +319,7 @@ test("describe reports the prompt phase with its real progress and elapsed time"
     const text = RuntimeStatus.describe({
         state: { status: "ready", baseUrl: "http://x" },
         entry: { id: "m.gguf" },
+        loadedId: "m.gguf",
         progress: { model: "loaded", activity: { phase: "prompt", slots: 1, promptTokens: 2048, promptProcessed: 512, elapsedMs: 12000 } }
     });
     assert.doesNotMatch(text, /Model state:/);
@@ -368,7 +369,10 @@ test("describe reports a model state other than loaded or loading", () => {
         entry: { id: "m.gguf" },
         progress: { model: "unloaded", prompt: null }
     });
-    assert.match(text, /^Model state: unloaded$/m);
+    // The static block names the unloaded state with its remedy; the progress probe's own
+    // "unloaded" is folded into that one line rather than printed a second time.
+    assert.match(text, /^Model state: unloaded \(a request for the model, or POST \/load, starts it again\)$/m);
+    assert.strictEqual(text.match(/Model state:/g).length, 1);
 });
 
 test("describe omits progress lines when progress is absent", () => {
@@ -376,8 +380,40 @@ test("describe omits progress lines when progress is absent", () => {
         state: { status: "ready", baseUrl: "http://x" },
         entry: { id: "m.gguf" }
     });
-    assert.doesNotMatch(text, /Model state:/);
+    // No probe means no live activity lines - but the static unloaded state is still named,
+    // because with no loadedId nothing is resident.
     assert.doesNotMatch(text, /Processing prompt:/);
+    assert.doesNotMatch(text, /Generating:/);
+    assert.match(text, /^Model state: unloaded \(a request for the model, or POST \/load, starts it again\)$/m);
+});
+
+// The unloaded line is only for our own ready runtime with nothing resident: a loaded model
+// keeps its "Loaded model" line, an attached runtime must not claim a state it cannot know,
+// and a load in flight says "loading" instead.
+test("describe states unloaded only for an owned ready runtime with nothing resident", () => {
+    const loaded = RuntimeStatus.describe({
+        state: { status: "ready", baseUrl: "http://x" },
+        entry: { id: "m.gguf" }, loadedId: "m.gguf"
+    });
+    assert.doesNotMatch(loaded, /Model state: unloaded/);
+    assert.match(loaded, /^Loaded model: m\.gguf$/m);
+    const attached = RuntimeStatus.describe({
+        state: { status: "ready", baseUrl: "http://x", attached: true },
+        entry: { id: "m.gguf" }
+    });
+    assert.doesNotMatch(attached, /Model state:/);
+    const starting = RuntimeStatus.describe({
+        state: { status: "starting", baseUrl: "http://x" },
+        entry: { id: "m.gguf" }
+    });
+    assert.doesNotMatch(starting, /Model state: unloaded/);
+    const loading = RuntimeStatus.describe({
+        state: { status: "ready", baseUrl: "http://x" },
+        entry: { id: "m.gguf" },
+        progress: { model: "loading", prompt: null }
+    });
+    assert.match(loading, /^Model state: loading into memory\.\.\.$/m);
+    assert.strictEqual(loading.match(/Model state:/g).length, 1);
 });
 
 test("describe reports an applied expert-count override", () => {

@@ -27,6 +27,24 @@ test("the models list carries meta.n_ctx and the loaded flag for every model", (
     assert.strictEqual(byId["b.gguf"].object, "model");
     assert.deepStrictEqual(byId["a.gguf"].architecture.input_modalities, ["text"]);
 });
+
+// The generic capacity names third-party readers look for (context_length / context_window /
+// max_output_tokens), all = the effective context: unloaded entries carry the numbers too,
+// and the trained context stands in when nothing is configured.
+test("the models list serves the generic context and output capacities", () => {
+    const body = RuntimeInfo.buildModelsList([A, B], []);
+    const byId = {};
+    for (const m of body.data) byId[m.id] = m;
+    assert.strictEqual(byId["a.gguf"].context_length, 32768);
+    assert.strictEqual(byId["a.gguf"].context_window, 32768);
+    assert.strictEqual(byId["a.gguf"].max_output_tokens, 32768);
+    assert.strictEqual(byId["b.gguf"].context_length, 8192);
+    assert.strictEqual(byId["b.gguf"].max_output_tokens, 8192);
+    // Nothing configured: the trained context is the honest effective value.
+    const bare = RuntimeInfo.buildModelsList([{ id: "x.gguf", modelPath: "/m/x.gguf", contextLengthTrain: 262144 }], []);
+    assert.strictEqual(bare.data[0].context_length, 262144);
+    assert.strictEqual(bare.data[0].max_output_tokens, 262144);
+});
 test("a vision model advertises the image modality", () => {
     const body = RuntimeInfo.buildModelsList([Object.assign({}, A, { hasVision: true })], []);
     assert.deepStrictEqual(body.data[0].architecture.input_modalities, ["text", "image"]);

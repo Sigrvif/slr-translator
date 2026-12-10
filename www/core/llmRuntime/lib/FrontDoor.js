@@ -160,6 +160,22 @@ function createFrontDoor(opts) {
                 if (route.error) return sendJson(res, 404, { error: { message: route.error.message, type: "invalid_request_error", code: route.error.code } });
                 return sendJson(res, 200, o.getProps(route.id));
             }
+            // GET /memory: what an unload would free, per loaded model - the engine's own
+            // memory breakdown, parsed. A status read like /props: ?model= names one model,
+            // no query reports every loaded one, and neither starts nor stops anything.
+            if (req.method === "GET" && path === "/memory") {
+                const q = String(req.url || "").split("?")[1] || "";
+                const mm = /(?:^|&)model=([^&]+)/.exec(q);
+                const wantedMemory = mm ? decodeURIComponent(mm[1]) : "";
+                let target = null;
+                if (wantedMemory) {
+                    const route = RouteModel.routeModel({ requested: wantedMemory, defaultId: defaultId(), knownIds: o.getModels() });
+                    if (route.error) return sendJson(res, 404, { error: { message: route.error.message, type: "invalid_request_error", code: route.error.code } });
+                    target = route.id;
+                }
+                if (typeof o.memoryFor !== "function") return sendJson(res, 501, { error: { message: "memory reporting is not available in this runtime" } });
+                return sendJson(res, 200, o.memoryFor(target));
+            }
             // The control routes: an explicit unload frees a loaded model's memory without a
             // switch (the next request reloads it), and an explicit load starts one ahead of
             // the first request. Both validate the model name exactly like every other route;

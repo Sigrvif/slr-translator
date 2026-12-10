@@ -376,6 +376,37 @@ test("control routes answer 501 when the embedding wires no unload or load handl
     const load = await getJson(addr.port, "/load", "POST", { model: "a.gguf" });
     assert.strictEqual(load.status, 501);
     assert.match(load.error.message, /loading is not available/);
+    const memory = await getJson(addr.port, "/memory");
+    assert.strictEqual(memory.status, 501);
+    assert.match(memory.error.message, /memory reporting is not available/);
+});
+
+// GET /memory is a status read like /props: ?model= names one model, the query validates
+// against the shared routing, and the manager's answer travels through unchanged.
+test("GET /memory reaches the manager for all and named models, and 404s an unknown name", async (t) => {
+    const asked = [];
+    const door = FrontDoor.createFrontDoor({
+        host: "127.0.0.1", port: 0,
+        getModels: () => ["a.gguf", "b.gguf"],
+        defaultId: () => "a.gguf",
+        memoryFor: (id) => { asked.push(id); return { models: [{ id: id || "a.gguf", loaded: true, vramMiB: 1, ramMiB: 2 }], totalVramMiB: 1, totalRamMiB: 2, basis: "engine memory breakdown at load" }; },
+        getProps: () => ({}),
+        getModelsList: () => ({ object: "list", data: [] })
+    });
+    const addr = await door.start();
+    t.after(() => door.stop());
+    const all = await getJson(addr.port, "/memory");
+    assert.strictEqual(all.status, 200);
+    assert.strictEqual(all.models[0].id, "a.gguf");
+    assert.deepStrictEqual(asked, [null]);
+    const named = await getJson(addr.port, "/memory?model=b.gguf");
+    assert.strictEqual(named.status, 200);
+    assert.strictEqual(named.models[0].id, "b.gguf");
+    assert.deepStrictEqual(asked, [null, "b.gguf"]);
+    const unknown = await getJson(addr.port, "/memory?model=nope.gguf");
+    assert.strictEqual(unknown.status, 404);
+    assert.strictEqual(unknown.error.code, "model_not_found");
+    assert.deepStrictEqual(asked, [null, "b.gguf"], "the 404 never reaches the manager");
 });
 
 // Task 10: each loaded model's own instance is reached by ?model=, not whatever happens to be

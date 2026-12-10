@@ -31,15 +31,28 @@ function buildModelsList(entries, loadedIds) {
     const data = [];
     for (const e of (entries || [])) {
         if (!e || !e.id) continue;
+        const ctx = effectiveContext(e);
         data.push({
             id: e.id,
             object: "model",
             owned_by: "slrcpp",
             created: e.created || 0,
+            // The capacities third-party readers look for, under the generic names the
+            // ecosystem already reads (OpenRouter-ish; the pinned engine's own /v1/models
+            // carries none of them - checked, so this is additive, not upstream mirroring).
+            // All three are the runtime's effective context: it is what requests actually
+            // run against, and llama.cpp clamps generation to the context, so "output up to
+            // the context" is the honest bound for an engine whose GGUFs disclose no separate
+            // output cap. Additive by construction: SLR Translator and the harness read
+            // status/architecture/meta, which stay as they are, and a generic client ignores
+            // the fields it does not know.
+            context_length: ctx,
+            context_window: ctx,
+            max_output_tokens: ctx,
             status: { value: loaded.indexOf(e.id) === -1 ? "unloaded" : "loaded" },
             architecture: { input_modalities: e.hasVision ? ["text", "image"] : ["text"], output_modalities: ["text"] },
             meta: {
-                n_ctx: effectiveContext(e),
+                n_ctx: ctx,
                 n_ctx_train: e.contextLengthTrain || 0,
                 n_params: e.nParams || 0,
                 size: e.bytes || 0,
