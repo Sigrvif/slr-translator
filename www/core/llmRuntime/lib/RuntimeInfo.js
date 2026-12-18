@@ -32,6 +32,9 @@ function buildModelsList(entries, loadedIds) {
     for (const e of (entries || [])) {
         if (!e || !e.id) continue;
         const ctx = effectiveContext(e);
+        // The GGUF's own vision metadata misses a paired projector: StartConfig may resolve
+        // an mmprojPath onto the entry even when hasVision is false (or drop it for off).
+        const hasProjector = typeof e.mmprojPath === "string" && e.mmprojPath.length > 0;
         data.push({
             id: e.id,
             object: "model",
@@ -50,7 +53,7 @@ function buildModelsList(entries, loadedIds) {
             context_window: ctx,
             max_output_tokens: ctx,
             status: { value: loaded.indexOf(e.id) === -1 ? "unloaded" : "loaded" },
-            architecture: { input_modalities: e.hasVision ? ["text", "image"] : ["text"], output_modalities: ["text"] },
+            architecture: { input_modalities: (e.hasVision || hasProjector) ? ["text", "image"] : ["text"], output_modalities: ["text"] },
             meta: {
                 n_ctx: ctx,
                 n_ctx_train: e.contextLengthTrain || 0,

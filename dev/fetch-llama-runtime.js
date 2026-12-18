@@ -227,6 +227,12 @@ function storeEntry(src, target, hashes) {
         try {
             fs.symlinkSync(kind.target, dst);
         } catch (err) {
+            console.warn(
+                `[fetch] WARNING: could not create symlink ${name} -> ${kind.target} ` +
+                `(${err.code || err.message}); stored a copy of its target instead. ` +
+                `Run on a filesystem/account that can create symlinks (on Windows: enable ` +
+                `Developer Mode or run elevated).`
+            );
             fs.copyFileSync(content, dst);
         }
     } else {

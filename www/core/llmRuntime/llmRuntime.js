@@ -9,7 +9,7 @@ function lib(name) { return require(nwPath.join(addonDir, "lib", name)); }
 
 // Pinned deliberately. Updating the runtime means shipping a new runtime/<version>/ dir
 // and bumping this constant, never editing the payload in place.
-var RUNTIME_VERSION = "b13029-mix-3d14997";
+var RUNTIME_VERSION = "b13171-mix-b01aa90";
 
 // Matches RuntimeManager.DEFAULT_CONFIG.port. Kept here so a blank option restores the shipped
 // default explicitly instead of leaving a previous start's port in place. The settings mapping

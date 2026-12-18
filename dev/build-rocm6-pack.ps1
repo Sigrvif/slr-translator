@@ -401,7 +401,10 @@ foreach ($fam in $families) {
     # Verify the multi-arch build: the DLL must contain the family's archs and no others
     # (a stray arch means AMDGPU_TARGETS did not take effect for this configure).
     $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($hipDll.FullName))
-    $found = @([regex]::Matches($text, 'gfx\d{3,4}') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    # Match only real code-object target strings. A bare 'gfx\d{3,4}' false-positives on
+    # kernel symbol names that embed an arch they were tuned on (e.g. mmvf_hc_up_gfx1201
+    # in the b13171 tree), which is not device code for that arch.
+    $found = @([regex]::Matches($text, 'amdgcn-amd-amdhsa--gfx\d{3,4}') | ForEach-Object { $_.Value -replace '^.*--', '' } | Sort-Object -Unique)
     $expected = @($fam.archs | Sort-Object -Unique)
     $missing = @($expected | Where-Object { $found -notcontains $_ })
     $extra = @($found | Where-Object { $expected -notcontains $_ })

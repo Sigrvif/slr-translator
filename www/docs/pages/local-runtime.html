@@ -144,7 +144,11 @@ answering only when it serves - a start's worth of time for a large model.
 endpoint; each entry also carries the generic capacity names third-party readers look for -
 <code>context_length</code>, <code>context_window</code> and <code>max_output_tokens</code>,
 all the runtime's effective context for that model, so a client can size its requests
-without knowing SLR's own <code>meta</code> shape. <code>GET /memory</code> reports, per
+without knowing SLR's own <code>meta</code> shape. Each entry's
+<code>architecture.input_modalities</code> is <code>["text", "image"]</code> when the
+model has vision or an effective vision projector is paired (a forced projector file
+counts; a projector turned off does not), and <code>["text"]</code> otherwise.
+<code>GET /memory</code> reports, per
 loaded model, the VRAM and system RAM an
 unload would free - the engine's own memory breakdown at load (<code>vramMiB</code> and
 <code>ramMiB</code>, with the per-part breakdown behind them and totals over every loaded
@@ -466,6 +470,11 @@ are stored as identical copies and everything verifies - but the Linux packs com
 before the update, or running the console as administrator, produces the small clean packs.
 Developer Mode is a machine-wide setting with a mild security trade-off, so it is your call;
 toggle it off again afterwards if you prefer.</li>
+<li><b>Keep the links when moving the trees.</b> Extract a supplied app archive with symlink
+permission (Developer Mode or an elevated console on Windows, or under WSL/Linux), and when
+you repack a folder that contains the Linux runtime use <code>tar</code> or 7-Zip's
+<code>-snl</code> option. A plain Windows 7-Zip round-trip replaces the Linux runtime's
+symbolic links with ordinary copies, which bloats the Linux packs and is not a clean cut.</li>
 <li><b>The ROCm 6 packs</b> (AMD cards on Windows 10) are compiled, not downloaded: building
 them needs AMD's HIP SDK 6.4.2, which AMD ships only inside its large
 <code>AMD-Software-PRO-Edition ... For-HIP</code> driver bundle, plus Visual Studio's C++

@@ -1,7 +1,9 @@
 "use strict";
+const fs = require("node:fs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const RuntimeInfo = require("../lib/RuntimeInfo");
+const StartConfig = require("../lib/StartConfig");
 
 const A = { id: "a.gguf", modelPath: "/m/a.gguf", contextSize: 32768, contextLengthTrain: 131072,
     nParams: 2516756480, bytes: 2674565120, ftype: "Q8_0", hasVision: false, arch: "llama" };
@@ -48,4 +50,35 @@ test("the models list serves the generic context and output capacities", () => {
 test("a vision model advertises the image modality", () => {
     const body = RuntimeInfo.buildModelsList([Object.assign({}, A, { hasVision: true })], []);
     assert.deepStrictEqual(body.data[0].architecture.input_modalities, ["text", "image"]);
+});
+test("an effective projector advertises the image modality even when hasVision is false", () => {
+    const paired = Object.assign({}, A, { mmprojPath: "/m/mmproj-a.gguf" });
+    const body = RuntimeInfo.buildModelsList([paired], []);
+    assert.deepStrictEqual(body.data[0].architecture.input_modalities, ["text", "image"]);
+});
+test("a model with no effective projector stays text-only", () => {
+    const absent = RuntimeInfo.buildModelsList([A], []);
+    assert.deepStrictEqual(absent.data[0].architecture.input_modalities, ["text"]);
+    const empty = RuntimeInfo.buildModelsList([Object.assign({}, A, { mmprojPath: "" })], []);
+    assert.deepStrictEqual(empty.data[0].architecture.input_modalities, ["text"]);
+});
+
+function profileModel(profile) {
+    const cfg = StartConfig.buildStartConfig({
+        opts: {},
+        entries: [Object.assign({}, A, { mmprojPath: "/m/detected.mmproj" })],
+        modelsDir: "/m",
+        fs: fs,
+        profiles: { "a.gguf": profile }
+    });
+    return RuntimeInfo.buildModelsList(cfg.tunedModels, []).data[0];
+}
+
+test("a profile's mmprojMode off removes the image modality", () => {
+    assert.deepStrictEqual(profileModel({ mmprojMode: "off" }).architecture.input_modalities, ["text"]);
+});
+test("a profile's forced mmprojId advertises the image modality", () => {
+    assert.deepStrictEqual(profileModel({ mmprojId: "chosen.mmproj" }).architecture.input_modalities, ["text", "image"]);
+    // The default "auto" keeps the detected projector.
+    assert.deepStrictEqual(profileModel({}).architecture.input_modalities, ["text", "image"]);
 });
