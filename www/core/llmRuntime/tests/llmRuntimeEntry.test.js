@@ -990,3 +990,35 @@ test("a resolved cache placement reaches the status record", () => {
     assert.match(src, /_rt\.lastStart\.kvOffload = record\.kvOffload;/,
         "the manager's cache decision must be folded into the status record");
 });
+
+test("the b13171 server and per-model options round-trip through laststart.json into a replay", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "llmrt-b13171-"));
+    writeTinyGguf(path.join(root, "data", "llama", "models", "tiny.gguf"), "qwen35", null, null);
+    await withEntry({ fullPath: MODULE_DIR, rootDir: root }, async (api) => {
+        await attemptStart(api, {
+            modelId: "tiny.gguf", fitUbatch: false, cpuHostBuffer: "on",
+            profiles: { "tiny.gguf": { specDraftAdaptive: true, kvResident: 2048 } }
+        });
+        const recorded = api.readStartState().settings;
+        assert.strictEqual(recorded.fitUbatch, false, "fit-ubatch must be recorded");
+        assert.strictEqual(recorded.cpuHostBuffer, "on", "cpu-host-buffer must be recorded");
+        assert.strictEqual(recorded.profiles["tiny.gguf"].specDraftAdaptive, true);
+        assert.strictEqual(recorded.profiles["tiny.gguf"].kvResident, 2048);
+        const raw = JSON.parse(fs.readFileSync(path.join(root, "data", "llama", "laststart.json"), "utf8"));
+        assert.strictEqual(raw.settings.fitUbatch, false);
+        assert.strictEqual(raw.settings.cpuHostBuffer, "on");
+        const StartConfig = require(path.join(MODULE_DIR, "lib", "StartConfig.js"));
+        const replay = StartConfig.buildStartConfig({
+            opts: recorded,
+            entries: api.targetModels(),
+            modelsDir: path.join(root, "data", "llama", "models"),
+            fs: fs,
+            profiles: recorded.profiles,
+            associations: null
+        });
+        assert.strictEqual(replay.managerConfigPatch.fitUbatch, false);
+        assert.strictEqual(replay.managerConfigPatch.cpuHostBuffer, "on");
+        assert.strictEqual(replay.tunedTarget.specDraftAdaptive, true);
+        assert.strictEqual(replay.tunedTarget.kvResident, 2048);
+    });
+});

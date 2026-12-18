@@ -236,7 +236,18 @@ runtime.</p>
 step. Both are left empty by default, which uses llama.cpp's own defaults (<b>2048</b> logical,
 <b>512</b> physical). Raising the logical size speeds up prompt processing on a machine with
 memory to spare; raising the physical size raises peak memory and should stay at or below the
-logical size, because llama.cpp requires the physical batch to fit inside the logical one.</p>
+logical size, because llama.cpp requires the physical batch to fit inside the logical one.
+On MoE models without sliding-window attention, the engine's fit may raise the physical batch
+above its starting value into spare device memory, up to the logical batch size and at most
+<b>4096</b>; the <b>Local runtime allow fit to raise MoE physical batch</b> setting below turns
+that off (<code>--fit-ubatch off</code>).</p>
+<p><b>Resident KV window (tokens)</b> is a per-model field for the sparse-attention layers of
+<b>Qwen4 QSA</b> models (llama.cpp <code>--kv-resident</code>). A positive value keeps only
+that many most recently written KV cells per sequence in device memory and places the rest of
+the context in pinned host memory, so the freed device memory can hold MoE experts. Empty or
+<b>0</b> (the default) keeps the whole KV cache in device memory. The engine applies it only
+with CUDA on Linux, one GPU and flash attention; other models, backends and multi-GPU setups
+ignore it.</p>
 <p><b>Local runtime unified KV cache</b> (on by default) keeps one shared cache for all parallel
 slots instead of one cache per slot. This is what lets an identical system prompt be reused
 across requests, which cuts prompt processing dramatically: measured on the bundled runtime, a
@@ -324,6 +335,12 @@ CPU would trade a fast runtime for an unusably slow one. One GPU failure is diff
 backend that loads and lists the card but holds no kernels for it is recognised by the
 runtime, and <b>auto</b> starts on the next backend instead (the status note says which one
 was left out and why); an explicitly chosen backend still fails, with the same explanation.</p>
+<p><b>Local runtime Vulkan CPU host buffer</b> (a General setting) chooses where CPU weights
+live on Vulkan integrated GPUs whose host buffer shares the GTT pool with the device
+(llama.cpp <code>--cpu-host-buffer</code>). <b>auto</b> (the shipped default) keeps them in
+ordinary CPU buffers, avoiding exhausting the GTT pool; <b>on</b> keeps them in the
+<code>Vulkan_Host</code> buffer, allowing large batches to be offloaded to the iGPU (at the cost
+of GTT space). Other devices and non-Vulkan backends ignore it.</p>
 
 <h3 id="cuda-pack">The CUDA pack (Windows, NVIDIA)</h3>
 <p><b>CUDA</b> is the fastest option on an NVIDIA card and is available as a separate download
@@ -522,6 +539,14 @@ MiB; that is the riskiest setting on a card shared with a display, because it ca
 does nothing without a GPU - it is visible but inert on the CPU path, where the flag is never sent
 - and it only has an effect when <b>GPU layers</b> is <b>auto</b>: an exact layer count leaves
 fit nothing to adjust.</p>
+<p><b>Local runtime allow fit to raise MoE physical batch</b> (a General setting, ticked by
+default) controls whether the engine's fit may raise the physical batch size of MoE models
+into leftover device memory (llama.cpp <code>--fit-ubatch</code>). For a MoE model without
+sliding-window attention, when fit is active it may raise the physical batch above the default
+<b>512</b>, up to the logical batch size and at most <b>4096</b>, speeding up prompt processing
+when the card has room to spare. Untick it to keep the physical batch at its configured/default
+floor (<code>--fit-ubatch off</code>); dense models and MoE models with sliding-window attention
+are unaffected.</p>
 
 <p>Large <b>Mixture-of-Experts</b> (MoE) models such as a 26B A4B are handled with two dedicated
 per-model settings. <b>All MoE experts on CPU</b> keeps every expert weight in system RAM
@@ -758,13 +783,16 @@ watch the status line's throughput and draft acceptance numbers.</p>
 <b>flash attention</b> (shipped <code>on</code>; required by the quantized KV cache types),
 the <b>MoE cache CPU share</b> (the fraction of cache misses the CPU computes from its own
 experts instead of fetching them over the bus), the <b>fit context floor</b> (how far the
-loader's own fit may lower the context when it makes room), and the CPU affinity and scheduling
+loader's own fit may lower the context when it makes room), <b>allow fit to raise MoE physical
+batch</b> (<code>--fit-ubatch</code>, shipped on), the <b>Vulkan CPU host buffer</b>
+(<code>--cpu-host-buffer</code>, auto or on), and the CPU affinity and scheduling
 set - <b>CPU affinity mask / range</b> for the generation and batch threads separately (a hex
 mask or a <code>lo-hi</code> core range, worth trying on hybrid and multi-CCD processors),
 <b>strict CPU placement</b>, <b>thread priority</b> and the <b>polling level</b>. Per model, in
 the Models panel: <b>Dense FFN layers on CPU</b> (<code>-ncffn</code>, the dense-model
 counterpart of the MoE layer split), <b>Full-size SWA cache</b> (<code>--swa-full</code>), the
-<b>Projector on GPU</b> switch and <b>Vision: minimum / maximum image tokens</b> for models with
+<b>Resident KV window (tokens)</b> (<code>--kv-resident</code>, Qwen4 QSA sparse attention),
+the <b>Projector on GPU</b> switch and <b>Vision: minimum / maximum image tokens</b> for models with
 a vision projector, <b>Extra shards</b>, <b>LoRA adapters</b> and free-form <b>Metadata
 overrides</b> (<code>key=TYPE:VALUE</code> entries on <code>--override-kv</code>, which also
 cover the rope/YaRN knobs). <b>Extra shards</b> is the clean way to keep a model's cold
@@ -831,6 +859,12 @@ model's K and V fields do. <b>Default</b> leaves it to the runtime. The probabil
 applies to any active speculation - a paired draft model or the model's built-in MTP head alike
 (the head's own drafting loop reads it); the draft KV cache type applies only when a draft
 model is paired, because a built-in head has no separate cache of its own.</p>
+<p><b>Adaptive draft length (DFlash2)</b> is a per-model checkbox beside the draft token counts
+(llama.cpp <code>--spec-draft-adaptive</code>). When ticked, a DFlash2 draft chooses its draft
+length per sequence between <b>2</b> and <b>Max draft tokens</b> from its recent acceptance,
+changing the length only every few rounds. It is off by default: the fixed min/max draft bounds
+apply instead. It affects only a paired DFlash2 draft model; other draft types, the n-gram
+families and a built-in MTP head ignore it.</p>
 <p>Four <b>per-model</b> fields in the Models panel control where a paired draft is placed.
 <b>Draft GPU layers</b> is how many of the draft's layers are kept in VRAM
 (llama.cpp <code>--spec-draft-ngl</code>): <b>auto</b> (the shipped default) lets llama.cpp fit as
@@ -877,8 +911,9 @@ whether the KV cache is actually saving work; it is counted cumulatively and so 
 <b>one model at a time</b>, opening with a <b>Per-model settings for &lt;model&gt;</b> line.
 It shows the selected model's own context length, parallel slots, the separate
 <b>K cache type</b> and <b>V cache type</b>, the logical and physical batch sizes, GPU layers,
-the two MoE-on-CPU options, load mode, split mode, tensor split, main
-GPU index, tensor overrides, experts used per token, the draft token max/min, the draft's own
+the two MoE-on-CPU options, the resident KV window, load mode, split mode, tensor split, main
+GPU index, tensor overrides, experts used per token, the draft token max/min, adaptive draft
+length (DFlash2), the draft's own
 placement (<b>Draft GPU layers</b> and the two draft MoE-on-CPU fields, with the paired draft's
 layer count in the hint), and the two
 advanced speculation fields (draft probability threshold and draft KV cache type). Every one of

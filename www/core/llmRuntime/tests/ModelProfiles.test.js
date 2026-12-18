@@ -201,3 +201,16 @@ test("the fork's per-model fields resolve to their blank defaults", () => {
     assert.strictEqual(stored.nCpuFfn, 4);
     assert.strictEqual(stored.specTypeOverride, "ngram-mod");
 });
+
+test("the b13171 per-model options default off/empty and validate their ranges", () => {
+    assert.strictEqual(P.DEFAULTS.specDraftAdaptive, false);
+    assert.strictEqual(P.DEFAULTS.kvResident, "");
+    const r = P.resolveProfile({ "a.gguf": { specDraftAdaptive: true, kvResident: 2048 } }, "a.gguf");
+    assert.strictEqual(r.specDraftAdaptive, true);
+    assert.strictEqual(r.kvResident, 2048);
+    assert.strictEqual(P.validate(Object.assign({}, P.DEFAULTS, { kvResident: 2048 }), { expertCount: 256 }).ok, true);
+    for (const bad of [0, -1, 1.5, "2048"]) {
+        assert.strictEqual(P.validate(Object.assign({}, P.DEFAULTS, { kvResident: bad }), { expertCount: 256 }).ok,
+            false, "kvResident=" + String(bad));
+    }
+});

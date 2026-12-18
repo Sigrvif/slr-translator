@@ -240,6 +240,9 @@ function applyProfile(entry, profile) {
     // Full-size SWA cache instead of the sliding window (llama.cpp --swa-full); emitted only
     // for the explicit opt-in, since the flag's own default is off.
     if (profile.swaFull === true) out.swaFull = true;
+    // DFlash2 adaptive draft length and the Qwen4 QSA resident KV window (b13171).
+    if (profile.specDraftAdaptive === true) out.specDraftAdaptive = true;
+    if (Number.isInteger(profile.kvResident) && profile.kvResident > 0) out.kvResident = profile.kvResident;
     // Extra GGUF shards beside this model's file (llama.cpp --shard): the cold per-layer
     // embeddings - the Qwen4 engram - served from any drive. Passed through as stored here;
     // buildStartConfig validates and normalises the list for the model being served.
@@ -307,6 +310,7 @@ function applySpecProjectorOverride(entry, profile, associations, modelsDir) {
         delete out.specDraftNMax;
         delete out.specDraftNMin;
         delete out.mtpCapable;
+        delete out.specDraftAdaptive;
         // Spec 3.3: "off" drops every speculation key, so the draft's KV type, its physical
         // batch size and p-min go too.
         delete out.draftKvType;
@@ -588,6 +592,15 @@ function buildStartConfig(opts) {
     // How far the loader's own fit may lower the context when it makes room
     // (llama.cpp --fit-ctx). Normalised with fitTarget's helper: integer or nothing.
     patch.fitCtxMin = Offload.normalizeFitTarget(settings.fitCtxMin);
+    // Whether --fit may raise the physical batch of MoE models into leftover device memory
+    // (llama.cpp --fit-ubatch on|off). On unless explicitly false/off; anything else keeps on.
+    const fitUbatch = !(settings.fitUbatch === false || settings.fitUbatch === "off" ||
+        settings.fitUbatch === "false");
+    patch.fitUbatch = fitUbatch;
+    // Where CPU weights live on Vulkan iGPUs (llama.cpp --cpu-host-buffer): auto or on only;
+    // anything else restores the shipped auto.
+    const cpuHostBuffer = settings.cpuHostBuffer === "on" ? "on" : "auto";
+    patch.cpuHostBuffer = cpuHostBuffer;
     // The CPU affinity and scheduling knobs. Junk restores "unset", which is llama.cpp's own
     // default for every one of them (the batch mask and range inherit the generation ones
     // inside llama.cpp when not given here).

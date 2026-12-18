@@ -174,7 +174,7 @@ var _INTEGER_PROFILE_FIELDS = {
     expertCount: true, draftMax: true, draftMin: true, parallelSlots: true,
     draftCpuMoeLayers: true
 };
-var _BOOLEAN_PROFILE_FIELDS = { cpuMoe: true, draftCpuMoe: true, swaFull: true, mmprojOffload: true };
+var _BOOLEAN_PROFILE_FIELDS = { cpuMoe: true, draftCpuMoe: true, swaFull: true, mmprojOffload: true, specDraftAdaptive: true };
 
 // The schema default a per-model panel field must render from a resolved profile value.
 // Booleans pass through as real booleans: jsonform's checkbox template draws `checked`
@@ -208,7 +208,7 @@ var _EMPTY_INTEGER_PROFILE_FIELDS = { batchSize: true, ubatchSize: true, moeCach
     // The fork's positive-integer knobs: dense-FFN CPU offload, the vision image token caps,
     // and the n-gram speculative tuners. Cleared stores "" like the batch sizes above, and a
     // stored 0/negative normalises back to "" (StartConfig emits only a real positive count).
-    nCpuFfn: true, imageMinTokens: true, imageMaxTokens: true,
+    nCpuFfn: true, imageMinTokens: true, imageMaxTokens: true, kvResident: true,
     ngramSizeM: true, ngramSizeN: true, ngramMinHits: true,
     ngramModMin: true, ngramModMax: true, ngramModMatch: true };
 // The draft probability threshold is a fractional probability, so it is coerced separately below.
@@ -220,12 +220,12 @@ var _ID_PROFILE_FIELDS = { draftId: true, mmprojId: true };
 var _PANEL_PROFILE_FIELDS = [
     "contextLength", "parallelSlots", "kvTypeK", "kvTypeV", "batchSize", "ubatchSize",
     "gpuLayers", "cpuMoe", "cpuMoeLayers", "loadMode", "splitMode", "tensorSplit",
-    "mainGpu", "overrideTensor", "expertCount", "moeCacheMib", "draftMax", "draftMin",
+    "mainGpu", "overrideTensor", "expertCount", "moeCacheMib", "draftMax", "draftMin", "specDraftAdaptive",
     "draftGpuLayers", "draftCpuMoe", "draftCpuMoeLayers", "draftUbatchSize", "draftKvType", "specDraftPMin",
     // The fork's further per-model capabilities (dense-FFN offload, the SWA cache shape,
     // extra shards, LoRA, metadata overrides, the projector's placement and image caps, and
     // the n-gram speculative tuners).
-    "nCpuFfn", "swaFull", "extraShards", "lora", "overrideKv",
+    "nCpuFfn", "swaFull", "kvResident", "extraShards", "lora", "overrideKv",
     "mmprojOffload", "imageMinTokens", "imageMaxTokens",
     "ngramSizeM", "ngramSizeN", "ngramMinHits",
     "ngramModMin", "ngramModMax", "ngramModMatch",
@@ -1410,6 +1410,16 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
         });
 
+        this.optionRuntimeFitUbatch = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeFitUbatch',
+            default: true,
+            description: "Whether llama.cpp's fit may raise the physical batch size of MoE models into leftover device memory (llama.cpp --fit-ubatch on|off).\n\nOn (the shipped default): for MoE models without sliding-window attention, when --fit is active the loader may raise the physical batch above the default 512, up to the logical batch size (at most 4096), using free device memory. This raises prompt-processing throughput on cards with spare VRAM when the model itself does not fill it. Off keeps the physical batch at the lower floor (the configured logical/physical batch sizes).\n\nApplies to every model the runtime serves; only affects MoE models that lack sliding-window attention. Leave ticked unless raising the batch causes memory pressure or a driver issue.",
+            name: 'Local runtime allow fit to raise MoE physical batch',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'checkbox'
+        });
+
         this.optionRuntimeMoeCacheMin = new TranslationEngineOption_1.TranslationEngineOption({
             wrapper: this,
             id: 'runtimeMoeCacheMin',
@@ -1454,6 +1464,23 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                     'on': 'on (shipped; required for quantized KV caches)',
                     'off': 'off (plain attention kernels)',
                     'auto': 'auto (llama.cpp decides per model)'
+                }
+            }
+        });
+
+        this.optionRuntimeCpuHostBuffer = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCpuHostBuffer',
+            default: 'auto',
+            description: "Where CPU weights are stored on Vulkan integrated GPUs whose host buffer shares the GTT pool with the device (llama.cpp --cpu-host-buffer).\n\nauto (the shipped default) keeps CPU weights in ordinary CPU buffers, so a large CPU placement does not exhaust the GTT pool. on keeps them in the Vulkan_Host buffer: large batches can then be offloaded to the iGPU (needed by the MoE cache), at the cost of GTT space. Only affects Vulkan iGPUs that share system memory; other devices and backends ignore it. The flag accepts only auto or on.",
+            name: 'Local runtime Vulkan CPU host buffer',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['auto', 'on'] },
+            formOptions: {
+                titleMap: {
+                    'auto': 'auto (CPU buffers; avoids exhausting GTT)',
+                    'on': 'on (Vulkan_Host buffer; lets large batches use the iGPU)'
                 }
             }
         });
@@ -2008,6 +2035,11 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 // How far the loader's fit may lower the context when it makes
                                 // room. Passed raw like the other fit knobs.
                                 var fitCtxMin = readOption(wrapper, 'optionRuntimeFitCtxMin', '');
+                                // Whether --fit may raise MoE physical batches into spare
+                                // device memory (--fit-ubatch on|off). Shipped on.
+                                var fitUbatch = readOption(wrapper, 'optionRuntimeFitUbatch', true) !== false;
+                                // Where CPU weights live on Vulkan iGPUs (--cpu-host-buffer).
+                                var cpuHostBuffer = readOption(wrapper, 'optionRuntimeCpuHostBuffer', 'auto');
                                 // The CPU affinity and scheduling knobs. Passed raw: the runtime
                                 // validates each (hex mask, lo-hi range, -1..3 priority, 0..100
                                 // polling) and drops junk to its "unset" default.
@@ -2124,6 +2156,8 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     flashAttn: flashAttn,
                                     moeCacheCpuShare: moeCacheCpuShare,
                                     fitCtxMin: fitCtxMin,
+                                    fitUbatch: fitUbatch,
+                                    cpuHostBuffer: cpuHostBuffer,
                                     cpuMask: cpuMask,
                                     cpuRange: cpuRange,
                                     cpuMaskBatch: cpuMaskBatch,
@@ -5074,7 +5108,7 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "kvTypeK", key: "rtProfile_kvTypeK", type: "select", title: "K cache type", desc: "Quantization of the attention key cache for this model. It trades a little quality for memory and speed: q8_0 is the shipped default and roughly halves the KV memory with negligible quality loss, the lower q5/q4 types save more memory at a larger quality cost, and f16/bf16 keep the best quality at full memory.", options: selectOptionsFrom(this.optionRuntimeKvType), value: fieldValue(profile.kvTypeK) },
             { field: "kvTypeV", key: "rtProfile_kvTypeV", type: "select", title: "V cache type", desc: "Quantization of the attention value cache. Quantized V needs flash attention, which the bundled runtime always enables.", options: selectOptionsFrom(this.optionRuntimeKvType), value: fieldValue(profile.kvTypeV) },
             { field: "batchSize", key: "rtProfile_batchSize", type: "number", title: "Logical batch size", desc: "Prompt tokens processed per pass (llama.cpp --batch-size). Empty uses the runtime's default of 2048.", value: fieldValue(profile.batchSize) },
-            { field: "ubatchSize", key: "rtProfile_ubatchSize", type: "number", title: "Physical batch size", desc: "Tokens in one compute step (llama.cpp --ubatch-size). Empty uses the default of 512; larger values raise peak memory, so keep it at or below the logical batch size.", value: fieldValue(profile.ubatchSize) },
+            { field: "ubatchSize", key: "rtProfile_ubatchSize", type: "number", title: "Physical batch size", desc: "Tokens in one compute step (llama.cpp --ubatch-size). Empty uses the default of 512; larger values raise peak memory, so keep it at or below the logical batch size. On MoE models without sliding-window attention, with \"Allow fit to raise MoE physical batch\" on (the shipped default), fit may raise this further into spare device memory, up to the logical batch size (at most 4096).", value: fieldValue(profile.ubatchSize) },
             { field: "gpuLayers", key: "rtProfile_gpuLayers", type: "text", title: "GPU layers", desc: "Layers to keep in VRAM: auto, a count, or all (every layer plus the output weights). Clearing the field falls back to auto.", placeholder: "auto", value: fieldValue(profile.gpuLayers) },
             { field: "cpuMoe", key: "rtProfile_cpuMoe", type: "checkbox", title: "All MoE experts on CPU", desc: "Keep every MoE expert weight in system RAM for this model. Unchecked, the automatic placement decides per start: everything in VRAM when the model fits the card, otherwise all experts in RAM with every layer on the GPU and the MoE GPU cache mirroring the hot ones.", value: profile.cpuMoe === true },
             { field: "cpuMoeLayers", key: "rtProfile_cpuMoeLayers", type: "number", title: "MoE layers on CPU", desc: "Keep the first N layers' experts in system RAM. Empty leaves the split to the automatic placement, which keeps either all experts on the CPU or none.", value: fieldValue(profile.cpuMoeLayers) },
@@ -5082,6 +5116,7 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "moeCacheMib", key: "rtProfile_moeCacheMib", type: "number", title: "MoE GPU cache (MiB)", desc: "A cache in VRAM for the MoE expert weights that are kept in system RAM (llama.cpp --moe-cache-mib). Experts that fire often are mirrored onto the GPU instead of being re-read from RAM for every token, which can win back much of the speed the CPU placement costs. It only does anything while experts are on the CPU (MoE layers on CPU, or all MoE experts on CPU) and is ignored otherwise. Empty leaves the size to the automatic placement, which reserves at least the card's \"MoE cache minimum\" and expands it to the room left whenever it keeps experts in RAM; a number you enter overrides that size (trimmed to what fits). With several GPUs the cache is split between them like the layers (Tensor split).", value: fieldValue(profile.moeCacheMib) },
             { field: "loadMode", key: "rtProfile_loadMode", type: "select", title: "Load mode", desc: "How this model file is read from disk. auto switches to none whenever part of the model's weights is read from system RAM - experts kept on the CPU, or any partially offloaded load, dense or MoE.", options: selectOptionsFrom(this.optionRuntimeLoadMode), value: fieldValue(profile.loadMode) },
             { field: "swaFull", key: "rtProfile_swaFull", type: "checkbox", title: "Full-size SWA cache", desc: "Use a full-size attention cache for the sliding-window layers instead of the sliding window (llama.cpp --swa-full). Models with sliding-window attention (SWA) normally keep only a small window per layer, which is what makes huge context sizes affordable; the full cache restores every token for those layers at a large memory cost, which can help quality on very long contexts. Only read by models with sliding-window attention; ignored by everything else.", value: profile.swaFull === true },
+            { field: "kvResident", key: "rtProfile_kvResident", type: "number", title: "Resident KV window (tokens)", desc: "Keep only this many of the most recently written KV cells per sequence in device memory for the sparse-attention layers of a Qwen4 QSA model, with the rest of the context in pinned host memory so freed device memory can hold MoE experts (llama.cpp --kv-resident). Empty or 0 keeps the whole cache in device memory (the default). Only applies to Qwen4 QSA sparse-attention models, CUDA on Linux, one GPU, with flash attention; other models and backends ignore it.", value: fieldValue(profile.kvResident) },
             { field: "splitMode", key: "rtProfile_splitMode", type: "select", title: "Split mode", desc: "How this model is split across several GPUs.", options: selectOptionsFrom(this.optionRuntimeSplitMode), value: fieldValue(profile.splitMode) },
             { field: "tensorSplit", key: "rtProfile_tensorSplit", type: "text", title: "Tensor split", desc: "Comma-separated proportions between GPUs, e.g. 0.7,0.3.", value: fieldValue(profile.tensorSplit) },
             { field: "mainGpu", key: "rtProfile_mainGpu", type: "number", title: "Main GPU index", desc: "Index of the main device. Empty uses the first GPU.", value: fieldValue(profile.mainGpu) },
@@ -5092,6 +5127,7 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "expertCount", key: "rtProfile_expertCount", type: "number", title: "Experts used per token", desc: "MoE experts activated per token; lower is faster for large MoE models.", value: fieldValue(profile.expertCount) },
             { field: "draftMax", key: "rtProfile_draftMax", type: "number", title: "Max draft tokens", desc: "Tokens the draft model proposes per speculative step.", value: fieldValue(profile.draftMax) },
             { field: "draftMin", key: "rtProfile_draftMin", type: "number", title: "Min draft tokens", desc: "Minimum draft tokens proposed per step.", value: fieldValue(profile.draftMin) },
+            { field: "specDraftAdaptive", key: "rtProfile_specDraftAdaptive", type: "checkbox", title: "Adaptive draft length (DFlash2)", desc: "Let a DFlash2 draft choose its draft length per sequence between 2 and the max draft tokens above from its recent acceptance, changing only every few rounds (llama.cpp --spec-draft-adaptive). Off by default: the fixed min/max draft bounds apply. Only affects a DFlash2 draft model; ignored for other drafts, n-gram families and built-in MTP heads.", value: profile.specDraftAdaptive === true },
             // The paired draft's own placement, per model like the draft itself. These were
             // server-wide card fields until the draft placement moved into profiles: a layer
             // count only means something relative to the model whose draft it is.

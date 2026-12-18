@@ -2102,7 +2102,7 @@ test("the per-model panel carries the fork's fields and coerces them correctly",
         assert.ok(src.indexOf('"' + field + '"') !== -1 && src.indexOf("_PANEL_PROFILE_FIELDS") !== -1);
     }
     // The field classes: booleans, positive integers with "" cleared, and the string fields.
-    assert.match(src, /var _BOOLEAN_PROFILE_FIELDS = \{ cpuMoe: true, draftCpuMoe: true, swaFull: true, mmprojOffload: true \}/);
+    assert.match(src, /var _BOOLEAN_PROFILE_FIELDS = \{ cpuMoe: true, draftCpuMoe: true, swaFull: true, mmprojOffload: true, specDraftAdaptive: true \}/);
     assert.match(src, /nCpuFfn: true, imageMinTokens: true, imageMaxTokens: true,/);
     assert.match(src, /extraShards: true, lora: true, overrideKv: true,/);
     // The coercion itself: a boolean reaches the profile as a real boolean, a cleared integer
@@ -2147,4 +2147,42 @@ test("the spec select writes all three profile keys and renders the forced famil
     }
     const forced = engineModule.runtimeChoiceOptions({ detection: {}, profile: { specTypeOverride: "ngram-mod" } });
     assert.strictEqual(forced.spec.value, "ngram-mod");
+});
+
+test("the b13171 card options are declared, read on start and carried in the payload", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    for (const [id, shape] of [
+        ["runtimeFitUbatch", /default:\s*true[\s\S]*?formType:\s*'checkbox'/],
+        ["runtimeCpuHostBuffer", /default:\s*'auto'[\s\S]*?formType:\s*'select'[\s\S]*?schemaOptions:\s*\{ enum: \['auto', 'on'\] \}/]
+    ]) {
+        const at = src.indexOf("id: '" + id + "',");
+        assert.ok(at !== -1, id + " must be a declared option");
+        assert.ok(shape.test(src.slice(at, at + 2500)), id + " must match its declaration shape");
+    }
+    assert.match(src, /readOption\(wrapper, 'optionRuntimeFitUbatch', true\) !== false/);
+    assert.match(src, /fitUbatch: fitUbatch/);
+    assert.match(src, /readOption\(wrapper, 'optionRuntimeCpuHostBuffer', 'auto'\)/);
+    assert.match(src, /cpuHostBuffer: cpuHostBuffer/);
+});
+
+test("the b13171 card options sit in the Bundled Local Runtime general sub-group", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLRTranslationEngineWrapper.js"), "utf8");
+    for (const id of ["runtimeFitUbatch", "runtimeCpuHostBuffer"]) {
+        assert.ok(src.indexOf("id === '" + id + "'") !== -1, id + " must be sectioned into the runtime card");
+    }
+});
+
+test("the per-model panel carries spec-draft-adaptive and kv-resident and coerces them", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    for (const field of ["specDraftAdaptive", "kvResident"]) {
+        assert.ok(src.indexOf('field: "' + field + '"') !== -1, "the panel must declare " + field);
+    }
+    assert.match(src, /specDraftAdaptive: true/);
+    assert.match(src, /kvResident: true/);
+    const engineModule = require("../DSLREngine.js");
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("specDraftAdaptive", true), { specDraftAdaptive: true });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("specDraftAdaptive", false), { specDraftAdaptive: false });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("kvResident", "2048"), { kvResident: 2048 });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("kvResident", "0"), { kvResident: "" });
+    assert.deepStrictEqual(engineModule.runtimeProfilePatch("kvResident", ""), { kvResident: "" });
 });

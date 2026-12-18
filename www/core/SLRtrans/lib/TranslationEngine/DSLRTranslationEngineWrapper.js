@@ -2123,7 +2123,8 @@ default: [
                 id === 'runtimeCacheRam' || id === 'runtimeCacheRamAuto' || id === 'runtimeCtxCheckpoints' ||
                 id === 'runtimeCacheReuse' ||
                 id === 'runtimeFlashAttn' || id === 'runtimeMoeCacheCpuShare' ||
-                id === 'runtimeFitCtxMin' || id === 'runtimeCpuMask' || id === 'runtimeCpuRange' ||
+                id === 'runtimeFitCtxMin' || id === 'runtimeFitUbatch' ||
+                id === 'runtimeCpuHostBuffer' || id === 'runtimeCpuMask' || id === 'runtimeCpuRange' ||
                 id === 'runtimeCpuMaskBatch' || id === 'runtimeCpuRangeBatch' ||
                 id === 'runtimeCpuStrict' || id === 'runtimeCpuPrio' || id === 'runtimeCpuPoll' ||
                 id === 'runtimeAutoStart') return { parent: 'localruntime', child: 'general' };

@@ -70,6 +70,11 @@ const DEFAULT_CONFIG = {
     // How far the loader's own fit may lower the context when it makes room (--fit-ctx).
     // null = llama.cpp's 4096 default, no flag sent.
     fitCtxMin: null,
+    // Whether --fit may raise the physical batch of MoE models into leftover device memory
+    // (--fit-ubatch on|off). Shipped on; StartConfig always supplies a real boolean.
+    fitUbatch: true,
+    // Where CPU weights live on Vulkan iGPUs (--cpu-host-buffer auto|on). Shipped auto.
+    cpuHostBuffer: "auto",
     // The CPU affinity/scheduling knobs (--cpu-mask/-range and their -batch variants,
     // --cpu-strict, --prio, --poll). null keeps llama.cpp's default, no flag sent; cpuStrict
     // is the explicit opt-in boolean.
@@ -575,6 +580,8 @@ class RuntimeManager {
             // reaches ModelArgs and is omitted, which is llama.cpp's own default for each.
             moeCacheCpuShare: typeof c.moeCacheCpuShare === "number" && c.moeCacheCpuShare > 0 ? c.moeCacheCpuShare : null,
             fitCtxMin: Number.isInteger(c.fitCtxMin) ? c.fitCtxMin : null,
+            fitUbatch: c.fitUbatch !== false,
+            cpuHostBuffer: c.cpuHostBuffer === "on" ? "on" : "auto",
             cpuMask: typeof c.cpuMask === "string" && c.cpuMask !== "" ? c.cpuMask : null,
             cpuRange: typeof c.cpuRange === "string" && c.cpuRange !== "" ? c.cpuRange : null,
             cpuMaskBatch: typeof c.cpuMaskBatch === "string" && c.cpuMaskBatch !== "" ? c.cpuMaskBatch : null,

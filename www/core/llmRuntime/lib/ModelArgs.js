@@ -39,6 +39,16 @@ function buildModelArgs(entry, globals) {
     // --fit-ctx; it bites where the fit adjusts sizes, e.g. a MoE cache sized from free VRAM).
     // Omitted when unset, keeping llama.cpp's 4096 default.
     push(args, "--fit-ctx", g.fitCtxMin);
+    // Whether fit may raise the physical batch of MoE models into leftover device memory
+    // (--fit-ubatch on|off). Only the engine's real boolean values are forwarded.
+    if (g.fitUbatch === true || g.fitUbatch === false) {
+        push(args, "--fit-ubatch", g.fitUbatch ? "on" : "off");
+    }
+    // Where CPU weights are stored on Vulkan iGPUs whose host buffer shares the GTT pool
+    // with the device (--cpu-host-buffer auto|on).
+    if (g.cpuHostBuffer === "auto" || g.cpuHostBuffer === "on") {
+        push(args, "--cpu-host-buffer", g.cpuHostBuffer);
+    }
     args.push("--jinja", "--offline", "--metrics", "--no-webui");
     // The server-level reasoning default (--reasoning off/auto/on). A default, not a lock: a
     // request that carries chat_template_kwargs.enable_thinking true still thinks even with
@@ -70,6 +80,10 @@ function buildModelArgs(entry, globals) {
     push(args, "--verbosity", 4);
     push(args, "--cache-type-k", model.kvTypeK);
     push(args, "--cache-type-v", model.kvTypeV);
+    // Resident KV window for the sparse-attention layers of Qwen4 QSA models (--kv-resident).
+    if (Number.isInteger(model.kvResident) && model.kvResident > 0) {
+        push(args, "--kv-resident", model.kvResident);
+    }
     if (Number.isInteger(model.batchSize) && model.batchSize > 0) push(args, "--batch-size", model.batchSize);
     if (Number.isInteger(model.ubatchSize) && model.ubatchSize > 0) push(args, "--ubatch-size", model.ubatchSize);
     push(args, "--load-mode", model.loadMode);
@@ -96,6 +110,11 @@ function buildModelArgs(entry, globals) {
         ? model.specType : null;
     push(args, "--spec-draft-n-max", model.specDraftNMax);
     push(args, "--spec-draft-n-min", model.specDraftNMin);
+    // DFlash2 adaptive draft length for a paired draft model (not for an n-gram family or
+    // an embedded MTP head, which has no separate draft file).
+    if (!ngramFamily && model.draftPath && model.specDraftAdaptive === true) {
+        args.push("--spec-draft-adaptive");
+    }
     if (ngramFamily) {
         push(args, "--spec-type", model.specType);
         if (ngramFamily === "ngram-simple" || ngramFamily === "ngram-map-k" || ngramFamily === "ngram-map-k4v") {

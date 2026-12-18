@@ -414,3 +414,52 @@ test("an n-gram spec type emits the family's own arguments and never a draft mod
     const untuned = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, { specType: "ngram-simple", ngramModMatch: 32 }), GLOBALS);
     assert.strictEqual(untuned.indexOf("--spec-ngram-mod-n-match"), -1);
 });
+
+test("fit-ubatch and cpu-host-buffer are server-level flags with their engine values", () => {
+    const on = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, {
+        fitUbatch: true, cpuHostBuffer: "auto"
+    }));
+    assert.ok(has(on, "--fit-ubatch", "on"));
+    assert.ok(has(on, "--cpu-host-buffer", "auto"));
+    const off = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, {
+        fitUbatch: false, cpuHostBuffer: "on"
+    }));
+    assert.ok(has(off, "--fit-ubatch", "off"));
+    assert.ok(has(off, "--cpu-host-buffer", "on"));
+    const bare = ModelArgs.buildModelArgs(ENTRY, GLOBALS);
+    assert.strictEqual(bare.indexOf("--fit-ubatch"), -1);
+    assert.strictEqual(bare.indexOf("--cpu-host-buffer"), -1);
+    // Only the engine's real values are ever forwarded.
+    const bad = ModelArgs.buildModelArgs(ENTRY, Object.assign({}, GLOBALS, {
+        fitUbatch: "on", cpuHostBuffer: "off"
+    }));
+    assert.strictEqual(bad.indexOf("--fit-ubatch"), -1);
+    assert.strictEqual(bad.indexOf("--cpu-host-buffer"), -1);
+});
+
+test("spec-draft-adaptive and kv-resident are per-model flags only in their usable range", () => {
+    const on = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, {
+        draftPath: "/m/draft.gguf", specType: "draft-dflash",
+        specDraftAdaptive: true, kvResident: 4096
+    }), GLOBALS);
+    assert.ok(on.includes("--spec-draft-adaptive"));
+    assert.ok(has(on, "--kv-resident", 4096));
+    // Adaptive draft length belongs to a paired draft, never to an n-gram family or an MTP head.
+    for (const extra of [
+        { specDraftAdaptive: true },
+        { draftPath: "/m/draft.gguf", specType: "ngram-simple", specDraftAdaptive: true },
+        { specType: "draft-mtp", specDraftAdaptive: true }
+    ]) {
+        assert.strictEqual(
+            ModelArgs.buildModelArgs(Object.assign({}, ENTRY, extra), GLOBALS).indexOf("--spec-draft-adaptive"),
+            -1, JSON.stringify(extra));
+    }
+    const off = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, {
+        draftPath: "/m/draft.gguf", specType: "draft-dflash", specDraftAdaptive: false
+    }), GLOBALS);
+    assert.strictEqual(off.indexOf("--spec-draft-adaptive"), -1);
+    for (const value of [0, -1, 1.5, "4096", null, undefined]) {
+        const a = ModelArgs.buildModelArgs(Object.assign({}, ENTRY, { kvResident: value }), GLOBALS);
+        assert.strictEqual(a.indexOf("--kv-resident"), -1, "kvResident=" + String(value));
+    }
+});

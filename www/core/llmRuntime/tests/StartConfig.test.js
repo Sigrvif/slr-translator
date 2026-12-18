@@ -57,6 +57,8 @@ test("maps the recorded settings onto a manager config patch without touching an
         flashAttn: "on",
         moeCacheCpuShare: null,
         fitCtxMin: undefined,
+        fitUbatch: true,
+        cpuHostBuffer: "auto",
         cpuMask: null, cpuRange: null, cpuMaskBatch: null, cpuRangeBatch: null,
         cpuStrict: false, cpuPrio: null, cpuPoll: null,
         modelsMax: 2, sleepIdleSeconds: 300, threads: 6, threadsBatch: 3,
@@ -1033,4 +1035,39 @@ test("the per-model fork fields ride the profile onto the entry", () => {
     // the flag beside an actual projector.
     const args = ModelArgs.buildModelArgs(t, { host: "127.0.0.1", port: 8730 });
     assert.strictEqual(args.indexOf("--no-mmproj-offload"), -1);
+});
+
+test("the b13171 server-level fit-ubatch and cpu-host-buffer knobs normalise", () => {
+    const defaults = build({});
+    assert.strictEqual(defaults.managerConfigPatch.fitUbatch, true);
+    assert.strictEqual(defaults.managerConfigPatch.cpuHostBuffer, "auto");
+    const off = build({ opts: { fitUbatch: false, cpuHostBuffer: "on" } });
+    assert.strictEqual(off.managerConfigPatch.fitUbatch, false);
+    assert.strictEqual(off.managerConfigPatch.cpuHostBuffer, "on");
+    for (const value of ["off", "false"]) {
+        assert.strictEqual(build({ opts: { fitUbatch: value } }).managerConfigPatch.fitUbatch, false, String(value));
+    }
+    for (const value of ["maybe", "on", true, 0, null]) {
+        assert.strictEqual(build({ opts: { fitUbatch: value } }).managerConfigPatch.fitUbatch, true, String(value));
+    }
+    for (const value of ["junk", "off", false, null, undefined]) {
+        assert.strictEqual(build({ opts: { cpuHostBuffer: value } }).managerConfigPatch.cpuHostBuffer, "auto", String(value));
+    }
+});
+
+test("the b13171 profile fields reach the tuned entry and spec-off drops adaptive", () => {
+    const cfg = build({
+        entries: [entry("a.gguf")],
+        profiles: { "a.gguf": { specDraftAdaptive: true, kvResident: 2048 } }
+    });
+    assert.strictEqual(cfg.tunedTarget.specDraftAdaptive, true);
+    assert.strictEqual(cfg.tunedTarget.kvResident, 2048);
+    const off = build({
+        entries: [entry("a.gguf")],
+        profiles: { "a.gguf": { specMode: "off", specDraftAdaptive: true } }
+    });
+    assert.strictEqual("specDraftAdaptive" in off.tunedTarget, false);
+    const def = build({ entries: [entry("a.gguf")], profiles: { "a.gguf": {} } });
+    assert.strictEqual(def.tunedTarget.specDraftAdaptive, undefined);
+    assert.strictEqual(def.tunedTarget.kvResident, undefined);
 });

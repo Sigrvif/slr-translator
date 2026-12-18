@@ -1172,6 +1172,8 @@ function startLocalInner(opts) {
         flashAttn: cfg.managerConfigPatch.flashAttn,
         moeCacheCpuShare: cfg.managerConfigPatch.moeCacheCpuShare,
         fitCtxMin: cfg.managerConfigPatch.fitCtxMin,
+        fitUbatch: cfg.managerConfigPatch.fitUbatch,
+        cpuHostBuffer: cfg.managerConfigPatch.cpuHostBuffer,
         cpuMask: cfg.managerConfigPatch.cpuMask,
         cpuRange: cfg.managerConfigPatch.cpuRange,
         cpuMaskBatch: cfg.managerConfigPatch.cpuMaskBatch,

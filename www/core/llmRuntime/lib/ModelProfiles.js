@@ -10,7 +10,7 @@ const DEFAULTS = {
     batchSize: "", ubatchSize: "", gpuLayers: "auto",
     cpuMoe: false, cpuMoeLayers: "", loadMode: "", splitMode: "", tensorSplit: "",
     mainGpu: "", overrideTensor: "", expertCount: "", moeCacheMib: "",
-    draftMax: 2, draftMin: 0, specDraftPMin: "", draftKvType: "",
+    draftMax: 2, draftMin: 0, specDraftPMin: "", draftKvType: "", specDraftAdaptive: false,
     specMode: "auto", draftId: null,
     mmprojMode: "auto", mmprojId: null,
     parallelSlots: "",
@@ -24,6 +24,7 @@ const DEFAULTS = {
     // n-gram speculative decoding family with its tuners. Blank/false/null keeps llama.cpp's
     // own default, so an untouched profile emits exactly the arguments it always did.
     nCpuFfn: "", swaFull: false, extraShards: "", lora: "", overrideKv: "",
+    kvResident: "",
     mmprojOffload: true, imageMinTokens: "", imageMaxTokens: "",
     specTypeOverride: null,
     ngramSizeM: "", ngramSizeN: "", ngramMinHits: "",
@@ -150,6 +151,7 @@ function validate(profile, info) {
     if (!positiveIntOrEmpty(merged.batchSize)) errors.push("logical batch size must be a whole number above zero");
     if (!positiveIntOrEmpty(merged.ubatchSize)) errors.push("physical batch size must be a whole number above zero");
     if (!positiveIntOrEmpty(merged.draftUbatchSize)) errors.push("draft physical batch size must be a whole number above zero");
+    if (!positiveIntOrEmpty(merged.kvResident)) errors.push("resident KV window must be a whole number above zero");
     // The MoE GPU cache is off at 0 upstream, so only a positive size is a usable override;
     // empty (or a cleared field) keeps the flag unemitted.
     if (!positiveIntOrEmpty(merged.moeCacheMib)) errors.push("MoE GPU cache must be a whole number above zero");

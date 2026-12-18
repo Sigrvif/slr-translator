@@ -68,6 +68,7 @@ const MODEL_ARGS_FLAGS = [
     "--spec-draft-n-ubatch", "--cpu-moe", "--n-cpu-moe", "--moe-cache-mib",
     "--split-mode", "--tensor-split", "--main-gpu",
     "--override-tensor", "--override-kv", "--threads", "--threads-batch", "--parallel",
+    "--fit-ubatch", "--cpu-host-buffer", "--spec-draft-adaptive", "--kv-resident",
     "--cache-ram", "--cache-reuse", "--cache-prompt", "--cache-idle-slots",
     "--ctx-checkpoints", "--slot-save-path", "--kv-unified", "--no-kv-unified",
     "--kv-offload", "--no-kv-offload"
