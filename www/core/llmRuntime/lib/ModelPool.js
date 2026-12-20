@@ -12,6 +12,9 @@ const ModelArgs = require("./ModelArgs");
 function createModelPool(opts) {
     const o = opts || {};
     const log = o.onLog || function () {};
+    // The active payload's flag set (lib/Capabilities.js): startNow's argv build filters
+    // through it exactly like the manager's own spawnChild. Null filters nothing.
+    const capabilities = o.capabilities || null;
     const loaded = [];
     const inflight = {};
     const cancelled = {};
@@ -138,7 +141,7 @@ function createModelPool(opts) {
             .then(function (port) {
                 // A stop during the port lookup: still do not spawn.
                 if (cancelled[id]) { delete cancelled[id]; throw new Error("model start cancelled: " + id); }
-                const args = ModelArgs.buildModelArgs(entry, { host: o.host || "127.0.0.1", port: port });
+                const args = ModelArgs.buildModelArgs(entry, { host: o.host || "127.0.0.1", port: port }, capabilities);
                 const child = o.spawnChild(args);
                 const record = { id: id, port: port, child: child };
                 pending[id] = record;

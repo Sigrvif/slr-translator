@@ -8,7 +8,10 @@ var addonDir = nwPath.resolve(thisAddon.fullPath);
 function lib(name) { return require(nwPath.join(addonDir, "lib", name)); }
 
 // Pinned deliberately. Updating the runtime means shipping a new runtime/<version>/ dir
-// and bumping this constant, never editing the payload in place.
+// and bumping this constant, never editing the payload in place. The "Local runtime build"
+// option can point the app at any OTHER installed tag (a ggml-org upstream cut beside this
+// one, say) without touching this pin: the pin is what ships, what a fresh install starts
+// on, and what the updater bumps.
 var RUNTIME_VERSION = "b13171-mix-b01aa90";
 
 // Matches RuntimeManager.DEFAULT_CONFIG.port. Kept here so a blank option restores the shipped
@@ -54,6 +57,47 @@ function dataDir() {
 function runtimeDirName() {
     var config = (typeof nw !== "undefined" && nw.App && nw.App.manifest && nw.App.manifest.localConfig) || {};
     return config.llama || "runtime";
+}
+
+// The runtime builds installed beside (or instead of) the shipped pin: every runtime/<tag>
+// dir carrying a readable manifest.json. The "Local runtime build" option lists these.
+// Sorted with the newest build number first, the shipped pin's tag first on ties. Never
+// throws - a broken install reads as an empty list with the pin still present.
+function installedRuntimes() {
+    var root = nwPath.join(rootDir(), runtimeDirName());
+    var out = [];
+    var names = [];
+    try { names = fs.readdirSync(root); } catch (err) { names = []; }
+    for (var i = 0; i < names.length; i++) {
+        var tag = names[i];
+        if (!/^b\d+(?:-mix-[a-f0-9]+)?$/.test(tag)) continue;
+        try {
+            var manifest = JSON.parse(fs.readFileSync(nwPath.join(root, tag, "manifest.json"), "utf8"));
+            out.push({
+                tag: tag,
+                variant: lib("Capabilities.js").variantOf(tag),
+                commit: (manifest && manifest.commit) || null,
+                platforms: (manifest && manifest.platforms) ? Object.keys(manifest.platforms) : []
+            });
+        } catch (err) { /* not a readable payload; skip */ }
+    }
+    out.sort(function (a, b) {
+        var na = parseInt((a.tag.match(/^b(\d+)/) || [0, 0])[1], 10) || 0;
+        var nb = parseInt((b.tag.match(/^b(\d+)/) || [0, 0])[1], 10) || 0;
+        if (na !== nb) return nb - na;
+        if (a.tag === RUNTIME_VERSION) return -1;
+        if (b.tag === RUNTIME_VERSION) return 1;
+        return a.tag < b.tag ? -1 : 1;
+    });
+    return out;
+}
+
+// The runtime tag a start should resolve: the option's value when it names an installed
+// payload, the shipped pin otherwise. A configured tag that is not installed is refused by
+// StartConfig, so the user sees the real reason instead of a silent fallback.
+function runtimeTagFor(config) {
+    var tag = config && typeof config.runtimeTag === "string" ? config.runtimeTag.trim() : "";
+    return tag || RUNTIME_VERSION;
 }
 
 // Where the model actually ended up, from the loader's per-buffer report (see
@@ -180,10 +224,14 @@ function ensureRuntime() {
         }
 
         var manager = new RuntimeManager({
-            resolvePayload: function () {
+            resolvePayload: function (config) {
                 return Payload.resolvePayload({
                     rootDir: rootDir(),
-                    version: RUNTIME_VERSION,
+                    // The option-selected build when one is configured, the shipped pin
+                    // otherwise (see runtimeTagFor). Resolved per start, so switching the
+                    // build in the options takes effect on the next start without an app
+                    // restart.
+                    version: runtimeTagFor(config),
                     platform: process.platform,
                     arch: process.arch,
                     fs: fs,
@@ -191,6 +239,18 @@ function ensureRuntime() {
                     // on disk instead of directory order (Payload.readPacks).
                     crypto: require("crypto"),
                     dirName: runtimeDirName()
+                });
+            },
+            // The active payload's flag set (lib/Capabilities.js): file written by the
+            // updater, then a --help probe, then a common-library scan. ModelArgs filters
+            // the argv through it, so a build that lacks a fork flag still starts.
+            resolveCapabilities: function (payload) {
+                return lib("Capabilities.js").resolveCapabilities({
+                    payload: payload,
+                    platformKey: platformKey,
+                    fs: fs,
+                    childProcess: require("child_process"),
+                    hostPlatform: process.platform
                 });
             },
             verifyPayload: function (payload) {
@@ -1190,6 +1250,10 @@ function startLocalInner(opts) {
         reasoningEffort: cfg.managerConfigPatch.reasoningEffort,
         reasoningBudget: cfg.managerConfigPatch.reasoningBudget,
         backend: cfg.backend === undefined ? "auto" : cfg.backend,
+        // The "Local runtime build" choice travels with the recorded settings for the same
+        // reason: an auto-start replay must resolve the build the start actually used, not
+        // silently fall back to the shipped pin. null replays as the pin.
+        runtimeTag: cfg.managerConfigPatch.runtimeTag,
         gpuLayers: applied.gpuLayers,
         cpuMoe: applied.cpuMoe,
         cpuMoeLayers: applied.cpuMoeLayers,
@@ -1624,6 +1688,21 @@ var api = {
         });
     },
     status: function () { var rt = ensureRuntime(); return rt.manager.status; },
+    // The runtime builds installed under runtime/ (installedRuntimes), the tag this app
+    // ships and starts on (shippedRuntimeVersion), and what the active build supports
+    // (runtimeCapabilities: null before the first start of this process).
+    installedRuntimes: installedRuntimes,
+    shippedRuntimeVersion: RUNTIME_VERSION,
+    runtimeCapabilities: function () {
+        var m = ensureRuntime().manager;
+        return {
+            tag: m._activeRuntime ? m._activeRuntime.tag : null,
+            variant: m._activeRuntime ? m._activeRuntime.variant : null,
+            capabilities: m._capabilities || null,
+            unsupportedFlags: m._capabilities
+                ? lib("Capabilities.js").unsupportedFlags(m._capabilities) : null
+        };
+    },
     discoverModels: discoverModels,
     targetModels: targetModels,
     selectedModel: selectedModel,

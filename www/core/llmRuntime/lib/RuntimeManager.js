@@ -9,6 +9,7 @@ const FrontDoor = require("./FrontDoor");
 const ReasoningCaps = require("./ReasoningCaps");
 const ThinkingMarker = require("./ThinkingMarker");
 const RuntimeInfo = require("./RuntimeInfo");
+const Capabilities = require("./Capabilities");
 const { parseMemoryBreakdown } = require("./ServerProcess");
 
 const DEFAULT_CONFIG = {
@@ -332,6 +333,12 @@ class RuntimeManager {
         // The pool is the source of truth for what is loaded right now, so a status read after
         // an on-demand load or an eviction reports the real set rather than the start snapshot.
         if (this.pool) out.loadedModels = this.pool.loadedIds();
+        // The runtime line the running payload belongs to, and the flags it lacks (a fork mix
+        // build vs an upstream cut disagree; see lib/Capabilities.js). Present only from the
+        // first start of this process; null before that.
+        out.runtimeTag = this._activeRuntime ? this._activeRuntime.tag : null;
+        out.runtimeVariant = this._activeRuntime ? this._activeRuntime.variant : null;
+        out.unsupportedFlags = Capabilities.unsupportedFlags(this._capabilities);
         return out;
     }
 
@@ -938,7 +945,17 @@ class RuntimeManager {
         let door = null;
         let pool = null;
         try {
-            const payload = this.resolvePayload();
+            const payload = this.resolvePayload(this.config);
+            // What this payload's llama-server accepts (lib/Capabilities.js). Resolved once per
+            // start: it feeds ModelArgs' argv filter, the pool's children and the status/engine
+            // reporting. A null set filters nothing - the legacy full-argv behaviour.
+            this._capabilities = this.resolveCapabilities
+                ? this.resolveCapabilities(payload)
+                : null;
+            this._activeRuntime = {
+                tag: (payload.manifest && payload.manifest.version) || null,
+                variant: Capabilities.variantOf((payload.manifest && payload.manifest.version) || "")
+            };
             const bad = this.verifyPayload(payload);
             if (bad.length) throw new Error(`Runtime payload is corrupted: ${bad.join(", ")}`);
             // Two packs claiming the same file (two ROCm graphics families, or a ROCm 6 and a
@@ -1090,6 +1107,9 @@ class RuntimeManager {
 
             pool = ModelPool.createModelPool({
                 host: host,
+                // The active payload's flag set, so the pool's own argv build (ModelPool
+                // startNow) filters exactly like the manager's spawnChild does.
+                capabilities: this._capabilities || null,
                 maxLoaded: function () { return self.config.modelsMax; },
                 planStart: EvictionPolicy.planStart,
                 // A switch never aborts the outgoing model's in-flight generation: the pool
@@ -1201,7 +1221,8 @@ class RuntimeManager {
                     const id = argValue(poolArgs, "--alias");
                     const childPort = Number(argValue(poolArgs, "--port"));
                     const entry = entryById[id];
-                    const args = ModelArgs.buildModelArgs(entry, self._globals(childPort, self._selectedDevice));
+                    const args = ModelArgs.buildModelArgs(entry, self._globals(childPort, self._selectedDevice),
+                        self._capabilities);
                     // A previous attempt for this id (normally a failed load) may still leave a
                     // record with its stderr tail. The fresh child must not inherit it, and the
                     // old child's cached /props must not be served for the new instance; its

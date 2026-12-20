@@ -5,15 +5,23 @@
 // preset section (measured), which is why this replaces the preset entirely.
 "use strict";
 
-function push(args, flag, value) {
-    if (value === undefined || value === null || value === "") return;
-    args.push(flag);
-    if (value !== true) args.push(String(value));
-}
+// (push now lives inside buildModelArgs so the capability filter can gate it.)
 
-function buildModelArgs(entry, globals) {
+function buildModelArgs(entry, globals, capabilities) {
     const model = entry || {};
     const g = globals || {};
+    // The active payload's flag set (see lib/Capabilities.js). Null, absent, or a set without
+    // a flags array filters nothing - the full argv is emitted, which is the behaviour for a
+    // payload that knows every flag. A stored setting whose flag the build lacks stays stored:
+    // only the argument is dropped, so switching runtime lines never loses the user's values.
+    const allowed = capabilities && Array.isArray(capabilities.flags) ? capabilities.flags : null;
+    function known(flag) { return !allowed || allowed.indexOf(flag) !== -1; }
+    function push(args, flag, value) {
+        if (!known(flag)) return;
+        if (value === undefined || value === null || value === "") return;
+        args.push(flag);
+        if (value !== true) args.push(String(value));
+    }
     const args = [];
     push(args, "-m", model.modelPath);
     push(args, "--alias", model.id);
@@ -49,7 +57,8 @@ function buildModelArgs(entry, globals) {
     if (g.cpuHostBuffer === "auto" || g.cpuHostBuffer === "on") {
         push(args, "--cpu-host-buffer", g.cpuHostBuffer);
     }
-    args.push("--jinja", "--offline", "--metrics", "--no-webui");
+    const always = ["--jinja", "--offline", "--metrics", "--no-webui"];
+    for (const flag of always) if (known(flag)) args.push(flag);
     // The server-level reasoning default (--reasoning off/auto/on). A default, not a lock: a
     // request that carries chat_template_kwargs.enable_thinking true still thinks even with
     // --reasoning off. The globals always carry a validated value; nothing emits the flag bare.
@@ -97,7 +106,7 @@ function buildModelArgs(entry, globals) {
     // --no-mmproj-offload keeps a large projector off a card that needs the room. Emitted only
     // for a model that actually carries a projector, and only for the explicit opt-out -
     // "on" is the flag's own default and needs no argument.
-    if (model.mmprojPath && model.mmprojOffload === false) args.push("--no-mmproj-offload");
+    if (model.mmprojPath && model.mmprojOffload === false && known("--no-mmproj-offload")) args.push("--no-mmproj-offload");
     // Per-image token caps for dynamic-resolution vision models. Only a real positive size is
     // sent; anything else reads the model's own default.
     if (Number.isInteger(model.imageMinTokens) && model.imageMinTokens > 0) push(args, "--image-min-tokens", model.imageMinTokens);
@@ -112,7 +121,7 @@ function buildModelArgs(entry, globals) {
     push(args, "--spec-draft-n-min", model.specDraftNMin);
     // DFlash2 adaptive draft length for a paired draft model (not for an n-gram family or
     // an embedded MTP head, which has no separate draft file).
-    if (!ngramFamily && model.draftPath && model.specDraftAdaptive === true) {
+    if (!ngramFamily && model.draftPath && model.specDraftAdaptive === true && known("--spec-draft-adaptive")) {
         args.push("--spec-draft-adaptive");
     }
     if (ngramFamily) {
@@ -148,7 +157,7 @@ function buildModelArgs(entry, globals) {
         // --cpu-moe/--n-cpu-moe (Offload.resolveMoEExclusivity resolves the tuned entry the same way).
         if (model.draftPath) {
             push(args, "--spec-draft-ngl", model.draftGpuLayers);
-            if (model.draftCpuMoe === true) {
+            if (model.draftCpuMoe === true && known("--spec-draft-cpu-moe")) {
                 args.push("--spec-draft-cpu-moe");
             } else {
                 push(args, "--spec-draft-n-cpu-moe", model.draftCpuMoeLayers);
@@ -162,7 +171,7 @@ function buildModelArgs(entry, globals) {
             }
         }
     }
-    if (model.cpuMoe === true) args.push("--cpu-moe");
+    if (model.cpuMoe === true && known("--cpu-moe")) args.push("--cpu-moe");
     push(args, "--n-cpu-moe", model.cpuMoeLayers);
     // A VRAM-side cache for the experts kept on the CPU (see --cpu-moe/--n-cpu-moe). Gated on
     // the model actually having experts, because llama.cpp refuses the start otherwise
@@ -186,7 +195,7 @@ function buildModelArgs(entry, globals) {
     }
     // Full-size SWA cache instead of the sliding window (a memory-for-context/quality trade
     // that only models with sliding-window attention read).
-    if (model.swaFull === true) args.push("--swa-full");
+    if (model.swaFull === true && known("--swa-full")) args.push("--swa-full");
     push(args, "--split-mode", model.splitMode);
     push(args, "--tensor-split", model.tensorSplit);
     push(args, "--main-gpu", model.mainGpu);
@@ -206,7 +215,7 @@ function buildModelArgs(entry, globals) {
     push(args, "--cpu-range", g.cpuRange);
     push(args, "--cpu-mask-batch", g.cpuMaskBatch);
     push(args, "--cpu-range-batch", g.cpuRangeBatch);
-    if (g.cpuStrict === true) args.push("--cpu-strict", "1");
+    if (g.cpuStrict === true && known("--cpu-strict")) args.push("--cpu-strict", "1");
     if (Number.isInteger(g.cpuPrio) && g.cpuPrio >= -1 && g.cpuPrio <= 3) push(args, "--prio", g.cpuPrio);
     if (Number.isInteger(g.cpuPoll) && g.cpuPoll >= 0 && g.cpuPoll <= 100) push(args, "--poll", g.cpuPoll);
     // Requests this model handles at once (llama.cpp --parallel). It is a per-model setting that
@@ -222,13 +231,15 @@ function buildModelArgs(entry, globals) {
     push(args, "--cache-idle-slots", g.cacheIdleSlots);
     push(args, "--ctx-checkpoints", g.ctxCheckpoints);
     push(args, "--slot-save-path", g.slotSavePath);
-    args.push(g.kvUnified === false ? "--no-kv-unified" : "--kv-unified");
+    // The unified/plain KV pair and the offload pair are gated on the positive flag's name:
+    // a build that knows neither member gets neither, so the argv never names an unknown flag.
+    if (known("--kv-unified")) args.push(g.kvUnified === false ? "--no-kv-unified" : "--kv-unified");
     // The KV cache's placement. A per-model resolution wins: the "auto" setting is resolved at
     // start, when the manager knows the card and the placement, and is stamped on the entry.
     // Without one, the server-level switch stands, and the engine's own default (offload on)
     // covers everything else - including an unresolved "auto" in the globals.
     const kvOffload = model.kvOffload === undefined ? g.kvOffload !== false : model.kvOffload === true;
-    args.push(kvOffload ? "--kv-offload" : "--no-kv-offload");
+    if (known("--kv-offload")) args.push(kvOffload ? "--kv-offload" : "--no-kv-offload");
     return args;
 }
 

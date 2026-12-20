@@ -232,8 +232,24 @@ var _PANEL_PROFILE_FIELDS = [
     "ngramLookupStatic", "ngramLookupDynamic"
 ];
 
-function _profileInteger(raw) {
-    if (raw === undefined || raw === null) return undefined;
+// The capability note for the per-model panel fields whose flag the active build may not
+// know (same mechanism as the general-card options, which patch their descriptions in the
+// constructor). Appended to the field's description at panel build time; empty when the
+// build supports the flag or nothing is known yet (no start this session).
+function runtimeCapabilityNote(flagName) {
+    try {
+        var rt = window.llmRuntime;
+        if (rt && !rt.loadError && typeof rt.runtimeCapabilities === 'function') {
+            var info = rt.runtimeCapabilities();
+            if (info && info.unsupportedFlags && info.unsupportedFlags.indexOf(flagName) !== -1) {
+                return " Not supported by the active runtime build: the value stays stored, but it is NOT sent to the server on start until you switch to a runtime build that has this flag.";
+            }
+        }
+    } catch (e) { /* no capability info */ }
+    return "";
+}
+
+function _profileInteger(raw) {    if (raw === undefined || raw === null) return undefined;
     var text = String(raw).trim();
     if (text === "") return undefined;
     var n = Number(text);
@@ -1875,6 +1891,95 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             formType: 'checkbox'
         });
 
+        // Which installed runtime build the next start resolves. The list fills in from the
+        // runtime/<tag> folders at form build time (same pattern as the model picker above).
+        // One active build per app install: the choice takes effect on the next start of the
+        // local runtime, survives restarts via the recorded start settings, and switching it
+        // never loses stored values - flags the chosen build does not know are dropped from
+        // the server argv (see the per-option notes this engine adds from the build's
+        // capability set), while the settings themselves stay.
+        this.optionRuntimeTag = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeTag',
+            default: '',
+            description: "Which llama.cpp build the bundled runtime serves with. 'Shipped default' is the build SLR Translator ships with (an Unsloth mix build: the upstream engine plus that fork's extras, and the pack set the release page lists). If you cut or installed another build into the runtime folder - a plain ggml-org upstream build, for example, or a newer mix - pick it here; it is used on the next Start / Use Local Runtime and the choice is remembered. Everything you configure for the runtime survives the switch: an option the chosen build does not support is left stored but is not sent to the server (its description says so), and only options retired from BOTH llama.cpp lines are ever removed from SLR Translator.",
+            name: 'Local runtime build',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: [''] },
+            formOptions: { titleMap: { '': 'Shipped default' } }
+        });
+        var baseRuntimeTagFormOptions = this.optionRuntimeTag.getFormOptions.bind(this.optionRuntimeTag);
+        this.optionRuntimeTag.getFormOptions = function () {
+            var fo = baseRuntimeTagFormOptions();
+            try {
+                var rt = window.llmRuntime;
+                var shipped = (rt && rt.shippedRuntimeVersion) ? rt.shippedRuntimeVersion : '';
+                var titleMap = { '': 'Shipped default' + (shipped ? ' (' + shipped + ')' : '') };
+                var ids = [''];
+                if (rt && !rt.loadError && typeof rt.installedRuntimes === 'function') {
+                    var installed = rt.installedRuntimes() || [];
+                    for (var i = 0; i < installed.length; i++) {
+                        titleMap[installed[i].tag] = installed[i].tag +
+                            (installed[i].variant === 'unsloth' ? '  (Unsloth mix build)' : '  (ggml-org upstream build)');
+                        ids.push(installed[i].tag);
+                    }
+                }
+                fo.titleMap = titleMap;
+                selfWrapper.optionRuntimeTag.getSchemaOptions().enum = ids;
+                // A stored tag that is no longer installed would fail the start with a
+                // missing-manifest error; fall back to the shipped pin so the picker always
+                // shows a startable choice.
+                if (selfWrapper.optionRuntimeTag.getValue() && ids.indexOf(selfWrapper.optionRuntimeTag.getValue()) === -1) {
+                    selfWrapper.optionRuntimeTag.setValue('');
+                }
+            } catch (e) { /* keep whatever the form already had */ }
+            return fo;
+        };
+
+        // Capability notes: for every runtime option whose llama.cpp flag the ACTIVE build may
+        // not know, the description gains a short note while that build is selected, so an
+        // inert control is visible as inert instead of silently doing nothing. Read fresh on
+        // every form build: the capability set comes from the payload the last start resolved
+        // (or a probe of it), so before the first start of a session there is no note yet and
+        // nothing is claimed.
+        var RUNTIME_FLAG_OPTIONS = {
+            runtimeFitCtxMin: '--fit-ctx',
+            runtimeFitUbatch: '--fit-ubatch',
+            runtimeCpuHostBuffer: '--cpu-host-buffer',
+            runtimeLazyMode: '--lazy-mode',
+            runtimeMoeCacheCpuShare: '--moe-cache-cpu-share',
+            runtimeCpuMask: '--cpu-mask',
+            runtimeCpuRange: '--cpu-range',
+            runtimeCpuMaskBatch: '--cpu-mask-batch',
+            runtimeCpuRangeBatch: '--cpu-range-batch',
+            runtimeCpuStrict: '--cpu-strict',
+            runtimeCpuPrio: '--prio',
+            runtimeCpuPoll: '--poll'
+        };
+        try {
+            for (var flagOptionId in RUNTIME_FLAG_OPTIONS) {
+                (function (optionId, flagName) {
+                    var option = selfWrapper[optionId];
+                    if (!option || !option.getDescription) return;
+                    var baseDescription = option.getDescription();
+                    var note = "\n\nNot supported by the active runtime build (" + flagName + "): the value stays stored, but it is NOT sent to the server on start - the build ignores the option until you switch to a runtime build that has it.";
+                    option.getDescription = function () {
+                        try {
+                            var rt = window.llmRuntime;
+                            if (rt && !rt.loadError && typeof rt.runtimeCapabilities === 'function') {
+                                var info = rt.runtimeCapabilities();
+                                if (info && info.unsupportedFlags && info.unsupportedFlags.indexOf(flagName) !== -1) {
+                                    return baseDescription + note;
+                                }
+                            }
+                        } catch (e) { /* no capability info; plain description */ }
+                        return baseDescription;
+                    };
+                })(flagOptionId, RUNTIME_FLAG_OPTIONS[flagOptionId]);
+            }
+        } catch (e) { /* notes are best effort */ }
+
         // Ask DSLR chat settings live here (in the engine card, next to the runtime
         // settings) because the chat is part of the DSLR engine: it talks to the
         // same endpoint. The docsChat core module reads these via getOptions().
@@ -2165,6 +2270,9 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     cpuStrict: cpuStrict,
                                     cpuPrio: cpuPrio,
                                     cpuPoll: cpuPoll,
+                                    // The runtime build to resolve ("Local runtime build"); empty
+                                    // reads the shipped pin on the runtime side.
+                                    runtimeTag: readOption(wrapper, 'optionRuntimeTag', ''),
                                     autoStart: autoStart,
                                     profiles: profiles,
                                     // Content detection for the draft/projector pairing, so a
@@ -5116,7 +5224,7 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "moeCacheMib", key: "rtProfile_moeCacheMib", type: "number", title: "MoE GPU cache (MiB)", desc: "A cache in VRAM for the MoE expert weights that are kept in system RAM (llama.cpp --moe-cache-mib). Experts that fire often are mirrored onto the GPU instead of being re-read from RAM for every token, which can win back much of the speed the CPU placement costs. It only does anything while experts are on the CPU (MoE layers on CPU, or all MoE experts on CPU) and is ignored otherwise. Empty leaves the size to the automatic placement, which reserves at least the card's \"MoE cache minimum\" and expands it to the room left whenever it keeps experts in RAM; a number you enter overrides that size (trimmed to what fits). With several GPUs the cache is split between them like the layers (Tensor split).", value: fieldValue(profile.moeCacheMib) },
             { field: "loadMode", key: "rtProfile_loadMode", type: "select", title: "Load mode", desc: "How this model file is read from disk. auto switches to none whenever part of the model's weights is read from system RAM - experts kept on the CPU, or any partially offloaded load, dense or MoE.", options: selectOptionsFrom(this.optionRuntimeLoadMode), value: fieldValue(profile.loadMode) },
             { field: "swaFull", key: "rtProfile_swaFull", type: "checkbox", title: "Full-size SWA cache", desc: "Use a full-size attention cache for the sliding-window layers instead of the sliding window (llama.cpp --swa-full). Models with sliding-window attention (SWA) normally keep only a small window per layer, which is what makes huge context sizes affordable; the full cache restores every token for those layers at a large memory cost, which can help quality on very long contexts. Only read by models with sliding-window attention; ignored by everything else.", value: profile.swaFull === true },
-            { field: "kvResident", key: "rtProfile_kvResident", type: "number", title: "Resident KV window (tokens)", desc: "Keep only this many of the most recently written KV cells per sequence in device memory for the sparse-attention layers of a Qwen4 QSA model, with the rest of the context in pinned host memory so freed device memory can hold MoE experts (llama.cpp --kv-resident). Empty or 0 keeps the whole cache in device memory (the default). Only applies to Qwen4 QSA sparse-attention models, CUDA on Linux, one GPU, with flash attention; other models and backends ignore it.", value: fieldValue(profile.kvResident) },
+            { field: "kvResident", key: "rtProfile_kvResident", type: "number", title: "Resident KV window (tokens)", desc: "Keep only this many of the most recently written KV cells per sequence in device memory for the sparse-attention layers of a Qwen4 QSA model, with the rest of the context in pinned host memory so freed device memory can hold MoE experts (llama.cpp --kv-resident). Empty or 0 keeps the whole cache in device memory (the default). Only applies to Qwen4 QSA sparse-attention models, CUDA on Linux, one GPU, with flash attention; other models and backends ignore it." + runtimeCapabilityNote('--kv-resident'), value: fieldValue(profile.kvResident) },
             { field: "splitMode", key: "rtProfile_splitMode", type: "select", title: "Split mode", desc: "How this model is split across several GPUs.", options: selectOptionsFrom(this.optionRuntimeSplitMode), value: fieldValue(profile.splitMode) },
             { field: "tensorSplit", key: "rtProfile_tensorSplit", type: "text", title: "Tensor split", desc: "Comma-separated proportions between GPUs, e.g. 0.7,0.3.", value: fieldValue(profile.tensorSplit) },
             { field: "mainGpu", key: "rtProfile_mainGpu", type: "number", title: "Main GPU index", desc: "Index of the main device. Empty uses the first GPU.", value: fieldValue(profile.mainGpu) },
@@ -5127,7 +5235,7 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "expertCount", key: "rtProfile_expertCount", type: "number", title: "Experts used per token", desc: "MoE experts activated per token; lower is faster for large MoE models.", value: fieldValue(profile.expertCount) },
             { field: "draftMax", key: "rtProfile_draftMax", type: "number", title: "Max draft tokens", desc: "Tokens the draft model proposes per speculative step.", value: fieldValue(profile.draftMax) },
             { field: "draftMin", key: "rtProfile_draftMin", type: "number", title: "Min draft tokens", desc: "Minimum draft tokens proposed per step.", value: fieldValue(profile.draftMin) },
-            { field: "specDraftAdaptive", key: "rtProfile_specDraftAdaptive", type: "checkbox", title: "Adaptive draft length (DFlash2)", desc: "Let a DFlash2 draft choose its draft length per sequence between 2 and the max draft tokens above from its recent acceptance, changing only every few rounds (llama.cpp --spec-draft-adaptive). Off by default: the fixed min/max draft bounds apply. Only affects a DFlash2 draft model; ignored for other drafts, n-gram families and built-in MTP heads.", value: profile.specDraftAdaptive === true },
+            { field: "specDraftAdaptive", key: "rtProfile_specDraftAdaptive", type: "checkbox", title: "Adaptive draft length (DFlash2)", desc: "Let a DFlash2 draft choose its draft length per sequence between 2 and the max draft tokens above from its recent acceptance, changing only every few rounds (llama.cpp --spec-draft-adaptive). Off by default: the fixed min/max draft bounds apply. Only affects a DFlash2 draft model; ignored for other drafts, n-gram families and built-in MTP heads." + runtimeCapabilityNote('--spec-draft-adaptive'), value: profile.specDraftAdaptive === true },
             // The paired draft's own placement, per model like the draft itself. These were
             // server-wide card fields until the draft placement moved into profiles: a layer
             // count only means something relative to the model whose draft it is.

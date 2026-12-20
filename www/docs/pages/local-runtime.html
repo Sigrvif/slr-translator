@@ -468,9 +468,10 @@ limitation of the hardware.</p>
 (<code>dev/docs/runtime-update.md</code>) inside the app folder. An update cuts the newest
 Unsloth "mix" build from its release downloads into <code>runtime/&lt;version&gt;/</code>,
 re-cuts the optional GPU packs for that same version, bumps the version the app pins, verifies
-every file against its manifest, and removes the previous runtime. The app only ever loads the
-pinned version, and a base and its packs must always match - never install a pack cut for a
-different version.</p>
+every file against its manifest, records which options the new build understands, and removes
+the previous runtime (keep it with <code>--keep-old</code> if you want both lines installed
+side by side - see <a href="#runtime-build">The runtime build</a>). A base and its packs must
+always match - never install a pack cut for a different version.</p>
 <p>What the machine needs: <b>Node</b> and <b>Python 3</b> (any current versions), <b>both app
 copies</b> under one folder (<code>SLR Translator</code> and <code>SLR Translator Linux</code>),
 and - for the CUDA packs - NVIDIA's <code>ptxas</code>/<code>cuobjdump</code> from a CUDA 12.x
@@ -505,6 +506,33 @@ the app once (this also repairs file permissions on Linux if the copy lost them 
 and try your usual model on real hardware before relying on the new runtime. The optional packs
 of the previous version keep working; installing a pack means extracting its archive into the
 app folder, as its <code>INSTALL.txt</code> describes.</p>
+
+<h2 id="runtime-build">The runtime build: Unsloth mix and ggml-org upstream</h2>
+<p>The bundled engine exists in two llama.cpp lines, and SLR Translator runs on either:</p>
+<ul>
+<li><b>The Unsloth mix builds</b> (tags like <code>b13171-mix-b01aa90</code>) are what the app
+ships. They are the upstream engine plus a set of pinned extras: the Inkling DFlash2 drafter,
+special quantization formats, and options such as <i>Allow fit to raise MoE physical batch</i>
+or the resident KV window. They come with the large pack set (regular and legacy CUDA, ROCm one
+pack per graphics family).</li>
+<li><b>The plain ggml-org upstream builds</b> (tags like <code>b13536</code>) often support
+brand-new models sooner, but lack the fork's extras and come only with the four generic
+CUDA/ROCm packs.</li>
+</ul>
+<p><b>Switching</b> is a choice in the engine options card: <b>Local runtime build</b>. The list
+shows every build installed under the app's <code>runtime/</code> folder, with its line named.
+Empty means the shipped default. The choice takes effect on the next <i>Start / Use Local
+Runtime</i>, is kept with your other runtime settings (so an automatic start on app open uses
+the same build), and survives restarts. One build is active per app install. To get a second
+line installed beside the shipped one, run the updater with the other
+<code>--remote</code> and <code>--keep-old</code> (see the section above) - the two builds then
+sit side by side and you switch between them here.</p>
+<p><b>Your settings survive the switch.</b> The app asks each build which options it actually
+understands and simply does not send the ones it does not - the stored value stays, so
+switching back restores everything with no re-entry. While a build lacks an option, its
+description gains a short <i>Not supported by the active runtime build</i> note so an inert
+control is visible as inert. An option is only ever removed from SLR Translator altogether when
+it has disappeared from BOTH lines' newest builds.</p>
 
 <h2 id="offload">Device placement and MoE models</h2>
 <p><b>GPU layers</b>, a per-model field in the Models panel, controls how many of the selected

@@ -32,14 +32,28 @@ release ships it can run the update themselves from an unpacked app copy.
    - every file's hash against the manifests;
    - on the host's own payload, that `llama-server --version` reports the build number and that
      `--list-devices` still matches the parser in `www/core/llmRuntime/lib/Backend.js`;
-   - for both payloads, that every flag `ModelArgs` can emit still exists in the new build
-     (`MODEL_ARGS_FLAGS` at the top of the updater — keep it in sync when `ModelArgs` grows a
-     flag). A renamed or removed flag would make every start die while parsing its arguments,
-     which no amount of hashing catches. The payload that runs on the host is asked through its
-     `--help`; the other one is read as strings, in the library that holds its option names
-     (`llama-common.dll`, `libllama-common.so`).
-6. **Removes the previous `runtime/<tag>` directories**, unless `--keep-old`. The app only ever
-   loads the pinned version; the old pack archives stay where they are.
+   - for both payloads, which flags of the app's argument surface the build knows. The flag
+     list is `KNOWN_FLAGS` in `www/core/llmRuntime/lib/Capabilities.js` (every flag `ModelArgs`
+     can emit; the updater imports it, so the two cannot drift). The payload that runs on the
+     host is asked through its `--help`; the other one is read as strings in the library that
+     holds its option names (`llama-common.dll`, `libllama-common.so`), each name
+     boundary-checked so short flags (`-m`, `-c`) cannot match inside unrelated words. The
+     measured set is written into the payload as `runtime/<tag>/capabilities.json`; the app
+     reads that file first when it resolves what the active build supports (see
+     [Switching between the llama.cpp lines](#switching-between-the-llamacpp-lines)).
+
+     A flag the build lacks is no longer fatal by itself: the app keeps the stored setting and
+     drops the argument, so a start survives. Two cases still stand out:
+     - the shipped `unsloth` mix line is expected to know every flag — a miss there is a silent
+       fork regression and FAILS the update. Decide by hand: fix forward, cut with
+       `--remote ggml` instead, or update `lib/Capabilities.js` if `ModelArgs` changed;
+     - `--remote ggml` never fails on flags. The missing ones are logged per platform as
+       "disabled on this build", and a flag the PREVIOUS installed build also lacked is logged
+       as "RETIRED IN BOTH builds" — that is the removal trigger described below.
+6. **Removes the previous `runtime/<tag>` directories**, unless `--keep-old`. The app loads the
+   pinned version by default, and the user can point it at any other installed tag with the
+   "Local runtime build" option (see below), so a second line can be kept side by side by
+   passing `--keep-old`.
 
 Modes: `--verify-only` re-checks the installed base payloads against the release without
 downloading anything (and reports when the release has moved on from the installed build — see
@@ -300,6 +314,55 @@ that. Never use it to get past an unexplained difference.
 For the same reason the base and every pack must come from the **same build**: the `mix` pins
 sometimes touch ggml's CUDA and Vulkan kernels, so ggml-org's GPU packs must never be put on an
 Unsloth base.
+
+## Switching between the llama.cpp lines
+
+SLR Translator runs its local runtime on either llama.cpp line:
+
+- **Unsloth mix** (`bNNNNN-mix-<sha>`, the shipped default): the upstream engine plus that
+  fork's pinned extras — the Inkling DSpark drafter, the ultra quants, `--fit-ubatch`,
+  `--kv-resident`, the n-gram spec families and friends. Pack set: 23 (CUDA regular + legacy,
+  ROCm per graphics family, the five Windows 10 ROCm 6 packs are cut separately).
+- **ggml-org upstream** (`bNNNNN`, cut with `--remote ggml`): often ahead on brand-new model
+  support, without the fork's extras. Pack set: the 4 generic ones (CUDA + ROCm per OS); the
+  legacy-CUDA and per-family ROCm archives do not exist upstream.
+
+### How a user switches
+
+1. Install the other line's payload and packs: run the updater with `--remote ggml` (or
+   `unsloth`) and `--keep-old`, then let the user install the new packs over the old release,
+   or hand them the archives. The payloads live side by side under `runtime/<tag>/`; packs are
+   tag-keyed and do not collide.
+2. The user picks the build in the engine options card, "Local runtime build": the list shows
+   every installed tag with its line (Unsloth mix build / ggml-org upstream build). Empty means
+   the shipped pin. The choice takes effect on the next Start / Use Local Runtime, is recorded
+   with the start settings (so an auto-start replay uses the same build), and survives restarts.
+   One active build per app install.
+3. Nothing else changes. Stored settings, model profiles, drafts.json pairings and templates all
+   carry over untouched.
+
+### What happens to options the build does not know
+
+`www/core/llmRuntime/lib/Capabilities.js` resolves the active build's flag set from, in order:
+`capabilities.json` (written by the updater, trusted only for a matching tag), a
+`llama-server --help` probe (host platform), or a boundary-checked string scan of the build's
+common library. `ModelArgs.buildModelArgs` filters the child's argv through that set: a flag
+the build lacks is DROPPED from the arguments, while the stored value stays. Switching lines
+therefore never loses settings, and switching back restores them with no re-entry.
+
+- The options card says so: every general option whose flag is missing from the active build
+  gains a "Not supported by the active runtime build" note in its description, and the two
+  per-model panel fields (`kvResident`, `specDraftAdaptive`) gain the same note. No note before
+  the first start of a session (nothing is known yet), a fresh note on each rebuild.
+- An option is REMOVED from the UI, the profiles and the docs only when it is gone from BOTH
+  lines' latest builds. The updater's verify step reports the candidates: every flag missing
+  from the new build that the previous installed build also lacked is logged as
+  "RETIRED IN BOTH builds". Removing one means deleting it from `ModelArgs`/`ModelProfiles`/
+  `DSLREngine`/`StartConfig`, from `KNOWN_FLAGS`, and from the docs pages, in both app copies,
+  in the release that ships the retirement — never silently.
+- A capability set that cannot be read at all (no file, no runnable binary, no common library)
+  resolves to "filter nothing": the full argv is emitted, the pre-v3.097 behaviour. Correct for
+  a build that knows everything; keep the payload complete rather than relying on this.
 
 ## Packs
 

@@ -793,6 +793,18 @@ function buildStartConfig(opts) {
         patch.libDir = null;
     }
 
+    // The runtime build this start resolves ("Local runtime build"). Empty or absent reads
+    // the shipped pin in the runtime module (llmRuntime.runtimeTagFor); a configured value
+    // must look like a payload tag (bNNNNN or bNNNNN-mix-<sha>) so a typo is refused here
+    // instead of surfacing later as a missing-manifest error. Whether the tag is actually
+    // installed is enforced where the payload is resolved, which knows the runtime folder.
+    const runtimeTag = input.opts && typeof input.opts.runtimeTag === "string"
+        ? input.opts.runtimeTag.trim() : "";
+    if (runtimeTag && !/^b\d+(?:-mix-[a-f0-9]+)?$/.test(runtimeTag)) {
+        throw new Error(`"Local runtime build" is not a runtime tag: "${runtimeTag}"`);
+    }
+    patch.runtimeTag = runtimeTag || null;
+
     return {
         managerConfigPatch: patch,
         tunedModels: tunedModels,

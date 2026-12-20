@@ -55,24 +55,15 @@ const PackPlan = require("../www/core/llmRuntime/lib/PackPlan");
 
 // The flags www/core/llmRuntime/lib/ModelArgs.js can emit. A build that renamed or removed
 // one of these dies at argv parse on every start, which is the one breakage no amount of
-// hashing catches - so the updater checks them against the new binaries directly. Keep this
-// list in sync when ModelArgs grows a flag.
-const MODEL_ARGS_FLAGS = [
-    "-m", "--alias", "--host", "--port", "--device", "--fit-target", "--jinja", "--offline",
-    "--metrics", "--no-webui", "--reasoning", "--reasoning-effort", "--reasoning-budget", "--flash-attn",
-    "-c", "-ngl", "--verbosity",
-    "--cache-type-k", "--cache-type-v", "--batch-size", "--ubatch-size", "--load-mode",
-    "--chat-template-file", "--mmproj", "--model-draft", "--spec-draft-type-k",
-    "--spec-draft-type-v", "--spec-type", "--spec-draft-n-max", "--spec-draft-n-min",
-    "--spec-draft-p-min", "--spec-draft-ngl", "--spec-draft-cpu-moe", "--spec-draft-n-cpu-moe",
-    "--spec-draft-n-ubatch", "--cpu-moe", "--n-cpu-moe", "--moe-cache-mib",
-    "--split-mode", "--tensor-split", "--main-gpu",
-    "--override-tensor", "--override-kv", "--threads", "--threads-batch", "--parallel",
-    "--fit-ubatch", "--cpu-host-buffer", "--spec-draft-adaptive", "--kv-resident",
-    "--cache-ram", "--cache-reuse", "--cache-prompt", "--cache-idle-slots",
-    "--ctx-checkpoints", "--slot-save-path", "--kv-unified", "--no-kv-unified",
-    "--kv-offload", "--no-kv-offload"
-];
+// hashing catches - so the updater checks them against the new binaries directly. The list
+// is the app's own KNOWN_FLAGS (lib/Capabilities.js), so the two cannot drift: ModelArgs
+// filters its argv through exactly this set at start, and the capability file written below
+// records which of them the cut build actually knows. A flag missing here is no longer a
+// fatal drift by itself - it becomes "disabled" on that build (the app keeps the setting and
+// drops the argument) - but it stays a hard error for the SHIPPED unsloth line, where every
+// flag is expected, so a silent fork regression cannot reach a release.
+const Capabilities = require("../www/core/llmRuntime/lib/Capabilities");
+const MODEL_ARGS_FLAGS = Capabilities.KNOWN_FLAGS;
 
 const PACKS = [
     { platform: "win-x64", backend: "cuda", os: "win" },
@@ -795,25 +786,96 @@ async function verify(copies, tag, packsOnly, remote, release) {
         if (bad.length) throw new Error(`${platformKey}: checksum mismatch for ${bad.join(", ")}`);
         log(platformKey, `${Object.keys(files).length} files hash-verified`);
 
-        // Flag drift: a renamed/removed flag kills every start at argv parse.
+        // Flag surface of the new build: a renamed/removed flag kills every start at argv
+        // parse, so it is measured here. A flag the build lacks is no longer fatal by itself -
+        // the app filters such flags out of the argv (lib/Capabilities.js) and the setting
+        // survives - but the cut must not hide the fact, and the shipped unsloth line is held
+        // to its full flag list so a silent fork regression cannot reach a release.
+        const supported = [];
         const missing = [];
+        let capSource;
         if (runnable) {
             const help = captureRun(dir, ["--help"], platformKey);
             // The help lists aliases mid-line ("-lv, --verbosity, --log-verbosity N"), so a
             // plain substring is the honest test: a renamed or removed flag disappears
             // entirely, which is exactly what this check exists to catch.
-            for (const f of MODEL_ARGS_FLAGS) if (!help.includes(f)) missing.push(f);
+            capSource = "llama-server --help";
+            for (const f of MODEL_ARGS_FLAGS) (help.includes(f) ? supported : missing).push(f);
         } else {
             // This payload cannot run here; its option names live in its common library, as strings.
             const libFile = commonLibraryFile(dir, platformKey);
             if (!libFile) throw new Error(`${platformKey}: ${commonLibrary(platformKey)} not found in ${dir}`);
             const lib = fs.readFileSync(libFile);
-            for (const f of MODEL_ARGS_FLAGS) if (lib.indexOf(Buffer.from(f.replace(/^-+/, ""), "ascii")) === -1) missing.push(f);
+            capSource = "common library scan";
+            for (const f of MODEL_ARGS_FLAGS) {
+                // NUL-framed, exactly like the app's fallback scan (lib/Capabilities.js): a
+                // plain substring would let short names ("-m", "-c") match inside unrelated
+                // words and wrongly record a flag the build lacks as supported - and a
+                // wrongly supported flag is the one direction that kills starts. Both C-string
+                // spellings are accepted (identifiers use underscores, help text dashes).
+                const stem = f.replace(/^-+/, "");
+                const known = lib.includes(Buffer.from(`\0${stem.replace(/-/g, "_")}\0`, "ascii")) ||
+                    lib.includes(Buffer.from(`\0${stem}\0`, "ascii"));
+                (known ? supported : missing).push(f);
+            }
         }
+        // What the previously installed build knew, so the report can say which flags this
+        // build DROPS that the old one had (disabled on the new build, setting preserved).
+        let previouslyMissing = null;
+        const runtimeRoot = path.join(appRoot, "runtime");
+        let prevTag = null;
+        try {
+            const prevs = fs.readdirSync(runtimeRoot)
+                .filter((n) => /^b\d+(?:-mix-[a-f0-9]+)?$/.test(n) && n !== tag)
+                .sort((a, b) => (parseInt((b.match(/^b(\d+)/) || [0, 0])[1], 10) || 0) - (parseInt((a.match(/^b(\d+)/) || [0, 0])[1], 10) || 0));
+            if (prevs.length) {
+                prevTag = prevs[0];
+                const prevCaps = JSON.parse(fs.readFileSync(path.join(runtimeRoot, prevTag, "capabilities.json"), "utf8"));
+                const prevKnown = ((prevCaps.platforms || {})[platformKey] || {}).flags || prevCaps.flags || [];
+                previouslyMissing = MODEL_ARGS_FLAGS.filter((f) => prevKnown.indexOf(f) === -1);
+            }
+        } catch (err) { prevTag = null; previouslyMissing = null; }
         if (missing.length) {
-            throw new Error(`${platformKey}: the new build does not know these ModelArgs flags: ${missing.join(", ")}`);
+            const retiredInBoth = previouslyMissing
+                ? missing.filter((f) => previouslyMissing.indexOf(f) !== -1) : [];
+            const newlyMissing = previouslyMissing
+                ? missing.filter((f) => previouslyMissing.indexOf(f) === -1) : missing;
+            for (const f of retiredInBoth) {
+                log(platformKey, `RETIRED IN BOTH builds: ${f} is unknown to ${tag} AND to the previous build ${prevTag}. ` +
+                    `This option now qualifies for REMOVAL from SLR Translator (options UI, profiles, docs) per the ` +
+                    `retirement rule in dev/docs/runtime-update.md.`);
+            }
+            for (const f of newlyMissing) {
+                log(platformKey, `disabled on this build: ${f} is unknown to ${tag}` +
+                    (prevTag ? ` (the previous build ${prevTag} had it)` : "") +
+                    ` - the app keeps the setting and drops the argument.`);
+            }
+            if (remote === "unsloth") {
+                throw new Error(`${platformKey}: the shipped unsloth build does not know these ModelArgs flags: ${missing.join(", ")}. ` +
+                    `A mix release is expected to know all of them; if a flag really moved upstream, acknowledge it in ` +
+                    `dev/docs/runtime-update.md and cut with --remote ggml, or update lib/Capabilities.js if ModelArgs changed.`);
+            }
+            log(platformKey, `WARNING: ${missing.length} of ${MODEL_ARGS_FLAGS.length} ModelArgs flags unknown to this build - ` +
+                `they will be disabled (setting kept, argument dropped) on ${tag}.`);
+        } else {
+            log(platformKey, `all ${MODEL_ARGS_FLAGS.length} ModelArgs flags known to the new build`);
         }
-        log(platformKey, `all ${MODEL_ARGS_FLAGS.length} ModelArgs flags known to the new build`);
+
+        // Record the measured flag surface in the payload. The app reads this file FIRST when
+        // it resolves the capability set for the active build (before probing --help or the
+        // common library), so the installed runtime knows exactly what this cut supported.
+        const capsFile = path.join(appRoot, "runtime", tag, "capabilities.json");
+        let caps = {};
+        try { caps = JSON.parse(fs.readFileSync(capsFile, "utf8")) || {}; } catch (err) { caps = {}; }
+        caps.version = tag;
+        caps.remote = remote;
+        caps.commit = manifest.commit || null;
+        caps.generatedAt = new Date().toISOString();
+        caps.flagSource = capSource;
+        caps.platforms = caps.platforms || {};
+        caps.platforms[platformKey] = { source: capSource, flags: supported };
+        fs.writeFileSync(capsFile, JSON.stringify(caps, null, 2) + "\n", "utf8");
+        log(platformKey, `capability set recorded (${supported.length}/${MODEL_ARGS_FLAGS.length} flags)`);
 
         if (runnable) {
             const version = captureRun(dir, ["--version"], platformKey);

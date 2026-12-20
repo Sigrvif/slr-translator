@@ -68,7 +68,10 @@ test("maps the recorded settings onto a manager config patch without touching an
         // and so do the server's effort default and thinking budget in their resting values.
         reasoning: "off", reasoningEffort: "default", reasoningBudget: -1,
         // Off is sent too: a runtime already configured with "auto" must be able to go back.
-        cacheRamAuto: false
+        cacheRamAuto: false,
+        // No "Local runtime build" configured: the patch carries null, and the runtime module
+        // reads its shipped pin.
+        runtimeTag: null
     });
     // The cache type and the expert override moved from the manager patch to the entry.
     assert.strictEqual("cacheTypeK" in cfg.managerConfigPatch, false);
@@ -1070,4 +1073,32 @@ test("the b13171 profile fields reach the tuned entry and spec-off drops adaptiv
     const def = build({ entries: [entry("a.gguf")], profiles: { "a.gguf": {} } });
     assert.strictEqual(def.tunedTarget.specDraftAdaptive, undefined);
     assert.strictEqual(def.tunedTarget.kvResident, undefined);
+});
+
+// --- Local runtime build (runtimeTag) -------------------------------------------------------
+// The "Local runtime build" option names the runtime/<tag> payload a start resolves. An
+// unset option reads as null on the patch (the runtime module then uses its shipped pin);
+// a configured value must LOOK like a payload tag, so a typo is refused here instead of
+// surfacing later as a missing-manifest error. Whether the tag is installed is enforced
+// where the payload is resolved (llmRuntime.js / dev/slr-runtime.js), which knows the
+// runtime folder.
+test("runtimeTag passes through onto the manager patch", () => {
+    const cfg = build({ opts: { runtimeTag: "  b13536-mix-deadbee  " } });
+    assert.strictEqual(cfg.managerConfigPatch.runtimeTag, "b13536-mix-deadbee");
+    const plain = build({ opts: { runtimeTag: "b13536" } });
+    assert.strictEqual(plain.managerConfigPatch.runtimeTag, "b13536");
+});
+
+test("runtimeTag defaults to null without the option or with a blank value", () => {
+    assert.strictEqual(build({}).managerConfigPatch.runtimeTag, null);
+    assert.strictEqual(build({ opts: { runtimeTag: "" } }).managerConfigPatch.runtimeTag, null);
+    assert.strictEqual(build({ opts: { runtimeTag: "   " } }).managerConfigPatch.runtimeTag, null);
+    assert.strictEqual(build({ opts: { runtimeTag: null } }).managerConfigPatch.runtimeTag, null);
+});
+
+test("a runtimeTag that is not a payload tag is refused", () => {
+    for (const bad of ["../../etc", "latest", "b", "v3.1.0", "b12x33", "b123 mix"]) {
+        assert.throws(() => build({ opts: { runtimeTag: bad } }),
+            (err) => /not a runtime tag/.test(err.message), "expected refusal for: " + bad);
+    }
 });

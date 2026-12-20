@@ -185,10 +185,15 @@ function listDevices(serverBinary, env) {
 }
 
 const manager = new RuntimeManager({
-    resolvePayload: function () {
+    resolvePayload: function (config) {
+        // The recorded "runtime build" choice when the settings carry one (the same key the
+        // editor persists), the shipped pin otherwise. Resolved per start, so a console run
+        // serves exactly the build the editor would.
+        const version = (config && typeof config.runtimeTag === "string" && config.runtimeTag.trim())
+            ? config.runtimeTag.trim() : RUNTIME_VERSION;
         return Payload.resolvePayload({
             rootDir: appRoot,
-            version: RUNTIME_VERSION,
+            version: version,
             platform: process.platform,
             arch: process.arch,
             fs: fs,
@@ -196,6 +201,17 @@ const manager = new RuntimeManager({
             // (Payload.readPacks); must match the editor's binding in llmRuntime.js.
             crypto: require("crypto"),
             dirName: runtimeDirName()
+        });
+    },
+    // The active payload's flag set (lib/Capabilities.js), the same wiring as the editor:
+    // ModelArgs drops the flags this build does not know instead of failing every start.
+    resolveCapabilities: function (payload) {
+        return lib("Capabilities.js").resolveCapabilities({
+            payload: payload,
+            platformKey: platformKey(),
+            fs: fs,
+            childProcess: require("child_process"),
+            hostPlatform: process.platform
         });
     },
     verifyPayload: function (payload) {

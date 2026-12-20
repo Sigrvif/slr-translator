@@ -2186,3 +2186,46 @@ test("the per-model panel carries spec-draft-adaptive and kv-resident and coerce
     assert.deepStrictEqual(engineModule.runtimeProfilePatch("kvResident", "0"), { kvResident: "" });
     assert.deepStrictEqual(engineModule.runtimeProfilePatch("kvResident", ""), { kvResident: "" });
 });
+
+// --- Local runtime build (runtimeTag) and capability notes (v3.097) -------------------------
+// The build picker mirrors the model picker's dynamic-select pattern (getFormOptions override,
+// enum refreshed from window.llmRuntime.installedRuntimes()), the start handler forwards the
+// stored value as opts.runtimeTag, and the general-card options whose llama.cpp flag the
+// active build may not know gain an inert-option note from the capability set at form build
+// time - the setting stays stored, only the argument is dropped on start.
+test("the Local runtime build picker is declared, dynamically listed and sent on start", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    const at = src.indexOf("id: 'runtimeTag',");
+    assert.ok(at !== -1, "runtimeTag must be a declared option");
+    const shape = src.slice(at, at + 2500);
+    assert.match(shape, /default:\s*''/);
+    assert.match(shape, /formType:\s*'select'/);
+    // The dynamic list: getFormOptions is overridden to read the installed runtimes, and a
+    // stored tag whose payload is gone falls back to the shipped pin.
+    assert.match(src, /optionRuntimeTag\.getFormOptions = function/);
+    assert.match(src, /installedRuntimes\(\)/);
+    assert.match(src, /getValue\(\) && ids\.indexOf\(selfWrapper\.optionRuntimeTag\.getValue\(\)\) === -1/);
+    // The start handler reads the option and sends it as opts.runtimeTag.
+    assert.match(src, /readOption\(wrapper, 'optionRuntimeTag', ''\)/);
+    assert.match(src, /runtimeTag: readOption\(wrapper, 'optionRuntimeTag', ''\)/);
+});
+
+test("the runtime build picker is sectioned into the runtime card", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLRTranslationEngineWrapper.js"), "utf8");
+    assert.ok(src.indexOf("id === 'runtimeTag'") !== -1, "runtimeTag must be sectioned into the runtime card");
+});
+
+test("the capability note mechanism is wired for card options and panel fields", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    // The card options whose flag the active build may lack get a getDescription override
+    // driven by window.llmRuntime.runtimeCapabilities().
+    for (const flag of ["--fit-ubatch", "--cpu-host-buffer", "--lazy-mode", "--moe-cache-cpu-share",
+        "--cpu-mask", "--cpu-strict", "--prio", "--poll"]) {
+        assert.ok(src.indexOf("'" + flag + "'") !== -1, "capability note flag missing: " + flag);
+    }
+    assert.match(src, /runtimeCapabilities\(\)/);
+    assert.match(src, /Not supported by the active runtime build/);
+    // The per-model panel fields use the same helper for their two fork flags.
+    assert.match(src, /runtimeCapabilityNote\('--kv-resident'\)/);
+    assert.match(src, /runtimeCapabilityNote\('--spec-draft-adaptive'\)/);
+});
