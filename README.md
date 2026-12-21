@@ -34,6 +34,13 @@ version and that `www/` is in sync. It excludes `.git` and `vendor-source/`
 (collaborator source archives — repo-side provenance, not runtime assets).
 The procedure is in `dev/docs/releases.md`.
 
+## AI assistance
+
+This project is developed with the help of AI tools, including for code,
+documentation, and tests. The maintainer remains responsible for the project's
+contents and decisions. Where the application itself uses AI models, those
+features and their limitations are documented in this repository.
+
 ## Licenses
 
 Copyright (C) 2026 Shisaye.
