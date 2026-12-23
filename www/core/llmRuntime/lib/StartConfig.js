@@ -805,6 +805,46 @@ function buildStartConfig(opts) {
     }
     patch.runtimeTag = runtimeTag || null;
 
+    // b13559 server options (disk prompt cache, MoE-cache fit, slot preemption, service
+    // socket). Every field is normalized here and ALWAYS lands on the patch - a null means
+    // "the build's own default, no flag", so a blanked option actively resets a previously
+    // started value, exactly like the other server-level knobs. Junk is folded to null rather
+    // than refused: these are best-effort tuning knobs, not identity settings.
+    // The disk prompt cache sits behind a master switch: unticked, NOTHING is written, even
+    // when the path field still holds a value. Ticked, an empty path resolves to the app's
+    // own folder (data/llama/prompt-cache, next to the models directory) and an empty max
+    // size to 5120 MiB - measured from a full 236k-token session on the models this card is
+    // used with (Qwen4-35B-A3B ~2.4 GiB, Spark-X2.6-4B ~4.6 GiB); the build's own defaults
+    // (no directory, unlimited size) would otherwise need the user to invent both. The
+    // directory itself is created before the start (llmRuntime.js), like the slot path.
+    const diskCacheOn = settings.cacheDiskEnabled === true || settings.cacheDiskEnabled === "true";
+    let cacheDisk = typeof settings.cacheDisk === "string" ? settings.cacheDisk.trim() : "";
+    if (diskCacheOn) {
+        if (cacheDisk === "") {
+            const dataDir = nodePath.dirname(input.modelsDir || "");
+            cacheDisk = dataDir ? nodePath.join(dataDir, "prompt-cache") : "";
+        }
+        patch.cacheDisk = cacheDisk !== "" ? cacheDisk : null;
+        const sizeRaw = parseInt(settings.cacheDiskMaxSize, 10);
+        patch.cacheDiskMaxSizeMiB = isFinite(sizeRaw) ? sizeRaw : 5120;
+        const minRaw = parseInt(settings.cacheDiskMinTokens, 10);
+        patch.cacheDiskMinTokens = isFinite(minRaw) && minRaw >= 0 ? minRaw : null;
+    } else {
+        patch.cacheDisk = null;
+        patch.cacheDiskMaxSizeMiB = null;
+        patch.cacheDiskMinTokens = null;
+    }
+    patch.moeCacheFit = settings.moeCacheFit === true || settings.moeCacheFit === "true";
+    patch.preemptPolicy = settings.preemptPolicy === "fcfs" ? "fcfs" : null;
+    const preemptRam = parseInt(settings.preemptRam, 10);
+    patch.preemptRamMiB = isFinite(preemptRam) && (preemptRam > 0 || preemptRam === -1) ? preemptRam : null;
+    const tri = (raw) => (raw === "on" || raw === "off") ? raw : null;
+    patch.preemptRecompute = tri(settings.preemptRecompute);
+    patch.kvUnifiedPreempt = tri(settings.kvUnifiedPreempt);
+    patch.chatInputSpecial = tri(settings.chatInputSpecial);
+    const serviceSock = typeof settings.serviceSock === "string" ? settings.serviceSock.trim() : "";
+    patch.serviceSock = serviceSock !== "" ? serviceSock : null;
+
     return {
         managerConfigPatch: patch,
         tunedModels: tunedModels,

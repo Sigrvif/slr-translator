@@ -64,7 +64,17 @@ const KNOWN_FLAGS = [
     // threads / CPU affinity (fork scheduling knobs included)
     "--threads", "--threads-batch",
     "--cpu-mask", "--cpu-range", "--cpu-mask-batch", "--cpu-range-batch",
-    "--cpu-strict", "--prio", "--poll"
+    "--cpu-strict", "--prio", "--poll",
+    // b13559 additions (disk prompt cache, MoE-cache fit, slot preemption, service socket).
+    // Engine options exist for them; on an older payload the capability filter drops their
+    // arguments and the stored settings survive the switch.
+    "--cache-disk", "--cache-disk-max-size", "--cache-disk-min-tokens",
+    "--moe-cache-fit",
+    "--preempt-policy", "--preempt-ram",
+    "--preempt-recompute", "--no-preempt-recompute",
+    "--kv-unified-preempt", "--no-kv-unified-preempt",
+    "--chat-input-special", "--no-chat-input-special",
+    "--service-sock"
 ];
 
 // Which llama.cpp line a runtime tag belongs to. The Unsloth mix releases are named
@@ -126,10 +136,13 @@ function fromHelp({ dir, serverBinary, platformKey, childProcess }) {
     };
 }
 
-// Source 3: the option names live as strings in the build's common library, so a payload this
+// Source 3: the option names live as strings in the build's libraries, so a payload this
 // host cannot run (a Windows dir read from Linux, say) can still be scanned. Mirrors the
 // updater's commonLibraryFile: prefer the most-versioned libllama-common.so name, the plain
-// llama-common.dll on Windows. Each dashless flag name is matched NUL-framed ("\0name\0"),
+// llama-common.dll on Windows. Since the server was restructured (measured on b13559) the
+// names can instead live in the server implementation library (llama-server-impl), so both
+// are scanned and a flag counts when either holds it. Each dashless flag name is matched
+// NUL-framed ("\0name\0"),
 // the way a C string sits in the binary: a plain substring would let short names ("-m", "-c",
 // "-ngl") match inside unrelated words and wrongly report a flag the build lacks as present -
 // and a wrongly present flag is the one direction that breaks starts.
@@ -141,6 +154,24 @@ function commonLibraryFile(dir, platformKey, fs) {
     let names;
     try {
         names = fs.readdirSync(dir).filter(function (n) { return /^libllama-common\.so(\.\d+)*$/.test(n); });
+    } catch (err) {
+        return null;
+    }
+    names.sort(function (a, b) { return b.length - a.length; });
+    return names.length ? nodePath.join(dir, names[0]) : null;
+}
+
+// The server implementation library (llama-server-impl.dll / libllama-server-impl.so), whose
+// strings carry the option names since the b13559-era server restructure; the most-versioned
+// name on Linux. Null when the payload predates the split.
+function serverImplLibrary(dir, platformKey, fs) {
+    if (platformKey === "win-x64") {
+        const dll = nodePath.join(dir, "llama-server-impl.dll");
+        try { return fs.existsSync(dll) ? dll : null; } catch (err) { return null; }
+    }
+    let names;
+    try {
+        names = fs.readdirSync(dir).filter(function (n) { return /^libllama-server-impl\.so(\.\d+)*$/.test(n); });
     } catch (err) {
         return null;
     }
@@ -167,22 +198,25 @@ function stemInBinary(lib, stem) {
 }
 
 function fromLibrary({ dir, platformKey, fs }) {
-    const libFile = commonLibraryFile(dir, platformKey, fs);
-    if (!libFile) return null;
-    let lib;
+    const libFiles = [commonLibraryFile(dir, platformKey, fs), serverImplLibrary(dir, platformKey, fs)]
+        .filter(function (f) { return f; });
+    if (!libFiles.length) return null;
+    let libs;
     try {
-        lib = fs.readFileSync(libFile);
+        libs = libFiles.map(function (f) { return fs.readFileSync(f); });
     } catch (err) {
         return null;
     }
     return {
-        source: "common library scan",
+        source: "library scan",
         flags: KNOWN_FLAGS.filter(function (f) {
             const stem = f.replace(/^-+/, "");
             // The flag name sits in the binary as a C string in ONE of two spellings: the
             // help-text form ("fit-ubatch", dashes) or the C-identifier form ("fit_ubatch",
             // underscores). Boundary-checked either way (see stemInBinary).
-            return stemInBinary(lib, stem) || stemInBinary(lib, stem.replace(/-/g, "_"));
+            return libs.some(function (lib) {
+                return stemInBinary(lib, stem) || stemInBinary(lib, stem.replace(/-/g, "_"));
+            });
         })
     };
 }
@@ -234,6 +268,7 @@ module.exports = {
     fromHelp,
     fromLibrary,
     commonLibraryFile,
+    serverImplLibrary,
     resolveCapabilities,
     unsupportedFlags
 };

@@ -463,3 +463,63 @@ test("spec-draft-adaptive and kv-resident are per-model flags only in their usab
         assert.strictEqual(a.indexOf("--kv-resident"), -1, "kvResident=" + String(value));
     }
 });
+
+// --- b13559 server options ------------------------------------------------------------------
+// Emitted only for a real value (blank/unset = build default = no flag), and dropped
+// wholesale by the capability filter on a payload that predates them.
+function b13559Globals() {
+    return {
+        host: "127.0.0.1", port: 1234,
+        cacheDisk: "/tmp/pc", cacheDiskMaxSizeMiB: -1, cacheDiskMinTokens: 512,
+        moeCacheFit: true, preemptPolicy: "fcfs", preemptRamMiB: 4096,
+        preemptRecompute: "on", kvUnifiedPreempt: "off",
+        chatInputSpecial: "off", serviceSock: "/tmp/llama.sock"
+    };
+}
+
+test("emits the b13559 server options for real values only", () => {
+    const args = ModelArgs.buildModelArgs({}, b13559Globals());
+    for (const a of ["--cache-disk", "/tmp/pc", "--cache-disk-max-size", "-1",
+        "--cache-disk-min-tokens", "512", "--moe-cache-fit", "--preempt-policy", "fcfs",
+        "--preempt-ram", "4096", "--preempt-recompute", "--no-kv-unified-preempt",
+        "--no-chat-input-special", "--service-sock", "/tmp/llama.sock"]) {
+        assert.ok(args.indexOf(a) !== -1, "expected " + a + " in the argv");
+    }
+});
+
+test("resting b13559 values emit nothing (the build defaults stand)", () => {
+    const args = ModelArgs.buildModelArgs({}, {
+        cacheDisk: "", cacheDiskMaxSizeMiB: null, cacheDiskMinTokens: null,
+        moeCacheFit: false, preemptPolicy: null, preemptRamMiB: null,
+        preemptRecompute: null, kvUnifiedPreempt: null,
+        chatInputSpecial: null, serviceSock: ""
+    });
+    for (const f of ["--cache-disk", "--cache-disk-max-size", "--cache-disk-min-tokens",
+        "--moe-cache-fit", "--preempt-policy", "--preempt-ram", "--preempt-recompute",
+        "--no-preempt-recompute", "--kv-unified-preempt", "--no-kv-unified-preempt",
+        "--chat-input-special", "--no-chat-input-special", "--service-sock"]) {
+        assert.ok(args.indexOf(f) === -1, "resting value must not emit " + f);
+    }
+});
+
+test("the b13559 on/off pairs follow the stored choice and are capability-gated on the positive flag", () => {
+    const g = b13559Globals();
+    // "on" flips each pair to its positive member.
+    const onArgs = ModelArgs.buildModelArgs({}, Object.assign({}, g, {
+        preemptRecompute: "on", kvUnifiedPreempt: "on", chatInputSpecial: "on" }));
+    assert.ok(onArgs.indexOf("--preempt-recompute") !== -1);
+    assert.ok(onArgs.indexOf("--kv-unified-preempt") !== -1);
+    assert.ok(onArgs.indexOf("--chat-input-special") !== -1);
+    // A build without the family gets neither member, for every pair.
+    const caps = { flags: ["-m", "--host", "--port", "--cache-disk", "--cache-disk-max-size",
+        "--cache-disk-min-tokens", "--moe-cache-fit", "--preempt-policy", "--preempt-ram",
+        "--service-sock"] }; // note: no preempt-recompute / kv-unified-preempt / chat-input-special
+    const filtered = ModelArgs.buildModelArgs({}, g, caps);
+    for (const f of ["--preempt-recompute", "--no-preempt-recompute", "--kv-unified-preempt",
+        "--no-kv-unified-preempt", "--chat-input-special", "--no-chat-input-special"]) {
+        assert.ok(filtered.indexOf(f) === -1, "unsupported pair member survived: " + f);
+    }
+    // The supported b13559 flags still pass the same filter.
+    assert.ok(filtered.indexOf("--cache-disk") !== -1);
+    assert.ok(filtered.indexOf("--moe-cache-fit") !== -1);
+});

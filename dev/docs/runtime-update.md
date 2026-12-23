@@ -35,8 +35,10 @@ release ships it can run the update themselves from an unpacked app copy.
    - for both payloads, which flags of the app's argument surface the build knows. The flag
      list is `KNOWN_FLAGS` in `www/core/llmRuntime/lib/Capabilities.js` (every flag `ModelArgs`
      can emit; the updater imports it, so the two cannot drift). The payload that runs on the
-     host is asked through its `--help`; the other one is read as strings in the library that
-     holds its option names (`llama-common.dll`, `libllama-common.so`), each name
+     host is asked through its `--help`; the other one is read as strings in the libraries that
+     hold its option names (`llama-common.dll`/`libllama-common.so`, and — since the b13559-era
+     server restructure moved the names there — `llama-server-impl.dll`/`libllama-server-impl.so`;
+     both are scanned and a flag counts when either holds it), each name
      boundary-checked so short flags (`-m`, `-c`) cannot match inside unrelated words. The
      measured set is written into the payload as `runtime/<tag>/capabilities.json`; the app
      reads that file first when it resolves what the active build supports (see
@@ -345,8 +347,7 @@ SLR Translator runs its local runtime on either llama.cpp line:
 
 `www/core/llmRuntime/lib/Capabilities.js` resolves the active build's flag set from, in order:
 `capabilities.json` (written by the updater, trusted only for a matching tag), a
-`llama-server --help` probe (host platform), or a boundary-checked string scan of the build's
-common library. `ModelArgs.buildModelArgs` filters the child's argv through that set: a flag
+`llama-server --help` probe (host platform), or a boundary-checked string scan of the build's libraries (common and, since b13559, server-impl). `ModelArgs.buildModelArgs` filters the child's argv through that set: a flag
 the build lacks is DROPPED from the arguments, while the stored value stays. Switching lines
 therefore never loses settings, and switching back restores them with no re-entry.
 

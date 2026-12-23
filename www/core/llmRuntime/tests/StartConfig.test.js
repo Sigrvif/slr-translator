@@ -71,7 +71,19 @@ test("maps the recorded settings onto a manager config patch without touching an
         cacheRamAuto: false,
         // No "Local runtime build" configured: the patch carries null, and the runtime module
         // reads its shipped pin.
-        runtimeTag: null
+        runtimeTag: null,
+        // The b13559 server options in their resting values: every field is always on the
+        // patch, null/false = the build's own default, no flag sent.
+        cacheDisk: null,
+        cacheDiskMaxSizeMiB: null,
+        cacheDiskMinTokens: null,
+        moeCacheFit: false,
+        preemptPolicy: null,
+        preemptRamMiB: null,
+        preemptRecompute: null,
+        kvUnifiedPreempt: null,
+        chatInputSpecial: null,
+        serviceSock: null
     });
     // The cache type and the expert override moved from the manager patch to the entry.
     assert.strictEqual("cacheTypeK" in cfg.managerConfigPatch, false);
@@ -1101,4 +1113,86 @@ test("a runtimeTag that is not a payload tag is refused", () => {
         assert.throws(() => build({ opts: { runtimeTag: bad } }),
             (err) => /not a runtime tag/.test(err.message), "expected refusal for: " + bad);
     }
+});
+
+// --- b13559 server options (disk prompt cache, MoE-cache fit, preemption, service socket) ---
+// Every field is always on the patch; null/false reads as the build's own default (no flag
+// sent), so a blanked option actively resets a previously started value. Junk folds to null
+// rather than being refused - these are best-effort tuning knobs.
+test("the b13559 server options normalize onto the patch", () => {
+    const cfg = build({ opts: {
+        cacheDiskEnabled: true, cacheDisk: "  /tmp/promptcache  ", cacheDiskMaxSize: "-1",
+        cacheDiskMinTokens: "512",
+        moeCacheFit: true, preemptPolicy: "fcfs", preemptRam: "4096",
+        preemptRecompute: "on", kvUnifiedPreempt: "off", chatInputSpecial: "off",
+        serviceSock: " /tmp/llama.sock "
+    } });
+    const p = cfg.managerConfigPatch;
+    assert.strictEqual(p.cacheDisk, "/tmp/promptcache");
+    assert.strictEqual(p.cacheDiskMaxSizeMiB, -1);
+    assert.strictEqual(p.cacheDiskMinTokens, 512);
+    assert.strictEqual(p.moeCacheFit, true);
+    assert.strictEqual(p.preemptPolicy, "fcfs");
+    assert.strictEqual(p.preemptRamMiB, 4096);
+    assert.strictEqual(p.preemptRecompute, "on");
+    assert.strictEqual(p.kvUnifiedPreempt, "off");
+    assert.strictEqual(p.chatInputSpecial, "off");
+    assert.strictEqual(p.serviceSock, "/tmp/llama.sock");
+});
+
+test("blank, mistyped and out-of-range b13559 values fold to the build default", () => {
+    const cfg = build({ opts: {
+        cacheDiskEnabled: true, cacheDisk: "   ", cacheDiskMaxSize: "abc", cacheDiskMinTokens: "-4",
+        moeCacheFit: "no", preemptPolicy: "lifo", preemptRam: "0",
+        preemptRecompute: "auto", kvUnifiedPreempt: 1, chatInputSpecial: null,
+        serviceSock: ""
+    } });
+    const p = cfg.managerConfigPatch;
+    // Ticked, but blank/junk fields: the path resolves to the app folder and the size to the
+    // 5120 MiB default; the min-tokens junk folds to the build default.
+    assert.strictEqual(p.cacheDisk, "/prompt-cache"); // dirname(modelsDir=/models) is /
+    assert.strictEqual(p.cacheDiskMaxSizeMiB, 5120);
+    assert.strictEqual(p.cacheDiskMinTokens, null);
+    // Unticked, nothing is written even with a path set.
+    const off = build({ opts: { cacheDiskEnabled: false, cacheDisk: "/tmp/pc", cacheDiskMaxSize: "512" } });
+    assert.strictEqual(off.managerConfigPatch.cacheDisk, null);
+    assert.strictEqual(off.managerConfigPatch.cacheDiskMaxSizeMiB, null);
+    assert.strictEqual(off.managerConfigPatch.cacheDiskMinTokens, null);
+    assert.strictEqual(p.moeCacheFit, false);
+    assert.strictEqual(p.preemptPolicy, null);
+    assert.strictEqual(p.preemptRamMiB, null);
+    assert.strictEqual(p.preemptRecompute, null);
+    assert.strictEqual(p.kvUnifiedPreempt, null);
+    assert.strictEqual(p.chatInputSpecial, null);
+    assert.strictEqual(p.serviceSock, null);
+});
+
+test("preempt-ram accepts a positive MiB cap and the -1 unlimited form", () => {
+    assert.strictEqual(build({ opts: { preemptRam: "-1" } }).managerConfigPatch.preemptRamMiB, -1);
+    assert.strictEqual(build({ opts: { preemptRam: 8192 } }).managerConfigPatch.preemptRamMiB, 8192);
+    assert.strictEqual(build({ opts: { preemptRam: "-2" } }).managerConfigPatch.preemptRamMiB, null);
+});
+
+// --- disk prompt cache master switch --------------------------------------------------------
+// "Enable disk prompt cache" is the one-checkbox opt-in: unticked, nothing is written;
+// ticked with an empty path, the app resolves data/llama/prompt-cache (built from the models
+// directory) and an empty max size to the 5120 MiB SLR default (measured: a full 236k-token
+// session is ~2.4 GiB of state on Qwen4-35B-A3B and ~4.6 GiB on Spark-X2.6-4B).
+test("the disk cache master switch resolves the default folder and size", () => {
+    const cfg = build({ opts: { cacheDiskEnabled: true } });
+    const p = cfg.managerConfigPatch;
+    assert.strictEqual(p.cacheDisk, "/prompt-cache"); // dirname(modelsDir=/models) is /
+    assert.strictEqual(p.cacheDiskMaxSizeMiB, 5120);
+    assert.strictEqual(p.cacheDiskMinTokens, null);
+});
+
+test("an explicit path and size win over the disk cache defaults", () => {
+    const cfg = build({ opts: {
+        cacheDiskEnabled: "true", cacheDisk: "/mnt/fastdrive/pc", cacheDiskMaxSize: "8192",
+        cacheDiskMinTokens: "256"
+    } });
+    const p = cfg.managerConfigPatch;
+    assert.strictEqual(p.cacheDisk, "/mnt/fastdrive/pc");
+    assert.strictEqual(p.cacheDiskMaxSizeMiB, 8192);
+    assert.strictEqual(p.cacheDiskMinTokens, 256);
 });

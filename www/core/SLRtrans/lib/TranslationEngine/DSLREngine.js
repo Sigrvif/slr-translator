@@ -1859,6 +1859,134 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             formOptions: { titleMap: { off: 'Off (recommended)', auto: 'Auto (the model decides)', on: 'On' } }
         });
 
+        // Master switch for the disk prompt cache (see the b13559 options below). Off by
+        // default: unticked, nothing is written anywhere, whatever the path field says. Ticked
+        // with an empty path, the app resolves the folder itself to
+        // data/llama/prompt-cache and creates it, so enabling is one checkbox; a path in the
+        // field overrides that default folder. The size default (5120 MiB) is applied the same
+        // way in StartConfig, sized from the measured KV footprint of a full 236k-token
+        // session on the models this card is used with (Qwen4-35B-A3B ~2.4 GiB,
+        // Spark-X2.6-4B ~4.6 GiB).
+        this.optionRuntimeCacheDiskEnable = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCacheDiskEnable',
+            default: false,
+            description: "Turns on the persistent disk prompt cache: prompts that are dropped from the RAM prompt cache are saved as computed state into the directory below (or into data/llama/prompt-cache when that field is left empty) and are LOADED BACK instead of being re-prefilled when the same beginning of a conversation is served again - even after the app or the PC was restarted. This is what makes resuming a long session (a DSLRH harness conversation, a long game translation) fast after a restart, where the RAM prompt cache alone would re-process the whole context.\n\nOff by default: while this is unticked nothing is ever written to disk, whatever the other fields say. The cache directory grows with the served context (a full 236k-token session is roughly 2.4 GiB of state on Qwen4-35B-A3B and 4.6 GiB on Spark-X2.6-4B), which is why the maximum size below defaults to 5120 MiB when the cache is enabled, and why the folder should live on a fast drive and be wiped once after a runtime build update (the on-disk format is experimental upstream and may change between builds). Requires the RAM prompt cache to be active.",
+            name: 'Enable disk prompt cache',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'checkbox'
+        });
+
+        // b13559 server options. Every one exists only from that build onwards; the runtime
+        // drops the argument on an older payload (the description then gains the
+        // "Not supported by the active runtime build" note, same as the other cards above),
+        // and a blank/unticked value always reads as "the build's own default, no argument".
+        this.optionRuntimeCacheDisk = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCacheDisk',
+            default: '',
+            description: "Directory for the disk prompt cache (llama.cpp --cache-disk). Only used while \"Enable disk prompt cache\" is ticked; leave it EMPTY to let the app use its own folder, data/llama/prompt-cache (created automatically) - set a path only if you want the cache on another drive or in a place you manage yourself. Prompts dropped from the RAM prompt cache are saved there as computed state and loaded back instead of re-prefilled when the same conversation beginning is served again, even after a restart.\n\nIt only works while the RAM prompt cache is active (\"Prompt cache RAM\" above not 0 / not disabled) - without it the build refuses to start. SLR Translator creates the directory if it does not exist (the build refuses a missing one); keep it on a fast drive.",
+            name: 'Local runtime disk prompt cache directory',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeCacheDiskMaxSize = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCacheDiskMaxSize',
+            type: 'number',
+            default: '',
+            description: "Maximum size, in MiB, of the disk prompt cache directory (llama.cpp --cache-disk-max-size); the oldest files are removed first when it grows beyond this. While the disk cache is enabled, an EMPTY field means 5120 MiB - sized from the measured state of a full 236k-token session on the models this card is used with (Qwen4-35B-A3B ~2.4 GiB, Spark-X2.6-4B ~4.6 GiB). Enter -1 for no limit (the build's own default). Does nothing while \"Enable disk prompt cache\" is unticked.",
+            name: 'Local runtime disk prompt cache maximum (MiB)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeCacheDiskMinTokens = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCacheDiskMinTokens',
+            type: 'number',
+            default: '',
+            description: "Minimum number of tokens for a prompt to be WRITTEN to the disk prompt cache, and for a saved prompt to be worth LOADING back (llama.cpp --cache-disk-min-tokens): fewer tokens are faster to simply process again than to read from disk. The build's default is 1024. Leave empty to use it. Does nothing while no disk prompt cache directory is set.",
+            name: 'Local runtime disk prompt cache minimum tokens',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeMoeCacheFit = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeMoeCacheFit',
+            default: false,
+            description: "Lets the build pick the MoE cache arguments you have NOT set from the free memory and the CPUs: the number of experts kept in the CPU, the MoE GPU cache size, the load mode, the thread counts and the physical batch size (llama.cpp --moe-cache-fit). Unticked (the default), only the values you set explicitly are used. Only Mixture-of-Experts models are affected. The flag is new in the b13559 runtime build; on older builds it is ignored (see the note that then appears here).",
+            name: 'Local runtime fit MoE cache arguments automatically',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'checkbox'
+        });
+
+        this.optionRuntimePreemptPolicy = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimePreemptPolicy',
+            default: '',
+            description: "Which slot is parked when the unified KV cache fills up (llama.cpp --preempt-policy). 'fcfs' (\"first come, first served\", the build's only policy and default) parks the most recently arrived request and resumes the parked ones in arrival order. Leave empty to use the build default. Relevant only while several requests share one model at once (\"Parallel slots\" above the shipped 1), and only when slot preemption is active (see \"Preemption host RAM\" below).",
+            name: 'Local runtime preemption policy',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'fcfs'] },
+            formOptions: { titleMap: { '': 'Default (fcfs)', 'fcfs': 'fcfs - park the newest request' } }
+        });
+
+        this.optionRuntimePreemptRam = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimePreemptRam',
+            type: 'number',
+            default: '',
+            description: "With a unified KV cache, park a generating request in host RAM instead of failing when the cache runs full (llama.cpp --preempt-ram). The value is the maximum host RAM for parked sequences, in MiB; -1 removes the cap. The build's default is 0 = disabled: without this, a full cache parks nothing and new requests are refused until the running one finishes. Leave empty to use the default.\n\nNote: any value other than 0 switches the separate --kv-unified-preempt switch off - set that option to its default when you use this one. This is a server-level setting, applied to every model the runtime serves.",
+            name: 'Local runtime preemption host RAM (MiB)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimePreemptRecompute = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimePreemptRecompute',
+            default: '',
+            description: "What happens to a parked request that preemption host RAM cannot hold (llama.cpp --preempt-recompute): ON drops its KV cells and re-prefills its tokens when it resumes (keeps going, costs a re-prefill), OFF fails the request instead. The build's own default (leave the field as-is) is ON where supported. This is a server-level setting, applied to every model the runtime serves; it only matters while slot preemption is active.",
+            name: 'Local runtime preemption recompute',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'on', 'off'] },
+            formOptions: { titleMap: { '': 'Default (recompute)', 'on': 'On - re-prefill parked requests', 'off': 'Off - fail requests that cannot be parked' } }
+        });
+
+        this.optionRuntimeKvUnifiedPreempt = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeKvUnifiedPreempt',
+            default: '',
+            description: "Slot preemption for the unified KV cache itself (llama.cpp --kv-unified-preempt). ON parks requests as described under \"Preemption host RAM\"; OFF disables that mechanism entirely. The build's own default (leave the field as-is) is enabled. Note: setting \"Preemption host RAM\" to anything other than 0 turns this switch off in the build - leave this option on its default while you use that one. This is a server-level setting, applied to every model the runtime serves.",
+            name: 'Local runtime KV preemption',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'on', 'off'] },
+            formOptions: { titleMap: { '': 'Default (enabled)', 'on': 'On', 'off': 'Off' } }
+        });
+
+        this.optionRuntimeChatInputSpecial = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeChatInputSpecial',
+            default: '',
+            description: "Whether the server parses SPECIAL TOKENS out of the user-side chat messages (llama.cpp --chat-input-special, experimental). ON lets text like <|im_start|> inside a translation trigger the model's control tokens; OFF treats such text as plain words. The build's own default (leave the field as-is) is OFF.\n\nCAUTION: ON is a prompt-injection surface for a translator - game text is untrusted input, and a crafted line could steer the model with control tokens. Keep it on its default. This is a server-level setting, applied to every model the runtime serves.",
+            name: 'Local runtime parse special tokens in chat input',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'on', 'off'] },
+            formOptions: { titleMap: { '': 'Default (off)', 'on': 'On - parse special tokens (see caution)', 'off': 'Off - treat input as plain text' } }
+        });
+
+        this.optionRuntimeServiceSock = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeServiceSock',
+            default: '',
+            description: "Path of a UNIX domain socket for the server's service API (llama.cpp --service-sock, used by the external 'llama service' tooling). Leave empty (the default) to disable it - SLR Translator itself never uses this API; it exists so an administrator can drive a running server externally.\n\nNote: UNIX domain sockets are a Linux concept; on Windows the build may not accept a path here, and the option then has no effect. This is a server-level setting, applied to every model the runtime serves.",
+            name: 'Local runtime service socket path',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
         this.optionRuntimeReasoningEffort = new TranslationEngineOption_1.TranslationEngineOption({
             wrapper: this,
             id: 'runtimeReasoningEffort',
@@ -1955,7 +2083,17 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             runtimeCpuRangeBatch: '--cpu-range-batch',
             runtimeCpuStrict: '--cpu-strict',
             runtimeCpuPrio: '--prio',
-            runtimeCpuPoll: '--poll'
+            runtimeCpuPoll: '--poll',
+            runtimeCacheDisk: '--cache-disk',
+            runtimeCacheDiskMaxSize: '--cache-disk-max-size',
+            runtimeCacheDiskMinTokens: '--cache-disk-min-tokens',
+            runtimeMoeCacheFit: '--moe-cache-fit',
+            runtimePreemptPolicy: '--preempt-policy',
+            runtimePreemptRam: '--preempt-ram',
+            runtimePreemptRecompute: '--preempt-recompute',
+            runtimeKvUnifiedPreempt: '--kv-unified-preempt',
+            runtimeChatInputSpecial: '--chat-input-special',
+            runtimeServiceSock: '--service-sock'
         };
         try {
             for (var flagOptionId in RUNTIME_FLAG_OPTIONS) {
@@ -2155,6 +2293,20 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 var cpuStrict = readOption(wrapper, 'optionRuntimeCpuStrict', false) === true;
                                 var cpuPrio = readOption(wrapper, 'optionRuntimeCpuPrio', '');
                                 var cpuPoll = readOption(wrapper, 'optionRuntimeCpuPoll', '');
+                                // The b13559 server options. Passed raw: StartConfig normalizes
+                                // each (blank/unselected = build default = no argument) and
+                                // the capability filter drops them on an older payload.
+                                var cacheDiskEnabled = readOption(wrapper, 'optionRuntimeCacheDiskEnable', false) === true;
+                                var cacheDisk = readOption(wrapper, 'optionRuntimeCacheDisk', '');
+                                var cacheDiskMaxSize = readOption(wrapper, 'optionRuntimeCacheDiskMaxSize', '');
+                                var cacheDiskMinTokens = readOption(wrapper, 'optionRuntimeCacheDiskMinTokens', '');
+                                var moeCacheFit = readOption(wrapper, 'optionRuntimeMoeCacheFit', false) === true;
+                                var preemptPolicy = readOption(wrapper, 'optionRuntimePreemptPolicy', '');
+                                var preemptRam = readOption(wrapper, 'optionRuntimePreemptRam', '');
+                                var preemptRecompute = readOption(wrapper, 'optionRuntimePreemptRecompute', '');
+                                var kvUnifiedPreempt = readOption(wrapper, 'optionRuntimeKvUnifiedPreempt', '');
+                                var chatInputSpecial = readOption(wrapper, 'optionRuntimeChatInputSpecial', '');
+                                var serviceSock = readOption(wrapper, 'optionRuntimeServiceSock', '');
                                 // Server-level KV cache limits, applied to every child. Passed raw:
                                 // StartConfig parses and range-checks them, and a cleared field
                                 // falls back to the runtime's shipped default.
@@ -2270,6 +2422,17 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     cpuStrict: cpuStrict,
                                     cpuPrio: cpuPrio,
                                     cpuPoll: cpuPoll,
+                                    cacheDiskEnabled: cacheDiskEnabled,
+                                    cacheDisk: cacheDisk,
+                                    cacheDiskMaxSize: cacheDiskMaxSize,
+                                    cacheDiskMinTokens: cacheDiskMinTokens,
+                                    moeCacheFit: moeCacheFit,
+                                    preemptPolicy: preemptPolicy,
+                                    preemptRam: preemptRam,
+                                    preemptRecompute: preemptRecompute,
+                                    kvUnifiedPreempt: kvUnifiedPreempt,
+                                    chatInputSpecial: chatInputSpecial,
+                                    serviceSock: serviceSock,
                                     // The runtime build to resolve ("Local runtime build"); empty
                                     // reads the shipped pin on the runtime side.
                                     runtimeTag: readOption(wrapper, 'optionRuntimeTag', ''),

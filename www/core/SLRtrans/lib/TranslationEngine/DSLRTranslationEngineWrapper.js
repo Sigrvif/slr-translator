@@ -2127,7 +2127,10 @@ default: [
                 id === 'runtimeCpuHostBuffer' || id === 'runtimeCpuMask' || id === 'runtimeCpuRange' ||
                 id === 'runtimeCpuMaskBatch' || id === 'runtimeCpuRangeBatch' ||
                 id === 'runtimeCpuStrict' || id === 'runtimeCpuPrio' || id === 'runtimeCpuPoll' ||
-                id === 'runtimeTag' ||
+                id === 'runtimeTag' || id === 'runtimeCacheDisk' || id === 'runtimeCacheDiskMaxSize' ||
+                id === 'runtimeCacheDiskMinTokens' || id === 'runtimeMoeCacheFit' || id === 'runtimePreemptPolicy' ||
+                id === 'runtimePreemptRam' || id === 'runtimePreemptRecompute' || id === 'runtimeKvUnifiedPreempt' ||
+                id === 'runtimeChatInputSpecial' || id === 'runtimeServiceSock' ||
                 id === 'runtimeAutoStart') return { parent: 'localruntime', child: 'general' };
             // The Ask DSLR chat settings card: chat-specific, not translation
             // options, so it keeps its own section right after the runtime card.

@@ -86,6 +86,19 @@ const DEFAULT_CONFIG = {
     cpuStrict: false,
     cpuPrio: null,
     cpuPoll: null,
+    // b13559 server options (disk prompt cache, MoE-cache fit, slot preemption, service
+    // socket). null/"" keeps the build's own default - no flag sent; the tri-state fields
+    // carry "on"/"off" for their flag pair and null for the default.
+    cacheDisk: null,
+    cacheDiskMaxSizeMiB: null,
+    cacheDiskMinTokens: null,
+    moeCacheFit: false,
+    preemptPolicy: null,
+    preemptRamMiB: null,
+    preemptRecompute: null,
+    kvUnifiedPreempt: null,
+    chatInputSpecial: null,
+    serviceSock: null,
     slotSavePath: null,
     // Server-level arguments each model's own child receives. flash-attn is on in the shipped
     // settings; prompt caching and idle-slot caching are always requested; cacheReuseChunk is
@@ -595,7 +608,18 @@ class RuntimeManager {
             cpuRangeBatch: typeof c.cpuRangeBatch === "string" && c.cpuRangeBatch !== "" ? c.cpuRangeBatch : null,
             cpuStrict: c.cpuStrict === true,
             cpuPrio: Number.isInteger(c.cpuPrio) && c.cpuPrio >= -1 && c.cpuPrio <= 3 ? c.cpuPrio : null,
-            cpuPoll: Number.isInteger(c.cpuPoll) && c.cpuPoll >= 0 && c.cpuPoll <= 100 ? c.cpuPoll : null
+            cpuPoll: Number.isInteger(c.cpuPoll) && c.cpuPoll >= 0 && c.cpuPoll <= 100 ? c.cpuPoll : null,
+            // b13559 server options, folded with the same "null = build default" convention.
+            cacheDisk: typeof c.cacheDisk === "string" && c.cacheDisk.trim() !== "" ? c.cacheDisk.trim() : null,
+            cacheDiskMaxSizeMiB: Number.isInteger(c.cacheDiskMaxSizeMiB) ? c.cacheDiskMaxSizeMiB : null,
+            cacheDiskMinTokens: Number.isInteger(c.cacheDiskMinTokens) && c.cacheDiskMinTokens >= 0 ? c.cacheDiskMinTokens : null,
+            moeCacheFit: c.moeCacheFit === true,
+            preemptPolicy: c.preemptPolicy === "fcfs" ? "fcfs" : null,
+            preemptRamMiB: Number.isInteger(c.preemptRamMiB) && (c.preemptRamMiB > 0 || c.preemptRamMiB === -1) ? c.preemptRamMiB : null,
+            preemptRecompute: c.preemptRecompute === "on" || c.preemptRecompute === "off" ? c.preemptRecompute : null,
+            kvUnifiedPreempt: c.kvUnifiedPreempt === "on" || c.kvUnifiedPreempt === "off" ? c.kvUnifiedPreempt : null,
+            chatInputSpecial: c.chatInputSpecial === "on" || c.chatInputSpecial === "off" ? c.chatInputSpecial : null,
+            serviceSock: typeof c.serviceSock === "string" && c.serviceSock.trim() !== "" ? c.serviceSock.trim() : null
         };
     }
 

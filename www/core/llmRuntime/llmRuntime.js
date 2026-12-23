@@ -12,7 +12,7 @@ function lib(name) { return require(nwPath.join(addonDir, "lib", name)); }
 // option can point the app at any OTHER installed tag (a ggml-org upstream cut beside this
 // one, say) without touching this pin: the pin is what ships, what a fresh install starts
 // on, and what the updater bumps.
-var RUNTIME_VERSION = "b13171-mix-b01aa90";
+var RUNTIME_VERSION = "b13559-mix-79559e3";
 
 // Matches RuntimeManager.DEFAULT_CONFIG.port. Kept here so a blank option restores the shipped
 // default explicitly instead of leaving a previous start's port in place. The settings mapping
@@ -1170,6 +1170,14 @@ function startLocalInner(opts) {
         associations: startAssociations
     });
     Object.assign(rt.manager.config, cfg.managerConfigPatch);
+    // The pinned llama-server refuses --slot-save-path and --cache-disk when the directory
+    // does not exist (measured: "error while handling argument \"--cache-disk\": not a
+    // directory"), it does not create either. The data tree covers the slot path; the disk
+    // prompt cache directory is wherever the user pointed the option, so it is created here,
+    // before the start, and left untouched when it already exists.
+    if (cfg.managerConfigPatch.cacheDisk) {
+        try { ensureDir(cfg.managerConfigPatch.cacheDisk); } catch (err) { /* the build reports it */ }
+    }
     var tunedTarget = cfg.tunedTarget;
     var applied = offloadOfEntry(tunedTarget);
     // Remember what this start actually applied so describeStatus() can report it even
@@ -1241,6 +1249,19 @@ function startLocalInner(opts) {
         cpuStrict: cfg.managerConfigPatch.cpuStrict,
         cpuPrio: cfg.managerConfigPatch.cpuPrio,
         cpuPoll: cfg.managerConfigPatch.cpuPoll,
+        // The b13559 server options are recorded like every other server-level knob, so an
+        // auto-start replay (and the console launcher reading this file) restores them. A
+        // null replays as "the build's own default, no flag".
+        cacheDisk: cfg.managerConfigPatch.cacheDisk,
+        cacheDiskMaxSizeMiB: cfg.managerConfigPatch.cacheDiskMaxSizeMiB,
+        cacheDiskMinTokens: cfg.managerConfigPatch.cacheDiskMinTokens,
+        moeCacheFit: cfg.managerConfigPatch.moeCacheFit,
+        preemptPolicy: cfg.managerConfigPatch.preemptPolicy,
+        preemptRamMiB: cfg.managerConfigPatch.preemptRamMiB,
+        preemptRecompute: cfg.managerConfigPatch.preemptRecompute,
+        kvUnifiedPreempt: cfg.managerConfigPatch.kvUnifiedPreempt,
+        chatInputSpecial: cfg.managerConfigPatch.chatInputSpecial,
+        serviceSock: cfg.managerConfigPatch.serviceSock,
         // The server-level reasoning choice is recorded like every other server-level option, so
         // an auto-start replay (and the console launcher reading the same file) resolves the
         // user's Auto/On instead of StartConfig's "off" fallback. Without this the choice was

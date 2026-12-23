@@ -91,6 +91,12 @@ RubyInstaller (Windows): https://github.com/rubyinstaller/rubyinstaller (BSD-3-C
 <pre>The bundled local inference runtime is llama.cpp (llama-server). Its binaries are cut from the Unsloth llama.cpp releases (https://github.com/unslothai/llama.cpp), which are the upstream engine (https://github.com/ggml-org/llama.cpp) plus that release's published improvements and carry the same MIT license.
 License: MIT.
 
+Note on the "Unsloth" name: it also covers a separate Python fine-tuning library
+(https://github.com/unslothai/unsloth), whose studio and CLI components are licensed AGPLv3.
+Nothing from that repository is included in SLR Translator - the shipped binaries come only
+from the llama.cpp fork above, which is MIT throughout (its one vendored source, nlohmann/json,
+is MIT as well); shaderc (Apache-2.0) is a build-time tool of llama.cpp and is not distributed.
+
 MIT License
 
 Copyright (c) 2023-2026 The ggml authors

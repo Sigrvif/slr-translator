@@ -285,6 +285,61 @@ checkpoints</b> is the maximum number of checkpoints kept per slot
 between them. <b>Local runtime KV cache reuse chunk</b> is the minimum chunk size, in tokens, for
 reusing a matching part of the KV cache (<code>--cache-reuse</code>) and defaults to <b>256</b>;
 0 is not accepted for this flag, so leave the field empty to use the default.</p>
+<p><b>The disk prompt cache</b> (new with the b13559 runtime build) extends the RAM cache.
+Turning it on is one checkbox: <b>Local runtime enable disk prompt cache</b> (off by default -
+while it is unticked, nothing is ever written to disk, whatever the other fields say). Ticked,
+the app uses its own folder <code>data/llama/prompt-cache</code> (created automatically) unless
+you set <b>Local runtime disk prompt cache directory</b> (<code>--cache-disk</code>) yourself,
+and caps the folder at <b>5120 MiB</b> (<code>--cache-disk-max-size</code>) unless you enter
+another size - that default is sized from the measured state of a full 236k-token session on
+the models this card is used with (Qwen4-35B-A3B ~2.4&nbsp;GiB, Spark-X2.6-4B ~4.6&nbsp;GiB;
+enter <b>-1</b> for no limit). What the cache buys: prompts that are dropped from the RAM cache
+are saved as computed state and loaded back instead of re-prefilled when the same conversation
+beginning is served again - even after the app or the PC was restarted. That is exactly the
+long-session resume case (a harness conversation, a long game translation): without it, the
+restart re-processes the whole context. The directory (LLAMA
+<code>--cache-disk</code>)
+into which prompts dropped from the RAM cache are written and from which they are loaded back
+when needed - even after the app or the PC was restarted, which can save a long re-prefill of a
+long game context. It requires the RAM prompt cache to be active (a RAM cache of 0 disables the
+prompt cache entirely, and the build then refuses to start if a disk cache directory is set),
+and it is an upstream <i>experimental</i> flag. SLR Translator creates the directory if it does not exist - the build itself refuses a missing one. <b>Disk prompt cache maximum</b>
+(<code>--cache-disk-max-size</code>, MiB, -1 for no limit) bounds the directory, oldest files
+evicted first, and <b>disk prompt cache minimum tokens</b>
+(<code>--cache-disk-min-tokens</code>, default 1024) skips prompts that are faster to simply
+re-process than to read back. Keep the folder on a fast drive; the files are only useful to the
+same model, and the on-disk format is upstream-experimental, so wipe the folder once after a
+runtime build update.</p>
+<p><b>Local runtime fit MoE cache arguments automatically</b>
+(<code>--moe-cache-fit</code>, new with b13559, off by default) asks the build to choose the MoE
+cache arguments you have NOT set - the experts kept on the CPU, the MoE GPU cache size, the load
+mode, the thread counts and the physical batch size - from the free memory and the CPUs.
+Explicitly set values still win. It only affects Mixture-of-Experts models.</p>
+<p><b>Slot preemption</b> (new with b13559) changes what happens when a model's unified KV cache
+runs full while another request is being served: instead of refusing the new request, a running
+request can be <i>parked</i> and resumed later. <b>Preemption host RAM</b>
+(<code>--preempt-ram</code>, MiB) enables parking and caps the host RAM parked sequences may use
+(-1 = no cap; the default 0/empty keeps the build's refusing behavior). <b>KV preemption</b>
+(<code>--kv-unified-preempt</code>) is the on/off switch for that mechanism (default: on) -
+note that setting a preemption host RAM other than 0 turns it off in the build, so leave this
+option on its default while you use that one. <b>Preemption policy</b>
+(<code>--preempt-policy</code>, only <i>fcfs</i> exists) picks which slot is parked: the most
+recently arrived one, resumed in arrival order. <b>Preemption recompute</b>
+(<code>--preempt-recompute</code>) decides the fate of a request too big to park in RAM:
+re-prefill it on resume (default) or fail it. Preemption only matters while several requests
+share one model at once - with the shipped single slot it can never trigger.</p>
+<p>Two further b13559 options complete the set. <b>Local runtime parse special tokens in chat
+input</b> (<code>--chat-input-special</code>, experimental, default off) would let the server
+interpret control tokens like <code>&lt;|im_start|&gt;</code> inside the translated game text -
+a prompt-injection surface for a translator, so keep it off. <b>Local runtime service socket
+path</b> (<code>--service-sock</code>) exposes the server's service API on a UNIX domain socket
+for external administration tools; SLR Translator never uses it itself, and it is a Linux-only
+mechanism. Both are inert while left empty.</p>
+<p><b>All of these are new with the b13559 runtime build.</b> If you switch the
+<a href="#runtime-build">runtime build</a> to an older one (or any payload that lacks a flag),
+the option stays in place but is not sent - its description then carries the
+<i>Not supported by the active runtime build</i> note, and the value comes back by itself when
+you switch to a build that has it.</p>
 <p><b>True dynamic (paged) KV allocation is not available in this engine.</b> The cache is sized
 from the context length when the model loads, and that memory is held for as long as the model
 stays loaded, so lowering the context length is the direct way to free it. The table below shows

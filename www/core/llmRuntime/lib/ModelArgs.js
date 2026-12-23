@@ -231,6 +231,31 @@ function buildModelArgs(entry, globals, capabilities) {
     push(args, "--cache-idle-slots", g.cacheIdleSlots);
     push(args, "--ctx-checkpoints", g.ctxCheckpoints);
     push(args, "--slot-save-path", g.slotSavePath);
+    // b13559 additions. Each is emitted only for a real value (the build default reads as no
+    // argument), and the capability filter drops them wholesale on an older payload.
+    // The disk prompt cache spills RAM-cache evictions to a directory and loads them back,
+    // even after a restart; it requires --cache-ram to be active, which the option's
+    // description says (the build refuses the combination without it).
+    push(args, "--cache-disk", g.cacheDisk);
+    push(args, "--cache-disk-max-size", g.cacheDiskMaxSizeMiB);
+    push(args, "--cache-disk-min-tokens", g.cacheDiskMinTokens);
+    // Automatic MoE-cache sizing: the flag makes the build pick the unset MoE knobs from the
+    // free memory and the CPUs. Only a real opt-in emits it.
+    if (g.moeCacheFit === true && known("--moe-cache-fit")) args.push("--moe-cache-fit");
+    // Slot preemption for the unified KV cache: the policy travels as its value, the RAM cap
+    // as a MiB number (a non-zero value enables parking, -1 removes the cap).
+    push(args, "--preempt-policy", g.preemptPolicy);
+    push(args, "--preempt-ram", g.preemptRamMiB);
+    // The three on/off pairs are gated on the positive flag's name, like the KV pairs above:
+    // "on" emits the positive flag, "off" the --no- member, and anything else (the build's
+    // own default) nothing at all.
+    if (g.preemptRecompute === "on" && known("--preempt-recompute")) args.push("--preempt-recompute");
+    if (g.preemptRecompute === "off" && known("--preempt-recompute")) args.push("--no-preempt-recompute");
+    if (g.kvUnifiedPreempt === "on" && known("--kv-unified-preempt")) args.push("--kv-unified-preempt");
+    if (g.kvUnifiedPreempt === "off" && known("--kv-unified-preempt")) args.push("--no-kv-unified-preempt");
+    if (g.chatInputSpecial === "on" && known("--chat-input-special")) args.push("--chat-input-special");
+    if (g.chatInputSpecial === "off" && known("--chat-input-special")) args.push("--no-chat-input-special");
+    push(args, "--service-sock", g.serviceSock);
     // The unified/plain KV pair and the offload pair are gated on the positive flag's name:
     // a build that knows neither member gets neither, so the argv never names an unknown flag.
     if (known("--kv-unified")) args.push(g.kvUnified === false ? "--no-kv-unified" : "--kv-unified");

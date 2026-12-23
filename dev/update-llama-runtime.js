@@ -435,14 +435,19 @@ function executableName(name, platform) {
 }
 
 // NVIDIA's tools for compiling kernels ahead of time: an explicit path, then the environment
-// (SLR_PTXAS / SLR_CUOBJDUMP), then bin/cuda-tools/bin in the workspace root, where the
-// project keeps them when it does, then the PATH. Any CUDA 12.x toolkit's tools do as long as
-// they still compile for sm_50 and sm_61 (dev/docs/runtime-update.md). Null when not found.
+// (SLR_PTXAS / SLR_CUOBJDUMP), then the workspace's bin/cuda-tools in BOTH layouts the
+// project keeps them in - bin/ and Library/bin (the micromamba environment puts the tools in
+// Library\bin, and a PATH that also carries an older toolkit's ptxas - 11.8 cannot compile
+// this build's sm_50 PTX - made a pack build fail there once; measured b13559), then the
+// PATH. Any CUDA 12.x toolkit's tools do as long as they still compile for sm_50 and sm_61
+// (dev/docs/runtime-update.md). Null when not found.
 function cudaTool(name) {
     const explicit = arg(name) || process.env["SLR_" + name.toUpperCase()];
     if (explicit) return fs.existsSync(explicit) ? explicit : null;
-    const kept = path.join(cudaToolsDir(), "bin", executableName(name));
-    if (fs.existsSync(kept)) return kept;
+    for (const sub of ["bin", path.join("Library", "bin")]) {
+        const kept = path.join(cudaToolsDir(), sub, executableName(name));
+        if (fs.existsSync(kept)) return kept;
+    }
     return findOnPath(name);
 }
 
@@ -721,6 +726,25 @@ function commonLibraryFile(dir, platformKey) {
     return names.length ? path.join(dir, names[0]) : null;
 }
 
+// The server implementation library (llama-server-impl.dll / libllama-server-impl.so), whose
+// strings carry the option names since the b13559-era server restructure moved them out of
+// the common library; the most-versioned name on Linux. Null when the payload predates the
+// split and the common library still holds the names.
+function serverImplLibrary(dir, platformKey) {
+    if (platformKey === "win-x64") {
+        const dll = path.join(dir, "llama-server-impl.dll");
+        return fs.existsSync(dll) ? dll : null;
+    }
+    let names;
+    try {
+        names = fs.readdirSync(dir).filter((n) => /^libllama-server-impl\.so(\.\d+)*$/.test(n));
+    } catch (err) {
+        return null;
+    }
+    names.sort((a, b) => b.length - a.length);
+    return names.length ? path.join(dir, names[0]) : null;
+}
+
 // Run llama-server in the payload dir and capture stdout+stderr: the version banner and the
 // device list print on stderr, the help on stdout, so callers must not pick one channel. Only
 // ever called for the host's own payload platform (hostPlatformKey).
@@ -802,20 +826,36 @@ async function verify(copies, tag, packsOnly, remote, release) {
             capSource = "llama-server --help";
             for (const f of MODEL_ARGS_FLAGS) (help.includes(f) ? supported : missing).push(f);
         } else {
-            // This payload cannot run here; its option names live in its common library, as strings.
-            const libFile = commonLibraryFile(dir, platformKey);
-            if (!libFile) throw new Error(`${platformKey}: ${commonLibrary(platformKey)} not found in ${dir}`);
-            const lib = fs.readFileSync(libFile);
-            capSource = "common library scan";
+            // This payload cannot run here; its option names live in its libraries, as strings.
+            // The common library held them until the server was restructured (measured on
+            // b13559: the names moved into libllama-server-impl), so scan both and a flag
+            // counts when either library holds it.
+            const libFiles = [commonLibraryFile(dir, platformKey), serverImplLibrary(dir, platformKey)].filter(Boolean);
+            if (!libFiles.length) throw new Error(`${platformKey}: no common or server-impl library found in ${dir}`);
+            const libs = libFiles.map((f) => fs.readFileSync(f));
+            capSource = libFiles.length > 1 ? "library scan" : "common library scan";
+            // Boundary-checked like the app's own fallback scan (lib/Capabilities.js): the stem
+            // must be preceded by a NUL, a dash or an underscore (start of the C string, or the
+            // "--kv-resident" option-table form the b13559-era builds store the names in) and
+            // followed by a NUL. A plain substring would let short names ("-m", "-c") match
+            // inside unrelated words and wrongly record a flag the build lacks as supported -
+            // and a wrongly supported flag is the one direction that kills starts. Both C-string
+            // spellings are accepted (identifiers use underscores, help text dashes).
+            const stemInLib = (lib, stem) => {
+                const needle = Buffer.from(stem, "ascii");
+                let at = lib.indexOf(needle);
+                while (at !== -1) {
+                    const before = at > 0 ? lib[at - 1] : 0;
+                    const after = at + needle.length < lib.length ? lib[at + needle.length] : 0;
+                    if ((before === 0 || before === 0x2d || before === 0x5f) && after === 0) return true;
+                    at = lib.indexOf(needle, at + 1);
+                }
+                return false;
+            };
             for (const f of MODEL_ARGS_FLAGS) {
-                // NUL-framed, exactly like the app's fallback scan (lib/Capabilities.js): a
-                // plain substring would let short names ("-m", "-c") match inside unrelated
-                // words and wrongly record a flag the build lacks as supported - and a
-                // wrongly supported flag is the one direction that kills starts. Both C-string
-                // spellings are accepted (identifiers use underscores, help text dashes).
                 const stem = f.replace(/^-+/, "");
-                const known = lib.includes(Buffer.from(`\0${stem.replace(/-/g, "_")}\0`, "ascii")) ||
-                    lib.includes(Buffer.from(`\0${stem}\0`, "ascii"));
+                const known = libs.some((lib) =>
+                    stemInLib(lib, stem) || stemInLib(lib, stem.replace(/-/g, "_")));
                 (known ? supported : missing).push(f);
             }
         }
@@ -920,6 +960,6 @@ if (require.main === module) {
 // step) without running the whole updater, and so the host-dependent lookups can be tested.
 module.exports = {
     installText, MODEL_ARGS_FLAGS,
-    hostPlatformKey, serverBinary, commonLibrary, commonLibraryFile, executableName, python, bundledSevenZip,
+    hostPlatformKey, serverBinary, commonLibrary, commonLibraryFile, serverImplLibrary, executableName, python, bundledSevenZip,
     cudaTool, cudaToolsDir, findOnPath, kernelCache, sevenZip,
 };

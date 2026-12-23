@@ -2229,3 +2229,55 @@ test("the capability note mechanism is wired for card options and panel fields",
     assert.match(src, /runtimeCapabilityNote\('--kv-resident'\)/);
     assert.match(src, /runtimeCapabilityNote\('--spec-draft-adaptive'\)/);
 });
+
+// --- b13559 server options (declared, read on start, routed, capability-noted) --------------
+test("the b13559 card options are declared, read on start and sent in the payload", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    const declared = ["runtimeCacheDisk", "runtimeCacheDiskMaxSize", "runtimeCacheDiskMinTokens",
+        "runtimeMoeCacheFit", "runtimePreemptPolicy", "runtimePreemptRam",
+        "runtimePreemptRecompute", "runtimeKvUnifiedPreempt", "runtimeChatInputSpecial",
+        "runtimeServiceSock"];
+    for (const id of declared) {
+        assert.ok(src.indexOf("id: '" + id + "',") !== -1, id + " must be a declared option");
+    }
+    for (const [option, variable] of [
+        ["optionRuntimeCacheDisk", "cacheDisk"], ["optionRuntimeCacheDiskMaxSize", "cacheDiskMaxSize"],
+        ["optionRuntimeCacheDiskMinTokens", "cacheDiskMinTokens"], ["optionRuntimeMoeCacheFit", "moeCacheFit"],
+        ["optionRuntimePreemptPolicy", "preemptPolicy"], ["optionRuntimePreemptRam", "preemptRam"],
+        ["optionRuntimePreemptRecompute", "preemptRecompute"], ["optionRuntimeKvUnifiedPreempt", "kvUnifiedPreempt"],
+        ["optionRuntimeChatInputSpecial", "chatInputSpecial"], ["optionRuntimeServiceSock", "serviceSock"]
+    ]) {
+        assert.ok(src.indexOf("readOption(wrapper, '" + option + "'") !== -1,
+            option + " must be read in the start handler");
+        assert.ok(src.indexOf(variable + ": " + variable) !== -1,
+            variable + " must be part of the startLocal payload");
+    }
+    // The capability-note loop covers each new flag, so an older payload dims them.
+    for (const flag of ["--cache-disk", "--cache-disk-max-size", "--cache-disk-min-tokens",
+        "--moe-cache-fit", "--preempt-policy", "--preempt-ram", "--preempt-recompute",
+        "--kv-unified-preempt", "--chat-input-special", "--service-sock"]) {
+        assert.ok(src.indexOf("'" + flag + "'") !== -1, "capability note flag missing: " + flag);
+    }
+});
+
+test("the b13559 card options sit in the Bundled Local Runtime general sub-group", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLRTranslationEngineWrapper.js"), "utf8");
+    for (const id of ["runtimeCacheDisk", "runtimeCacheDiskMaxSize", "runtimeCacheDiskMinTokens",
+        "runtimeMoeCacheFit", "runtimePreemptPolicy", "runtimePreemptRam",
+        "runtimePreemptRecompute", "runtimeKvUnifiedPreempt", "runtimeChatInputSpecial",
+        "runtimeServiceSock"]) {
+        assert.ok(src.indexOf("id === '" + id + "'") !== -1, id + " must be sectioned into the runtime card");
+    }
+});
+
+test("the disk prompt cache master switch gates path and size with app defaults", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    assert.ok(src.indexOf("id: 'runtimeCacheDiskEnable',") !== -1, "enable checkbox must be declared");
+    assert.ok(src.indexOf("readOption(wrapper, 'optionRuntimeCacheDiskEnable', false) === true") !== -1,
+        "the checkbox must be read in the start handler");
+    assert.ok(src.indexOf("cacheDiskEnabled: cacheDiskEnabled") !== -1,
+        "cacheDiskEnabled must be part of the startLocal payload");
+    // The one-checkbox contract: empty path -> data/llama/prompt-cache, empty size -> 5120.
+    assert.ok(src.indexOf("data/llama/prompt-cache") !== -1, "the auto folder must be documented");
+    assert.ok(src.indexOf("5120 MiB") !== -1, "the 5120 MiB size default must be documented");
+});
