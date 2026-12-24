@@ -85,7 +85,25 @@ test("maps the recorded settings onto a manager config patch without touching an
         chatInputSpecial: null,
         serviceSock: null,
         kvOffloadDir: null,
-        promptHints: null
+        promptHints: null,
+        contextShift: null,
+        warmup: null,
+        checkTensors: false,
+        repack: null,
+        opOffload: null,
+        numa: null,
+        noHost: false,
+        rpcServers: null,
+        kvUnifiedPerSlot: null,
+        ropeScaling: null,
+        ropeScale: null,
+        ropeFreqBase: null,
+        ropeFreqScale: null,
+        yarnOrigCtx: null,
+        yarnExtFactor: null,
+        yarnAttnFactor: null,
+        yarnBetaSlow: null,
+        yarnBetaFast: null
     });
     // The cache type and the expert override moved from the manager patch to the entry.
     assert.strictEqual("cacheTypeK" in cfg.managerConfigPatch, false);
@@ -1210,4 +1228,59 @@ test('the b13656 server options normalize onto the patch', () => {
     const def = build({ opts: { kvOffloadDir: '', promptHints: 'maybe' } });
     assert.strictEqual(def.managerConfigPatch.kvOffloadDir, null);
     assert.strictEqual(def.managerConfigPatch.promptHints, null);
+});
+
+// --- b13656 context/load/placement/RoPE options ---------------------------------------------
+test("the context, load and placement options normalize onto the patch", () => {
+    const cfg = build({ opts: {
+        contextShift: "on", warmup: "off", checkTensors: true, repack: "off", opOffload: "on",
+        numa: "distribute", noHost: true, rpcServers: " 10.0.0.2:50052 ", kvUnifiedPerSlot: "16384",
+        ropeScaling: "yarn", ropeScale: "4", ropeFreqBase: "5000000", ropeFreqScale: "0.25",
+        yarnOrigCtx: "32768", yarnExtFactor: "-1", yarnAttnFactor: "1.75",
+        yarnBetaSlow: "32", yarnBetaFast: "0.5"
+    } });
+    const p = cfg.managerConfigPatch;
+    assert.strictEqual(p.contextShift, "on");
+    assert.strictEqual(p.warmup, "off");
+    assert.strictEqual(p.checkTensors, true);
+    assert.strictEqual(p.repack, "off");
+    assert.strictEqual(p.opOffload, "on");
+    assert.strictEqual(p.numa, "distribute");
+    assert.strictEqual(p.noHost, true);
+    assert.strictEqual(p.rpcServers, "10.0.0.2:50052");
+    assert.strictEqual(p.kvUnifiedPerSlot, 16384);
+    assert.strictEqual(p.ropeScaling, "yarn");
+    assert.strictEqual(p.ropeScale, 4);
+    assert.strictEqual(p.ropeFreqBase, 5000000);
+    assert.strictEqual(p.ropeFreqScale, 0.25);
+    assert.strictEqual(p.yarnOrigCtx, 32768);
+    assert.strictEqual(p.yarnExtFactor, -1);
+    assert.strictEqual(p.yarnAttnFactor, 1.75);
+    assert.strictEqual(p.yarnBetaSlow, 32);
+    assert.strictEqual(p.yarnBetaFast, 0.5);
+});
+
+test("junk in the context, load and placement options folds to the build default", () => {
+    const cfg = build({ opts: {
+        contextShift: "maybe", warmup: 1, checkTensors: "no", repack: "", opOffload: null,
+        numa: "aggressive", noHost: "no", rpcServers: "  ", kvUnifiedPerSlot: "0",
+        ropeScaling: "yarnn", ropeScale: "-2", ropeFreqBase: "abc", ropeFreqScale: null,
+        yarnOrigCtx: "-5", yarnExtFactor: "x"
+    } });
+    const p = cfg.managerConfigPatch;
+    assert.strictEqual(p.contextShift, null);
+    assert.strictEqual(p.warmup, null);
+    assert.strictEqual(p.checkTensors, false);
+    assert.strictEqual(p.repack, null);
+    assert.strictEqual(p.opOffload, null);
+    assert.strictEqual(p.numa, null);
+    assert.strictEqual(p.noHost, false);
+    assert.strictEqual(p.rpcServers, null);
+    assert.strictEqual(p.kvUnifiedPerSlot, null);
+    assert.strictEqual(p.ropeScaling, null);
+    assert.strictEqual(p.ropeScale, null);
+    assert.strictEqual(p.ropeFreqBase, null);
+    assert.strictEqual(p.ropeFreqScale, null);
+    assert.strictEqual(p.yarnOrigCtx, null);
+    assert.strictEqual(p.yarnExtFactor, null);
 });

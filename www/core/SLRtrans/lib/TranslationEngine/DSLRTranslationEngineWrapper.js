@@ -2132,6 +2132,12 @@ default: [
                 id === 'runtimePreemptRam' || id === 'runtimePreemptRecompute' || id === 'runtimeKvUnifiedPreempt' ||
                 id === 'runtimeChatInputSpecial' || id === 'runtimeServiceSock' ||
                 id === 'runtimeKvOffloadDir' || id === 'runtimePromptHints' ||
+                id === 'runtimeContextShift' || id === 'runtimeWarmup' || id === 'runtimeCheckTensors' ||
+                id === 'runtimeRepack' || id === 'runtimeOpOffload' || id === 'runtimeNuma' ||
+                id === 'runtimeNoHost' || id === 'runtimeRpcServers' || id === 'runtimeKvUnifiedPerSlot' ||
+                id === 'runtimeRopeScaling' || id === 'runtimeRopeScale' || id === 'runtimeRopeFreqBase' ||
+                id === 'runtimeRopeFreqScale' || id === 'runtimeYarnOrigCtx' || id === 'runtimeYarnExtFactor' ||
+                id === 'runtimeYarnAttnFactor' || id === 'runtimeYarnBetaSlow' || id === 'runtimeYarnBetaFast' ||
                 id === 'runtimeAutoStart') return { parent: 'localruntime', child: 'general' };
             // The Ask DSLR chat settings card: chat-specific, not translation
             // options, so it keeps its own section right after the runtime card.

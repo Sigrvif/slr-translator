@@ -26,8 +26,9 @@ function buildProps(entry, globals) {
     };
 }
 
-function buildModelsList(entries, loadedIds) {
+function buildModelsList(entries, loadedIds, reasoningByModel) {
     const loaded = loadedIds || [];
+    const reasoning = reasoningByModel || {};
     const data = [];
     for (const e of (entries || [])) {
         if (!e || !e.id) continue;
@@ -63,6 +64,22 @@ function buildModelsList(entries, loadedIds) {
                 arch: e.arch || ""
             }
         });
+        // What this model's own chat template accepts for reasoning, in the OpenAI-style
+        // reasoning_effort terms any harness can send on /v1/chat/completions. The levels come
+        // from the served model's own capability document (llama.cpp renders the template per
+        // level and lists the ones that change the prompt) and stay reported after the model is
+        // unloaded - the template is a static property of the file. Null levels: the model has
+        // not been loaded yet (or its template carries no reasoning effort logic); the field is
+        // still present so a reader can tell "unknown" from "none".
+        const rc = reasoning[e.id];
+        const item = data[data.length - 1];
+        item.reasoning_effort_levels = (rc && Array.isArray(rc.efforts)) ? rc.efforts.slice() : null;
+        item.reasoning_effort_rejected = (rc && Array.isArray(rc.rejected)) ? rc.rejected.slice() : null;
+        item.reasoning = {
+            supports_reasoning_effort: rc ? rc.supportsEffort === true : false,
+            effort_levels: (rc && Array.isArray(rc.efforts)) ? rc.efforts.slice() : null,
+            can_disable_thinking: rc ? rc.off === true || typeof rc.thinkingToken === "number" : false
+        };
     }
     return { object: "list", data: data };
 }

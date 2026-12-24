@@ -121,14 +121,16 @@ test("a change never mutates the caller's body or its nested kwargs", () => {
     assert.deepStrictEqual(body, { messages: [], reasoning_effort: "low", chat_template_kwargs: { temperature: 0.7 } });
 });
 
-test("the tier is kept only when the model advertises it and accepts the value", () => {
+test("a level the accepted set lacks maps to the nearest accepted one", () => {
     const caps = { supportsEffort: true, efforts: ["low", "medium", "xhigh"] };
     const kept = ReasoningCaps.normalizeReasoning({ messages: [], reasoning_effort: "medium" }, caps);
     assert.strictEqual(kept.body.reasoning_effort, "medium");
     assert.strictEqual(kept.droppedEffort, false);
+    // "high" sits between medium and xhigh; the tie resolves to the LOWER neighbour.
     const rejected = ReasoningCaps.normalizeReasoning({ messages: [], reasoning_effort: "high" }, caps);
-    assert.strictEqual(rejected.body.reasoning_effort, undefined);
-    assert.strictEqual(rejected.droppedEffort, true);
+    assert.strictEqual(rejected.body.reasoning_effort, "medium");
+    assert.strictEqual(rejected.mappedEffort, true);
+    assert.strictEqual(rejected.droppedEffort, false);
     assert.strictEqual(rejected.body.chat_template_kwargs.enable_thinking, true);
 });
 
@@ -290,11 +292,13 @@ test("the server's rejected list decides a level exactly", () => {
     const alias = ReasoningCaps.normalizeReasoning({ messages: [], reasoning_effort: "xhigh" }, inkling);
     assert.strictEqual(alias.body.reasoning_effort, "xhigh", "an alias is not refused, so it is sent");
     assert.strictEqual(alias.droppedEffort, false);
-    // A level the template raises on is dropped before it can fail the request.
+    // A level the template raises on is mapped to the closest accepted one before it can
+    // fail the request (max is nearest medium here).
     const refused = ReasoningCaps.normalizeReasoning({ messages: [], reasoning_effort: "max" },
         { supportsEffort: true, efforts: ["low", "medium"], rejected: ["max"], off: false });
-    assert.strictEqual(refused.body.reasoning_effort, undefined);
-    assert.strictEqual(refused.droppedEffort, true);
+    assert.strictEqual(refused.body.reasoning_effort, "medium");
+    assert.strictEqual(refused.mappedEffort, true);
+    assert.strictEqual(refused.droppedEffort, false);
     assert.strictEqual(refused.body.chat_template_kwargs.enable_thinking, true);
 });
 
@@ -390,4 +394,40 @@ test("withoutDefaultOff also drops the zero budget, and nothing else", () => {
     // A refusal is still completed there: it says what it wants.
     const refused = ReasoningCaps.normalizeReasoning({ messages: [], chat_template_kwargs: { enable_thinking: false } }, rest);
     assert.deepStrictEqual(refused.body.logit_bias, { "200008": false });
+});
+
+test("nearestEffort maps a refused level onto the closest accepted one", () => {
+    const caps = { efforts: ["low", "high"] };
+    assert.strictEqual(ReasoningCaps.nearestEffort("medium", caps), "low");
+    assert.strictEqual(ReasoningCaps.nearestEffort("minimal", caps), "low");
+    assert.strictEqual(ReasoningCaps.nearestEffort("max", caps), "high");
+    assert.strictEqual(ReasoningCaps.nearestEffort("high", caps), "high");
+    assert.strictEqual(ReasoningCaps.nearestEffort("medium", { efforts: ["minimal", "low", "high"] }), "low");
+    assert.strictEqual(ReasoningCaps.nearestEffort("xhigh", { efforts: ["high", "max"] }), "high");
+    assert.strictEqual(ReasoningCaps.nearestEffort("nonsense", caps), null);
+    assert.strictEqual(ReasoningCaps.nearestEffort("medium", { efforts: [] }), null);
+});
+
+test("a refused effort level is mapped instead of dropped", () => {
+    const caps = ReasoningCaps.fromProps({
+        chat_template_caps: { supports_reasoning_effort: true,
+            reasoning_effort_levels: ["low", "high"], reasoning_effort_rejected: ["minimal", "medium"] }
+    });
+    const out = ReasoningCaps.normalizeReasoning({ messages: [], reasoning_effort: "medium" }, caps);
+    assert.strictEqual(out.changed, true);
+    assert.strictEqual(out.body.reasoning_effort, "low");
+    assert.strictEqual(out.mappedEffort, true);
+    assert.strictEqual(out.droppedEffort, false);
+    // A level with no tier at all and no rejected list is accepted by absence (the bounded
+    // retry answers from the template's own error).
+    const out2 = ReasoningCaps.normalizeReasoning({ messages: [], reasoning_effort: "gibberish" }, caps);
+    assert.strictEqual(out2.body.reasoning_effort, "gibberish");
+    assert.strictEqual(out2.droppedEffort, false);
+    // The true drop: an accepted set that is known AND lacks any mappable tier.
+    const noRejected = ReasoningCaps.fromProps({
+        chat_template_caps: { supports_reasoning_effort: true, reasoning_effort_levels: ["low", "high"] }
+    });
+    const out3 = ReasoningCaps.normalizeReasoning({ messages: [], reasoning_effort: "gibberish" }, noRejected);
+    assert.strictEqual(out3.body.reasoning_effort, undefined);
+    assert.strictEqual(out3.droppedEffort, true);
 });

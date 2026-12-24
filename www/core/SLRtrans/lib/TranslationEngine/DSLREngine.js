@@ -209,6 +209,7 @@ var _EMPTY_INTEGER_PROFILE_FIELDS = { batchSize: true, ubatchSize: true, moeCach
     // and the n-gram speculative tuners. Cleared stores "" like the batch sizes above, and a
     // stored 0/negative normalises back to "" (StartConfig emits only a real positive count).
     nCpuFfn: true, imageMinTokens: true, imageMaxTokens: true, kvResident: true,
+    mtmdBatchMaxTokens: true,
     ngramSizeM: true, ngramSizeN: true, ngramMinHits: true,
     ngramModMin: true, ngramModMax: true, ngramModMatch: true };
 // The draft probability threshold is a fractional probability, so it is coerced separately below.
@@ -227,6 +228,10 @@ var _PANEL_PROFILE_FIELDS = [
     // the n-gram speculative tuners).
     "nCpuFfn", "swaFull", "kvResident", "extraShards", "lora", "overrideKv",
     "mmprojOffload", "imageMinTokens", "imageMaxTokens",
+    // b13656 additions: vision projector device, per-model grammar, vision encode batch,
+    // and the draft's own thread tuning.
+    "mmprojDevice", "controlVector", "grammarFile", "mtmdBatchMaxTokens",
+    "specDraftPrio", "specDraftPoll",
     "ngramSizeM", "ngramSizeN", "ngramMinHits",
     "ngramModMin", "ngramModMax", "ngramModMatch",
     "ngramLookupStatic", "ngramLookupDynamic"
@@ -287,6 +292,13 @@ function runtimeProfilePatch(field, raw) {
         // free VRAM after the fit); keep it instead of folding it to a cleared field.
         if (key === "moeCacheMib" && String(raw).trim() === "auto") {
             patch[key] = "auto";
+            return patch;
+        }
+        // The draft's thread tuning accepts values the positive-int map would reject: the
+        // priority includes -1 (low) and the polling switch is exactly 0 or 1.
+        if (key === "specDraftPrio" || key === "specDraftPoll") {
+            var dp = _profileInteger(raw);
+            patch[key] = (dp === undefined) ? "" : dp;
             return patch;
         }
         var en = _profileInteger(raw);
@@ -1993,6 +2005,199 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             formOptions: { titleMap: { '': "Default (on)", 'on': 'On', 'off': 'Off (recommended for SLR Translator)' } }
         });
 
+        // b13656 context-overflow, load-time and placement options. Inert by default; the
+        // capability note loop below dims them on older builds.
+        this.optionRuntimeContextShift = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeContextShift',
+            default: '',
+            description: "What happens when a request runs out of context (llama.cpp --context-shift): ON silently drops the oldest tokens and continues (the beginning of the conversation is lost); OFF (the build's default) refuses instead. For translation, OFF is the safe choice - a failed request is visible, silently truncated context is not.",
+            name: 'Local runtime context shift on overflow',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'on', 'off'] },
+            formOptions: { titleMap: { '': "Default (off - refuse on overflow)", 'on': 'On - drop oldest tokens', 'off': 'Off - refuse on overflow' } }
+        });
+
+        this.optionRuntimeWarmup = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeWarmup',
+            default: '',
+            description: "Whether the build performs a warmup run when a model loads (llama.cpp --warmup). The warmup compiles and pre-allocates everything a real request needs, so the first translation starts fast; on huge models or slow machines it can itself take a noticeable time. The build's default is enabled; OFF skips it.",
+            name: 'Local runtime warmup run at load',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'on', 'off'] },
+            formOptions: { titleMap: { '': 'Default (on)', 'on': 'On', 'off': 'Off - skip the warmup' } }
+        });
+
+        this.optionRuntimeCheckTensors = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeCheckTensors',
+            default: false,
+            description: "Validate the model's tensor data for invalid values while loading (llama.cpp --check-tensors). Catches a corrupt or tampered GGUF at load instead of producing garbage or crashing later, at the cost of a slower load. Off by default. Note: SLR Translator also verifies every model file's size and type when it is registered; this checks the tensor contents, which the registration cannot.",
+            name: 'Local runtime check model tensors at load',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'checkbox'
+        });
+
+        this.optionRuntimeRepack = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeRepack',
+            default: '',
+            description: "Weight repacking (llama.cpp --repack): the build re-orders quantized weights in memory for faster CPU and backend execution. ON / OFF force it; the build's default (leave as-is) decides per hardware, which is right for almost everyone.",
+            name: 'Local runtime weight repacking',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'on', 'off'] },
+            formOptions: { titleMap: { '': 'Default (decide per hardware)', 'on': 'On', 'off': 'Off' } }
+        });
+
+        this.optionRuntimeOpOffload = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeOpOffload',
+            default: '',
+            description: "Whether tensor operations that run on the host (sampling post-processing and similar) may themselves be offloaded to the device (llama.cpp --op-offload). ON / OFF force it; the build's default is enabled. Only worth touching if a device shows errors or odd slowdowns tied to host operations.",
+            name: 'Local runtime offload host operations to device',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'on', 'off'] },
+            formOptions: { titleMap: { '': 'Default (enabled)', 'on': 'On', 'off': 'Off' } }
+        });
+
+        this.optionRuntimeNuma = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeNuma',
+            default: '',
+            description: "NUMA optimization for multi-socket CPUs (llama.cpp --numa): distribute spreads the work over all nodes, isolate keeps every thread on the node it started on, numactl uses the CPU map provided by numactl. Leave empty (the default) on single-socket machines and try distribute only if a multi-socket box underperforms.",
+            name: 'Local runtime NUMA strategy',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'distribute', 'isolate', 'numactl'] },
+            formOptions: { titleMap: { '': 'Default (no NUMA optimizations)', 'distribute': 'Distribute over all nodes', 'isolate': 'Isolate on the starting node', 'numactl': 'Use numactl CPU map' } }
+        });
+
+        this.optionRuntimeNoHost = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeNoHost',
+            default: false,
+            description: "Bypasses the host buffer entirely, letting the extra buffers use that memory instead (llama.cpp --no-host). Only relevant on AMD Vulkan integrated GPUs whose host buffer shares memory with the device - the same situation the \"Vulkan CPU host buffer\" option above covers. Off by default; the build manages the host buffer on its own.",
+            name: 'Local runtime bypass host buffer',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'checkbox'
+        });
+
+        this.optionRuntimeRpcServers = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeRpcServers',
+            default: '',
+            description: "Comma-separated list of llama.cpp RPC servers (host:port) to run this model on (llama.cpp --rpc), for multi-machine distributed inference: the model's layers are split across this machine and every RPC endpoint, exactly like a multi-GPU Tensor split. Leave empty (the default) to run locally. The remote machines must run llama-rpc-server of the SAME build; SLR Translator starts none of them for you.",
+            name: 'Local runtime RPC servers (distributed inference)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeKvUnifiedPerSlot = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeKvUnifiedPerSlot',
+            type: 'number',
+            default: '',
+            description: "Context limit per parallel slot when the unified KV cache is on (llama.cpp --kv-unified-per-slot). When set WITHOUT a per-model context length, the shared cache is sized to slots x this value, so each concurrent request is guaranteed its slice. Leave empty for the build's behaviour. Only meaningful while several requests share one model (\"Parallel slots\" in the per-model panel).",
+            name: 'Local runtime context per parallel slot (tokens)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeRopeScaling = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeRopeScaling',
+            default: '',
+            description: "Overrides the model's own RoPE frequency scaling method (llama.cpp --rope-scaling): none disables scaling, linear stretches the context by the factor below, yarn applies YaRN (the yarn values further below). Leave empty to use what the model's metadata says. CAUTION: forcing a scaling method the model was not trained for degrades output quality silently - only set this when you know the model needs it (community guidance for extending a model beyond its trained context).",
+            name: 'Local runtime RoPE scaling method',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'none', 'linear', 'yarn'] },
+            formOptions: { titleMap: { '': 'Default (from the model)', 'none': 'none - no scaling', 'linear': 'linear', 'yarn': 'yarn' } }
+        });
+
+        this.optionRuntimeRopeScale = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeRopeScale',
+            type: 'number',
+            default: '',
+            description: "RoPE context scaling factor (llama.cpp --rope-scale): expands the context by this factor, e.g. 4 on a model whose metadata claims 32k lets you try 128k. Leave empty for the model's value. Same caution as the scaling method: quality beyond the trained context is not guaranteed.",
+            name: 'Local runtime RoPE context scale factor',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeRopeFreqBase = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeRopeFreqBase',
+            type: 'number',
+            default: '',
+            description: "RoPE base frequency, used by NTK-aware scaling (llama.cpp --rope-freq-base). Leave empty for the model's value. Only change this together with a scaling method/factor you know the model tolerates.",
+            name: 'Local runtime RoPE base frequency',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeRopeFreqScale = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeRopeFreqScale',
+            type: 'number',
+            default: '',
+            description: "RoPE frequency scaling factor (llama.cpp --rope-freq-scale): expands the context by 1/N. Leave empty for the model's value.",
+            name: 'Local runtime RoPE frequency scale factor',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeYarnOrigCtx = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeYarnOrigCtx',
+            type: 'number',
+            default: '',
+            description: "YaRN: the model's ORIGINAL trained context size (llama.cpp --yarn-orig-ctx). Only used when the scaling method above is yarn; leave empty for the model's trained context.",
+            name: 'Local runtime YaRN original context (tokens)',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeYarnExtFactor = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeYarnExtFactor',
+            type: 'number',
+            default: '',
+            description: "YaRN extrapolation mix factor (llama.cpp --yarn-ext-factor). -1 (the build's default) mixes automatically, 0 means full interpolation. Only used with the yarn method.",
+            name: 'Local runtime YaRN extrapolation mix factor',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeYarnAttnFactor = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeYarnAttnFactor',
+            type: 'number',
+            default: '',
+            description: "YaRN attention magnitude scale, sqrt(t) (llama.cpp --yarn-attn-factor). -1 (the build's default) decides automatically. Only used with the yarn method.",
+            name: 'Local runtime YaRN attention factor',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeYarnBetaSlow = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeYarnBetaSlow',
+            type: 'number',
+            default: '',
+            description: "YaRN high correction dim / alpha (llama.cpp --yarn-beta-slow). -1 (the build's default) decides automatically. Only used with the yarn method.",
+            name: 'Local runtime YaRN beta slow',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimeYarnBetaFast = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeYarnBetaFast',
+            type: 'number',
+            default: '',
+            description: "YaRN low correction dim / beta (llama.cpp --yarn-beta-fast). -1 (the build's default) decides automatically. Only used with the yarn method.",
+            name: 'Local runtime YaRN beta fast',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
         this.optionRuntimeChatInputSpecial = new TranslationEngineOption_1.TranslationEngineOption({
             wrapper: this,
             id: 'runtimeChatInputSpecial',
@@ -2122,7 +2327,25 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             runtimeChatInputSpecial: '--chat-input-special',
             runtimeServiceSock: '--service-sock',
             runtimeKvOffloadDir: '--kv-offload-dir',
-            runtimePromptHints: '--prompt-hints'
+            runtimePromptHints: '--prompt-hints',
+            runtimeContextShift: '--context-shift',
+            runtimeWarmup: '--warmup',
+            runtimeCheckTensors: '--check-tensors',
+            runtimeRepack: '--repack',
+            runtimeOpOffload: '--op-offload',
+            runtimeNuma: '--numa',
+            runtimeNoHost: '--no-host',
+            runtimeRpcServers: '--rpc',
+            runtimeKvUnifiedPerSlot: '--kv-unified-per-slot',
+            runtimeRopeScaling: '--rope-scaling',
+            runtimeRopeScale: '--rope-scale',
+            runtimeRopeFreqBase: '--rope-freq-base',
+            runtimeRopeFreqScale: '--rope-freq-scale',
+            runtimeYarnOrigCtx: '--yarn-orig-ctx',
+            runtimeYarnExtFactor: '--yarn-ext-factor',
+            runtimeYarnAttnFactor: '--yarn-attn-factor',
+            runtimeYarnBetaSlow: '--yarn-beta-slow',
+            runtimeYarnBetaFast: '--yarn-beta-fast'
         };
         try {
             for (var flagOptionId in RUNTIME_FLAG_OPTIONS) {
@@ -2338,6 +2561,24 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 var serviceSock = readOption(wrapper, 'optionRuntimeServiceSock', '');
                                 var kvOffloadDir = readOption(wrapper, 'optionRuntimeKvOffloadDir', '');
                                 var promptHints = readOption(wrapper, 'optionRuntimePromptHints', '');
+                                var contextShift = readOption(wrapper, 'optionRuntimeContextShift', '');
+                                var warmup = readOption(wrapper, 'optionRuntimeWarmup', '');
+                                var checkTensors = readOption(wrapper, 'optionRuntimeCheckTensors', false) === true;
+                                var repack = readOption(wrapper, 'optionRuntimeRepack', '');
+                                var opOffload = readOption(wrapper, 'optionRuntimeOpOffload', '');
+                                var numa = readOption(wrapper, 'optionRuntimeNuma', '');
+                                var noHost = readOption(wrapper, 'optionRuntimeNoHost', false) === true;
+                                var rpcServers = readOption(wrapper, 'optionRuntimeRpcServers', '');
+                                var kvUnifiedPerSlot = readOption(wrapper, 'optionRuntimeKvUnifiedPerSlot', '');
+                                var ropeScaling = readOption(wrapper, 'optionRuntimeRopeScaling', '');
+                                var ropeScale = readOption(wrapper, 'optionRuntimeRopeScale', '');
+                                var ropeFreqBase = readOption(wrapper, 'optionRuntimeRopeFreqBase', '');
+                                var ropeFreqScale = readOption(wrapper, 'optionRuntimeRopeFreqScale', '');
+                                var yarnOrigCtx = readOption(wrapper, 'optionRuntimeYarnOrigCtx', '');
+                                var yarnExtFactor = readOption(wrapper, 'optionRuntimeYarnExtFactor', '');
+                                var yarnAttnFactor = readOption(wrapper, 'optionRuntimeYarnAttnFactor', '');
+                                var yarnBetaSlow = readOption(wrapper, 'optionRuntimeYarnBetaSlow', '');
+                                var yarnBetaFast = readOption(wrapper, 'optionRuntimeYarnBetaFast', '');
                                 // Server-level KV cache limits, applied to every child. Passed raw:
                                 // StartConfig parses and range-checks them, and a cleared field
                                 // falls back to the runtime's shipped default.
@@ -2466,6 +2707,24 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     serviceSock: serviceSock,
                                     kvOffloadDir: kvOffloadDir,
                                     promptHints: promptHints,
+                                    contextShift: contextShift,
+                                    warmup: warmup,
+                                    checkTensors: checkTensors,
+                                    repack: repack,
+                                    opOffload: opOffload,
+                                    numa: numa,
+                                    noHost: noHost,
+                                    rpcServers: rpcServers,
+                                    kvUnifiedPerSlot: kvUnifiedPerSlot,
+                                    ropeScaling: ropeScaling,
+                                    ropeScale: ropeScale,
+                                    ropeFreqBase: ropeFreqBase,
+                                    ropeFreqScale: ropeFreqScale,
+                                    yarnOrigCtx: yarnOrigCtx,
+                                    yarnExtFactor: yarnExtFactor,
+                                    yarnAttnFactor: yarnAttnFactor,
+                                    yarnBetaSlow: yarnBetaSlow,
+                                    yarnBetaFast: yarnBetaFast,
                                     // The runtime build to resolve ("Local runtime build"); empty
                                     // reads the shipped pin on the runtime side.
                                     runtimeTag: readOption(wrapper, 'optionRuntimeTag', ''),
@@ -5448,6 +5707,12 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "mmprojOffload", key: "rtProfile_mmprojOffload", type: "checkbox", title: "Projector on GPU", desc: "Keep the vision projector on the GPU (the default). Untick to run the projector on the CPU (llama.cpp --no-mmproj-offload) - for a large projector on a card that needs the room for the model itself. Vision requests are slower without the GPU, so untick only when the card cannot fit the projector beside the model.", value: profile.mmprojOffload !== false },
             { field: "imageMinTokens", key: "rtProfile_imageMinTokens", type: "number", title: "Vision: minimum image tokens", desc: "The smallest number of tokens an image may occupy (llama.cpp --image-min-tokens), for vision models with dynamic resolution. Empty uses the model's own default. Raising it keeps detail from small images that would otherwise be squeezed.", value: fieldValue(profile.imageMinTokens) },
             { field: "imageMaxTokens", key: "rtProfile_imageMaxTokens", type: "number", title: "Vision: maximum image tokens", desc: "The largest number of tokens an image may occupy (llama.cpp --image-max-tokens), for vision models with dynamic resolution. Empty uses the model's own default. Lowering it caps the memory and time a single screenshot can cost, at the price of detail on dense pages.", value: fieldValue(profile.imageMaxTokens) },
+            { field: "mmprojDevice", key: "rtProfile_mmprojDevice", type: "text", title: "Projector device", desc: "Which device runs the vision projector of this model (llama.cpp --mmproj-device), e.g. Vulkan0 or CUDA0; empty follows the device the model itself runs on. Only used by vision models - ignored otherwise.", value: fieldValue(profile.mmprojDevice) },
+            { field: "controlVector", key: "rtProfile_controlVector", type: "text", title: "Control vectors", desc: "Advanced. Control vector GGUF files applied to this model at load (llama.cpp --control-vector), comma-separated. A control vector steers the model's behaviour (refusals, style, verbosity) and can break a model entirely if it does not match the base weights - only use vectors made for exactly this model.", value: fieldValue(profile.controlVector) },
+            { field: "grammarFile", key: "rtProfile_grammarFile", type: "text", title: "Grammar file (GBNF)", desc: "Advanced. Path to a GBNF grammar file that constrains EVERY completion this model serves (llama.cpp --grammar-file). The engine's per-request settings CANNOT override or remove it - a wrong grammar silently breaks translations into malformed output. Only use it when you know every use of this model must follow the grammar.", value: fieldValue(profile.grammarFile) },
+            { field: "mtmdBatchMaxTokens", key: "rtProfile_mtmdBatchMaxTokens", type: "number", title: "Vision encode batch (tokens)", desc: "Maximum image tokens per vision encode batch (llama.cpp --mtmd-batch-max-tokens). Smaller values lower peak memory while encoding images; larger ones encode faster. Empty uses the build's default (1024). Only used by vision models.", value: fieldValue(profile.mtmdBatchMaxTokens) },
+            { field: "specDraftPrio", key: "rtProfile_specDraftPrio", type: "number", title: "Draft thread priority", desc: "Process/thread priority of the draft model's work inside the model's server (llama.cpp --spec-draft-prio): -1 low to 3 realtime, like the server-wide priority option but only for the draft's threads. Empty follows the target's priority. Only used when a draft is paired.", value: fieldValue(profile.specDraftPrio) },
+            { field: "specDraftPoll", key: "rtProfile_specDraftPoll", type: "number", title: "Draft polling level", desc: "Polling for the draft model's work (llama.cpp --spec-draft-poll): 0 waits without polling, 1 polls. Empty follows the server-wide polling option. Only used when a draft is paired.", value: fieldValue(profile.specDraftPoll) },
             // The n-gram speculative-decoding tuners. Only the forced family's own fields are
             // read (see the Speculative decoding picker): the size/ends fields belong to the
             // simple, map-k and map-k4v families, the mod-n fields to ngram-mod, and the

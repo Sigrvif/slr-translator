@@ -101,6 +101,26 @@ const DEFAULT_CONFIG = {
     serviceSock: null,
     kvOffloadDir: null,
     promptHints: null,
+    // Context overflow, load-time and placement behaviour; RoPE/YaRN extension. null/"" =
+    // the build's own default, no flag; the tri-states carry "on"/"off".
+    contextShift: null,
+    warmup: null,
+    checkTensors: false,
+    repack: null,
+    opOffload: null,
+    numa: null,
+    noHost: false,
+    rpcServers: null,
+    kvUnifiedPerSlot: null,
+    ropeScaling: null,
+    ropeScale: null,
+    ropeFreqBase: null,
+    ropeFreqScale: null,
+    yarnOrigCtx: null,
+    yarnExtFactor: null,
+    yarnAttnFactor: null,
+    yarnBetaSlow: null,
+    yarnBetaFast: null,
     slotSavePath: null,
     // Server-level arguments each model's own child receives. flash-attn is on in the shipped
     // settings; prompt caching and idle-slot caching are always requested; cacheReuseChunk is
@@ -313,6 +333,10 @@ class RuntimeManager {
         // validator accepts. Per loaded model, cleared wherever the stale /props are cleared,
         // so a reloaded model is judged by its own instance's facts, not a predecessor's.
         this._reasoningCaps = {};
+        // Last-known reasoning capabilities per model id. The per-load cache dies with the
+        // child; this one survives unloads: the capabilities are a property of the model file
+        // (its template), and /v1/models keeps reporting them after a model is evicted.
+        this._reasoningCapsLast = {};
         // Last time a request was routed to each loaded model (ms). Drives the idle-unload
         // policy; 0/absent sleepIdleSeconds means the map is never swept.
         this._lastUsed = {};
@@ -623,7 +647,25 @@ class RuntimeManager {
             chatInputSpecial: c.chatInputSpecial === "on" || c.chatInputSpecial === "off" ? c.chatInputSpecial : null,
             serviceSock: typeof c.serviceSock === "string" && c.serviceSock.trim() !== "" ? c.serviceSock.trim() : null,
             kvOffloadDir: typeof c.kvOffloadDir === "string" && c.kvOffloadDir.trim() !== "" ? c.kvOffloadDir.trim() : null,
-            promptHints: c.promptHints === "on" || c.promptHints === "off" ? c.promptHints : null
+            promptHints: c.promptHints === "on" || c.promptHints === "off" ? c.promptHints : null,
+            contextShift: c.contextShift === "on" || c.contextShift === "off" ? c.contextShift : null,
+            warmup: c.warmup === "on" || c.warmup === "off" ? c.warmup : null,
+            checkTensors: c.checkTensors === true,
+            repack: c.repack === "on" || c.repack === "off" ? c.repack : null,
+            opOffload: c.opOffload === "on" || c.opOffload === "off" ? c.opOffload : null,
+            numa: c.numa === "distribute" || c.numa === "isolate" || c.numa === "numactl" ? c.numa : null,
+            noHost: c.noHost === true,
+            rpcServers: typeof c.rpcServers === "string" && c.rpcServers.trim() !== "" ? c.rpcServers.trim() : null,
+            kvUnifiedPerSlot: Number.isInteger(c.kvUnifiedPerSlot) && c.kvUnifiedPerSlot > 0 ? c.kvUnifiedPerSlot : null,
+            ropeScaling: c.ropeScaling === "none" || c.ropeScaling === "linear" || c.ropeScaling === "yarn" ? c.ropeScaling : null,
+            ropeScale: typeof c.ropeScale === "number" && isFinite(c.ropeScale) && c.ropeScale > 0 ? c.ropeScale : null,
+            ropeFreqBase: typeof c.ropeFreqBase === "number" && isFinite(c.ropeFreqBase) && c.ropeFreqBase > 0 ? c.ropeFreqBase : null,
+            ropeFreqScale: typeof c.ropeFreqScale === "number" && isFinite(c.ropeFreqScale) && c.ropeFreqScale > 0 ? c.ropeFreqScale : null,
+            yarnOrigCtx: Number.isInteger(c.yarnOrigCtx) && c.yarnOrigCtx > 0 ? c.yarnOrigCtx : null,
+            yarnExtFactor: typeof c.yarnExtFactor === "number" && isFinite(c.yarnExtFactor) ? c.yarnExtFactor : null,
+            yarnAttnFactor: typeof c.yarnAttnFactor === "number" && isFinite(c.yarnAttnFactor) ? c.yarnAttnFactor : null,
+            yarnBetaSlow: typeof c.yarnBetaSlow === "number" && isFinite(c.yarnBetaSlow) ? c.yarnBetaSlow : null,
+            yarnBetaFast: typeof c.yarnBetaFast === "number" && isFinite(c.yarnBetaFast) ? c.yarnBetaFast : null
         };
     }
 
@@ -1219,6 +1261,7 @@ class RuntimeManager {
                                         // which template features it advertises, and which effort
                                         // values its own validator accepts.
                                         self._reasoningCaps[id] = ReasoningCaps.fromProps(props);
+                                        self._reasoningCapsLast[id] = self._reasoningCaps[id];
                                         // The token that opens a thinking block, so that "no thinking"
                                         // can be barred rather than only asked. Read from the child
                                         // after it is up, in the background: it is two small requests
@@ -1230,6 +1273,7 @@ class RuntimeManager {
                                             // a marker found for one load dresses that load's caps only.
                                             if (self._childProps[id] !== props) return;
                                             self._reasoningCaps[id] = ReasoningCaps.withThinkingToken(self._reasoningCaps[id], found);
+                                            self._reasoningCapsLast[id] = self._reasoningCaps[id];
                                             self.log(id + ": thinking is opened with the token " + found.marker +
                                                 " (id " + found.token + "); while thinking is off it is barred");
                                         }, function () { /* no marker: off stays a request to the model */ });
@@ -1389,7 +1433,8 @@ class RuntimeManager {
                     return props;
                 },
                 getModelsList: function () {
-                    return RuntimeInfo.buildModelsList(resolvedModels, pool.loadedIds());
+                    return RuntimeInfo.buildModelsList(resolvedModels, pool.loadedIds(),
+                        self._reasoningCapsLast);
                 }
             });
 

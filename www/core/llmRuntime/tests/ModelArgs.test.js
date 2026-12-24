@@ -543,3 +543,62 @@ test('moe-cache-mib accepts the b13656 auto value for expert models', () => {
         { host: '127.0.0.1', port: 1 });
     assert.ok(dense.indexOf('--moe-cache-mib') === -1);
 });
+
+test("emits the context, load, placement and RoPE options for real values", () => {
+    const g = {
+        contextShift: "on", warmup: "off", checkTensors: true, repack: "off",
+        opOffload: "on", numa: "distribute", noHost: true, rpcServers: "h:50052",
+        kvUnifiedPerSlot: 16384, ropeScaling: "yarn", ropeScale: 4, ropeFreqBase: 5000000,
+        ropeFreqScale: 0.25, yarnOrigCtx: 32768, yarnExtFactor: -1,
+        yarnAttnFactor: 1.75, yarnBetaSlow: 32, yarnBetaFast: 0.5
+    };
+    const args = ModelArgs.buildModelArgs({}, g);
+    for (const a of ["--context-shift", "--no-warmup", "--check-tensors", "--no-repack",
+        "--op-offload", "--numa", "distribute", "--no-host", "--rpc", "h:50052",
+        "--kv-unified-per-slot", "16384", "--rope-scaling", "yarn", "--rope-scale", "4",
+        "--rope-freq-base", "5000000", "--rope-freq-scale", "0.25", "--yarn-orig-ctx", "32768",
+        "--yarn-ext-factor", "-1", "--yarn-attn-factor", "1.75", "--yarn-beta-slow", "32",
+        "--yarn-beta-fast", "0.5"]) {
+        assert.ok(args.indexOf(a) !== -1, "expected " + a);
+    }
+    // Resting values emit nothing.
+    const rest = ModelArgs.buildModelArgs({}, {
+        contextShift: null, warmup: null, checkTensors: false, repack: null, opOffload: null,
+        numa: null, noHost: false, rpcServers: null, kvUnifiedPerSlot: null, ropeScaling: null,
+        ropeScale: null, ropeFreqBase: null, ropeFreqScale: null, yarnOrigCtx: null,
+        yarnExtFactor: null, yarnAttnFactor: null, yarnBetaSlow: null, yarnBetaFast: null
+    });
+    for (const f of ["--context-shift", "--no-warmup", "--check-tensors", "--no-repack",
+        "--op-offload", "--numa", "--no-host", "--rpc", "--kv-unified-per-slot",
+        "--rope-scaling", "--rope-scale", "--rope-freq-base", "--rope-freq-scale",
+        "--yarn-orig-ctx", "--yarn-ext-factor", "--yarn-attn-factor", "--yarn-beta-slow",
+        "--yarn-beta-fast"]) {
+        assert.ok(rest.indexOf(f) === -1, "resting must not emit " + f);
+    }
+});
+
+test("emits the b13656 per-model additions with their gates", () => {
+    const vision = { id: "v", modelPath: "/v.gguf", mmprojPath: "/mm.gguf",
+        mmprojDevice: "Vulkan0", mtmdBatchMaxTokens: 512,
+        controlVector: "/cv/a.gguf,/cv/b.gguf", grammarFile: "/g.gbnf" };
+    const args = ModelArgs.buildModelArgs(vision, { host: "127.0.0.1", port: 1 });
+    for (const a of ["--mmproj-device", "Vulkan0", "--mtmd-batch-max-tokens", "512",
+        "--control-vector", "/cv/a.gguf,/cv/b.gguf", "--grammar-file", "/g.gbnf"]) {
+        assert.ok(args.indexOf(a) !== -1, "expected " + a);
+    }
+    // Without a projector the projector-only args stay away.
+    const noVision = ModelArgs.buildModelArgs({ id: "n", modelPath: "/n.gguf",
+        mmprojDevice: "CUDA0", mtmdBatchMaxTokens: 512 }, { host: "127.0.0.1", port: 1 });
+    assert.ok(noVision.indexOf("--mmproj-device") === -1);
+    assert.ok(noVision.indexOf("--mtmd-batch-max-tokens") === -1);
+    // Draft thread tuning rides only with a paired draft.
+    const draft = { id: "d", modelPath: "/d.gguf", draftPath: "/draft.gguf",
+        specDraftPrio: -1, specDraftPoll: 1 };
+    const dArgs = ModelArgs.buildModelArgs(draft, { host: "127.0.0.1", port: 1 });
+    assert.ok(dArgs.indexOf("--spec-draft-prio") !== -1 && dArgs.indexOf("-1") !== -1);
+    assert.ok(dArgs.indexOf("--spec-draft-poll") !== -1 && dArgs.indexOf("1") !== -1);
+    const noDraft = ModelArgs.buildModelArgs({ id: "x", modelPath: "/x.gguf",
+        specDraftPrio: -1, specDraftPoll: 1 }, { host: "127.0.0.1", port: 1 });
+    assert.ok(noDraft.indexOf("--spec-draft-prio") === -1);
+    assert.ok(noDraft.indexOf("--spec-draft-poll") === -1);
+});

@@ -347,6 +347,49 @@ dead tokens out of the context.</p>
 (<code>--moe-cache-mib auto</code>, b13656): the build then sizes the cache from the free VRAM
 after the fit instead of using the automatic placement's estimate. On older runtime builds the
 value stays stored but is not sent, like every option above.</p>
+<p><b>Further b13656 additions, grouped by what they do.</b> <i>When the context runs out:</i>
+<b>Local runtime context shift on overflow</b> (<code>--context-shift</code>, build default
+off) drops the oldest tokens and continues instead of refusing - for translation, refusing is
+the safe default. <i>At load:</i> <b>warmup run</b> (<code>--warmup</code>, default on),
+<b>check model tensors at load</b> (<code>--check-tensors</code>, validates tensor contents at
+the cost of a slower load) and <b>weight repacking</b> (<code>--repack</code>, the build
+decides per hardware). <i>Placement and hardware:</i> <b>offload host operations to device</b>
+(<code>--op-offload</code>), <b>NUMA strategy</b> (<code>--numa</code>, multi-socket CPUs
+only), <b>bypass host buffer</b> (<code>--no-host</code>, AMD Vulkan iGPUs), and
+<b>RPC servers</b> (<code>--rpc</code>, multi-machine distributed inference - the remote
+machines must run the same build's llama-rpc-server themselves). <i>Parallel slots:</i>
+<b>context per parallel slot</b> (<code>--kv-unified-per-slot</code>) guarantees each
+concurrent request a slice of a unified cache. <i>Context extension beyond the trained
+context:</i> the <b>RoPE</b> family (<code>--rope-scaling</code>, <code>--rope-scale</code>,
+<code>--rope-freq-base</code>, <code>--rope-freq-scale</code>) and the five <b>YaRN</b> values
+(<code>--yarn-orig-ctx</code>, <code>--yarn-ext-factor</code>, <code>--yarn-attn-factor</code>,
+<code>--yarn-beta-slow</code>, <code>--yarn-beta-fast</code>) override the model's metadata -
+forcing a method the model was not trained for degrades quality silently, so leave the family
+empty unless you know the model tolerates it.</p>
+<p><b>Reasoning levels are reported to clients.</b> When a model is served, the runtime
+reads which reasoning efforts its own chat template accepts (llama.cpp renders the template
+per level and lists the ones that change the prompt) and reports them on
+<code>/v1/models</code>: <code>reasoning_effort_levels</code> (e.g.
+<code>["low","high"]</code> on an Inkling 2 model), <code>reasoning_effort_rejected</code>,
+and a <code>reasoning</code> object with the capability flags. Any OpenAI-compatible client
+can read that and send <code>reasoning_effort</code> in a level the model actually accepts.
+The levels stay reported after a model is unloaded (they are a property of the file), and a
+model that has never been loaded reports <code>null</code> levels until its first load.</p>
+<p>The runtime also <b>maps requests onto what the model accepts</b>: a harness that asks for
+<code>reasoning_effort: "medium"</code> on a model that only distinguishes
+<code>low</code>/<code>high</code> receives the nearest supported level (ties resolve to the
+lower one) instead of a dropped value or the model's unasked default. A refusal
+(<code>reasoning_effort: "none"</code> or a thinking-object off) still always wins, and the
+model's thinking-start token is barred so "no thinking" holds whatever the template does.</p>
+<p><b>Per-model additions</b> (per-model panel): <b>Projector device</b>
+(<code>--mmproj-device</code>) and <b>vision encode batch</b>
+(<code>--mtmd-batch-max-tokens</code>) for vision models, <b>control vectors</b>
+(<code>--control-vector</code>, only use vectors made for exactly that model), a per-model
+<b>grammar file</b> (<code>--grammar-file</code>, GBNF - it constrains EVERY completion of
+that model and the engine cannot override it per request, so it silently breaks translations
+if used carelessly), and <b>draft thread priority / polling</b>
+(<code>--spec-draft-prio</code>, <code>--spec-draft-poll</code>) to tune the paired draft's
+threads separately from the target's.</p>
 <p><b>All of these are new with the b13559 runtime build.</b> If you switch the
 <a href="#runtime-build">runtime build</a> to an older one (or any payload that lacks a flag),
 the option stays in place but is not sent - its description then carries the

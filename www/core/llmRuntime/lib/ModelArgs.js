@@ -107,6 +107,24 @@ function buildModelArgs(entry, globals, capabilities) {
     // for a model that actually carries a projector, and only for the explicit opt-out -
     // "on" is the flag's own default and needs no argument.
     if (model.mmprojPath && model.mmprojOffload === false && known("--no-mmproj-offload")) args.push("--no-mmproj-offload");
+    // Vision projector placement override (b13656 --mmproj-device); only for a model that
+    // actually carries a projector, like the offload opt-out above.
+    if (model.mmprojPath && known("--mmproj-device")) push(args, "--mmproj-device", model.mmprojDevice);
+    // Vision image encoding batch size (tokens per encode batch).
+    if (model.mmprojPath && Number.isInteger(model.mtmdBatchMaxTokens) && model.mtmdBatchMaxTokens > 0 &&
+        known("--mtmd-batch-max-tokens")) {
+        push(args, "--mtmd-batch-max-tokens", model.mtmdBatchMaxTokens);
+    }
+    // Per-model grammar file (GBNF): constrains EVERY completion this child serves - the
+    // engine's own per-request settings cannot override it, which the option's description
+    // warns about.
+    push(args, "--grammar-file", model.grammarFile);
+    // Control vectors applied on top of the base model (comma-separated GGUF files).
+    push(args, "--control-vector", model.controlVector);
+    // Draft thread tuning (the DFlash2/n-gram draft runs inside this child's process):
+    // priority -1..3 and the polling switch, exactly like the target's --prio/--poll above.
+    if (model.draftPath && known("--spec-draft-prio")) push(args, "--spec-draft-prio", model.specDraftPrio);
+    if (model.draftPath && known("--spec-draft-poll")) push(args, "--spec-draft-poll", model.specDraftPoll);
     // Per-image token caps for dynamic-resolution vision models. Only a real positive size is
     // sent; anything else reads the model's own default.
     if (Number.isInteger(model.imageMinTokens) && model.imageMinTokens > 0) push(args, "--image-min-tokens", model.imageMinTokens);
@@ -263,6 +281,33 @@ function buildModelArgs(entry, globals, capabilities) {
     // emitted only for a real value and dropped by the capability filter on older payloads.
     push(args, "--kv-offload-dir", g.kvOffloadDir);
     push(args, "--prompt-hints", g.promptHints);
+    // Context overflow policy, warmup, tensor checks, weight repacking, op offload, NUMA,
+    // host-buffer bypass, RPC workers and the per-slot context limit: load/server-level
+    // behaviour the b13656 build exposes. All value-or-nothing like the options above.
+    if (g.contextShift === "on" && known("--context-shift")) args.push("--context-shift");
+    if (g.contextShift === "off" && known("--context-shift")) args.push("--no-context-shift");
+    if (g.warmup === "on" && known("--warmup")) args.push("--warmup");
+    if (g.warmup === "off" && known("--warmup")) args.push("--no-warmup");
+    if (g.checkTensors === true && known("--check-tensors")) args.push("--check-tensors");
+    if (g.repack === "on" && known("--repack")) args.push("--repack");
+    if (g.repack === "off" && known("--repack")) args.push("--no-repack");
+    if (g.opOffload === "on" && known("--op-offload")) args.push("--op-offload");
+    if (g.opOffload === "off" && known("--op-offload")) args.push("--no-op-offload");
+    push(args, "--numa", g.numa);
+    if (g.noHost === true && known("--no-host")) args.push("--no-host");
+    push(args, "--rpc", g.rpcServers);
+    push(args, "--kv-unified-per-slot", g.kvUnifiedPerSlot);
+    // RoPE / YaRN context extension. Values travel as given; everything unset keeps the
+    // model's own metadata.
+    push(args, "--rope-scaling", g.ropeScaling);
+    push(args, "--rope-scale", g.ropeScale);
+    push(args, "--rope-freq-base", g.ropeFreqBase);
+    push(args, "--rope-freq-scale", g.ropeFreqScale);
+    push(args, "--yarn-orig-ctx", g.yarnOrigCtx);
+    push(args, "--yarn-ext-factor", g.yarnExtFactor);
+    push(args, "--yarn-attn-factor", g.yarnAttnFactor);
+    push(args, "--yarn-beta-slow", g.yarnBetaSlow);
+    push(args, "--yarn-beta-fast", g.yarnBetaFast);
     // The unified/plain KV pair and the offload pair are gated on the positive flag's name:
     // a build that knows neither member gets neither, so the argv never names an unknown flag.
     if (known("--kv-unified")) args.push(g.kvUnified === false ? "--no-kv-unified" : "--kv-unified");

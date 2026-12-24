@@ -633,7 +633,7 @@ test("a request that refuses reasoning is forwarded unchanged", async (t) => {
     assert.strictEqual(echo.body, payload, "an explicit refusal must be forwarded byte-for-byte");
 });
 
-test("a tier the model does not accept is dropped and the answer still arrives", async (t) => {
+test("a tier the model does not accept is mapped to the closest accepted one", async (t) => {
     const back = echoBackend();
     await listen(back);
     t.after(() => close(back));
@@ -651,9 +651,11 @@ test("a tier the model does not accept is dropped and the answer still arrives",
     t.after(() => door.stop());
     const echo = await getJson(addr.port, "/v1/chat/completions", "POST",
         { model: "a.gguf", messages: [], reasoning_effort: "high" });
-    assert.strictEqual(echo.status, 200, "dropping a tier must still answer");
+    assert.strictEqual(echo.status, 200, "mapping a tier must still answer");
     const sent = JSON.parse(echo.body);
-    assert.strictEqual(sent.reasoning_effort, undefined, "an unaccepted tier must not reach the child");
+    // "high" sits between medium and xhigh; the tie resolves to the LOWER neighbour, so the
+    // model runs the closest thing it can do to what was asked instead of its own default.
+    assert.strictEqual(sent.reasoning_effort, "medium", "the closest accepted tier must reach the child");
     assert.strictEqual(sent.chat_template_kwargs.enable_thinking, true, "the reasoning intent must survive");
 });
 

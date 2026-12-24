@@ -17,6 +17,8 @@
 // inverse: a request that arrives as a budget alone is read as asking for that tier. Largest
 // first, so the first tier that fits is the highest one the budget covers.
 const TIER_BUDGETS = [["max", 65536], ["high", 16384], ["medium", 4096], ["low", 1024], ["minimal", 256]];
+// The tiers in their natural order, for mapping a requested level onto what a template accepts.
+const TIER_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 // The template validator is plain Jinja. Read the literal list it compares the effort variable
 // against, and only when the shape is unambiguous; anything else yields null, which the caller treats
@@ -176,6 +178,28 @@ function acceptsEffort(level, caps) {
     return true;
 }
 
+// The closest level the template actually accepts, for a requested level it refuses: nearest in
+// tier order, and when two are equally near, the LOWER one (less thinking is the safer default for
+// an effort the model would have spent more on). A level outside the tier order entirely maps to
+// the template's lowest listed level - the conservative end. Null when the accepted set is unknown.
+function nearestEffort(level, caps) {
+    const levels = Array.isArray(caps && caps.efforts) ? caps.efforts : null;
+    if (!levels || !levels.length) return null;
+    const asked = TIER_ORDER.indexOf(level);
+    let best = null;
+    let bestDist = Infinity;
+    for (const candidate of levels) {
+        const ci = TIER_ORDER.indexOf(candidate);
+        const dist = (asked === -1 || ci === -1) ? Infinity : Math.abs(ci - asked);
+        if (dist < bestDist || (dist === bestDist && best !== null &&
+            ci > -1 && TIER_ORDER.indexOf(best) > -1 && ci < TIER_ORDER.indexOf(best))) {
+            best = candidate;
+            bestDist = dist;
+        }
+    }
+    return best;
+}
+
 // Returns { body, changed, droppedEffort }. The body is only ever replaced when something must change;
 // otherwise the original object is returned untouched.
 function normalizeReasoning(body, caps) {
@@ -224,8 +248,19 @@ function normalizeReasoning(body, caps) {
     next.chat_template_kwargs = kwargs;
     if (typeof next.reasoning_effort === "string" && next.reasoning_effort !== "") {
         if (!acceptsEffort(next.reasoning_effort, c)) {
-            delete next.reasoning_effort;
-            out.droppedEffort = true;
+            // A level the template refuses is not simply deleted: the closest accepted level is
+            // sent instead, so a harness that asks for "medium" on a model that only distinguishes
+            // "low"/"high" still gets what the model can do rather than its unasked default. Only
+            // when nothing is known about the accepted set is the level dropped - the bounded
+            // retry then answers from the template's own error.
+            const mapped = nearestEffort(next.reasoning_effort, c);
+            if (mapped && mapped !== next.reasoning_effort) {
+                next.reasoning_effort = mapped;
+                out.mappedEffort = true;
+            } else {
+                delete next.reasoning_effort;
+                out.droppedEffort = true;
+            }
         }
     } else {
         // Asked without a level. A template that reads the effort would otherwise run at its own
@@ -266,4 +301,4 @@ function withoutDefaultOff(caps) {
 }
 
 module.exports = { fromProps, withThinkingToken, normalizeReasoning, withoutDefaultOff, asksForReasoning,
-    refusesReasoning, parseEfforts, tierForBudget };
+    refusesReasoning, parseEfforts, tierForBudget, nearestEffort, TIER_ORDER };

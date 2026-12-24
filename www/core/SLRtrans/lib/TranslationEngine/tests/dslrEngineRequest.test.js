@@ -2302,3 +2302,32 @@ test("the b13656 card options are declared, read on start, routed and capability
               src.indexOf('Enter "auto" (runtime build b13656 or newer)') !== -1,
         "the moe cache field must document the auto value");
 });
+
+test("the context, load, placement and RoPE options are declared, read, routed and noted", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    const wsrc = fs.readFileSync(path.join(__dirname, "..", "DSLRTranslationEngineWrapper.js"), "utf8");
+    const ids = ["runtimeContextShift", "runtimeWarmup", "runtimeCheckTensors", "runtimeRepack",
+        "runtimeOpOffload", "runtimeNuma", "runtimeNoHost", "runtimeRpcServers",
+        "runtimeKvUnifiedPerSlot", "runtimeRopeScaling", "runtimeRopeScale", "runtimeRopeFreqBase",
+        "runtimeRopeFreqScale", "runtimeYarnOrigCtx", "runtimeYarnExtFactor", "runtimeYarnAttnFactor",
+        "runtimeYarnBetaSlow", "runtimeYarnBetaFast"];
+    for (const id of ids) {
+        assert.ok(src.indexOf("id: '" + id + "',") !== -1, id + " must be a declared option");
+        assert.ok(src.indexOf("readOption(wrapper, 'option" + id.charAt(0).toUpperCase() + id.slice(1) + "'") !== -1,
+            id + " must be read in the start handler");
+        assert.ok(wsrc.indexOf("id === '" + id + "'") !== -1, id + " must be routed into the runtime card");
+    }
+    for (const flag of ["--context-shift", "--warmup", "--check-tensors", "--repack",
+        "--op-offload", "--numa", "--no-host", "--rpc", "--kv-unified-per-slot", "--rope-scaling",
+        "--rope-scale", "--rope-freq-base", "--rope-freq-scale", "--yarn-orig-ctx",
+        "--yarn-ext-factor", "--yarn-attn-factor", "--yarn-beta-slow", "--yarn-beta-fast"]) {
+        assert.ok(src.indexOf("'" + flag + "'") !== -1, "capability note flag missing: " + flag);
+    }
+    // Per-model b13656 fields in the panel: entries, coercion special-cases and gates.
+    for (const field of ["mmprojDevice", "controlVector", "grammarFile", "mtmdBatchMaxTokens",
+        "specDraftPrio", "specDraftPoll"]) {
+        assert.ok(src.indexOf('field: "' + field + '", key: "rtProfile_' + field + '"') !== -1,
+            field + " must have a panel entry");
+    }
+    assert.match(src, /key === "specDraftPrio" \|\| key === "specDraftPoll"/);
+});

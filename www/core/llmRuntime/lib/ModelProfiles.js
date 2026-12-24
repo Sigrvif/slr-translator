@@ -26,6 +26,10 @@ const DEFAULTS = {
     nCpuFfn: "", swaFull: false, extraShards: "", lora: "", overrideKv: "",
     kvResident: "",
     mmprojOffload: true, imageMinTokens: "", imageMaxTokens: "",
+    // b13656 additions: vision projector device, per-model grammar, vision encode batch, and
+    // the draft's own thread tuning (priority -1..3, polling 0/1). Blank keeps the default.
+    mmprojDevice: "", controlVector: "", grammarFile: "", mtmdBatchMaxTokens: "",
+    specDraftPrio: "", specDraftPoll: "",
     specTypeOverride: null,
     ngramSizeM: "", ngramSizeN: "", ngramMinHits: "",
     ngramModMin: "", ngramModMax: "", ngramModMatch: "",
@@ -156,6 +160,15 @@ function validate(profile, info) {
     // empty (or a cleared field) keeps the flag unemitted. b13656 adds the "auto" value: the
     // build then sizes the cache from the free VRAM after the fit.
     if (merged.moeCacheMib !== "auto" && !positiveIntOrEmpty(merged.moeCacheMib)) errors.push("MoE GPU cache must be \"auto\" or a whole number above zero");
+    if (!positiveIntOrEmpty(merged.mtmdBatchMaxTokens)) errors.push("vision encode batch must be a whole number above zero");
+    const draftPrio = merged.specDraftPrio;
+    if (draftPrio !== "" && !(Number.isInteger(draftPrio) && draftPrio >= -1 && draftPrio <= 3)) {
+        errors.push("draft thread priority must be between -1 and 3");
+    }
+    const draftPoll = merged.specDraftPoll;
+    if (draftPoll !== "" && !(Number.isInteger(draftPoll) && draftPoll >= 0 && draftPoll <= 1)) {
+        errors.push("draft polling must be 0 or 1");
+    }
     const effectiveBatch = Number.isInteger(merged.batchSize) && merged.batchSize > 0 ? merged.batchSize : 2048;
     if (Number.isInteger(merged.ubatchSize) && merged.ubatchSize > effectiveBatch) {
         errors.push("physical batch size (" + merged.ubatchSize + ") is larger than the logical batch size (" + effectiveBatch + ")");

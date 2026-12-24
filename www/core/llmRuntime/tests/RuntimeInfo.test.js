@@ -82,3 +82,30 @@ test("a profile's forced mmprojId advertises the image modality", () => {
     // The default "auto" keeps the detected projector.
     assert.deepStrictEqual(profileModel({}).architecture.input_modalities, ["text", "image"]);
 });
+
+test("the models list reports reasoning levels per model, kept after unload", () => {
+    const entries = [
+        { id: "a.gguf", contextLengthTrain: 262144, hasVision: false },
+        { id: "b.gguf", contextLengthTrain: 40960 }
+    ];
+    const reasoning = {
+        "a.gguf": { supportsEffort: true, efforts: ["low", "high"], rejected: ["minimal", "medium"],
+            off: false, thinkingToken: 78001 }
+    };
+    const list = RuntimeInfo.buildModelsList(entries, [], reasoning);
+    const a = list.data[0];
+    assert.deepStrictEqual(a.reasoning_effort_levels, ["low", "high"]);
+    assert.deepStrictEqual(a.reasoning_effort_rejected, ["minimal", "medium"]);
+    assert.strictEqual(a.reasoning.supports_reasoning_effort, true);
+    assert.strictEqual(a.reasoning.can_disable_thinking, true);
+    // Never loaded: the fields exist and say "unknown", not "none".
+    const b = list.data[1];
+    assert.strictEqual(b.reasoning_effort_levels, null);
+    assert.strictEqual(b.reasoning.supports_reasoning_effort, false);
+    assert.strictEqual(b.reasoning.can_disable_thinking, false);
+    // No reasoning map at all: the fields still exist (additive by construction).
+    const bareList = RuntimeInfo.buildModelsList(entries, []);
+    const bare = bareList.data[0];
+    assert.strictEqual(bare.reasoning_effort_levels, null);
+    assert.ok("reasoning" in bare);
+});

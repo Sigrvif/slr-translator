@@ -76,7 +76,19 @@ const KNOWN_FLAGS = [
     "--chat-input-special", "--no-chat-input-special",
     "--service-sock",
     // b13656 additions (sparse-attention KV in a host-mapped file; tool-choice prompt hints).
-    "--kv-offload-dir", "--prompt-hints"
+    "--kv-offload-dir", "--prompt-hints",
+    // Context overflow, load-time and placement behaviour; RoPE/YaRN context extension.
+    "--context-shift", "--no-context-shift",
+    "--warmup", "--no-warmup", "--check-tensors",
+    "--repack", "--no-repack", "--op-offload", "--no-op-offload",
+    "--numa", "--no-host", "--rpc", "--kv-unified-per-slot",
+    "--rope-scaling", "--rope-scale", "--rope-freq-base", "--rope-freq-scale",
+    "--yarn-orig-ctx", "--yarn-ext-factor", "--yarn-attn-factor",
+    "--yarn-beta-slow", "--yarn-beta-fast",
+    // Vision projector placement and batch; draft thread tuning; per-model grammar.
+    "--mmproj-device", "--mtmd-batch-max-tokens",
+    "--spec-draft-prio", "--spec-draft-poll",
+    "--control-vector", "--grammar-file"
 ];
 
 // Which llama.cpp line a runtime tag belongs to. The Unsloth mix releases are named

@@ -257,6 +257,27 @@ function applyProfile(entry, profile) {
     // The vision projector follows --device by default; the explicit opt-out keeps it on the
     // CPU (emitted only when the model actually carries a projector).
     if (profile.mmprojOffload === false) out.mmprojOffload = false;
+    // b13656 per-model additions. The projector device travels only beside a projector; the
+    // vision batch only as a positive count; the draft thread tuning only with a paired
+    // draft (ModelArgs gates the arguments the same way).
+    if (typeof profile.mmprojDevice === "string" && profile.mmprojDevice.trim() !== "") {
+        out.mmprojDevice = profile.mmprojDevice.trim();
+    }
+    if (typeof profile.controlVector === "string" && profile.controlVector.trim() !== "") {
+        out.controlVector = profile.controlVector.trim();
+    }
+    if (typeof profile.grammarFile === "string" && profile.grammarFile.trim() !== "") {
+        out.grammarFile = profile.grammarFile.trim();
+    }
+    if (Number.isInteger(profile.mtmdBatchMaxTokens) && profile.mtmdBatchMaxTokens > 0) {
+        out.mtmdBatchMaxTokens = profile.mtmdBatchMaxTokens;
+    }
+    if (Number.isInteger(profile.specDraftPrio) && profile.specDraftPrio >= -1 && profile.specDraftPrio <= 3) {
+        out.specDraftPrio = profile.specDraftPrio;
+    }
+    if (Number.isInteger(profile.specDraftPoll) && profile.specDraftPoll >= 0 && profile.specDraftPoll <= 1) {
+        out.specDraftPoll = profile.specDraftPoll;
+    }
     // Per-image token caps for dynamic-resolution vision models; blank keeps the model's own.
     if (Number.isInteger(profile.imageMinTokens) && profile.imageMinTokens > 0) out.imageMinTokens = profile.imageMinTokens;
     if (Number.isInteger(profile.imageMaxTokens) && profile.imageMaxTokens > 0) out.imageMaxTokens = profile.imageMaxTokens;
@@ -849,6 +870,40 @@ function buildStartConfig(opts) {
     const kvOffloadDir = typeof settings.kvOffloadDir === "string" ? settings.kvOffloadDir.trim() : "";
     patch.kvOffloadDir = kvOffloadDir !== "" ? kvOffloadDir : null;
     patch.promptHints = tri(settings.promptHints);
+    // Context overflow / load-time / placement / RoPE-YaRN options (b13656 surface). Same
+    // conventions as above: always on the patch, null/false = build default; junk folds to
+    // null instead of being refused.
+    patch.contextShift = tri(settings.contextShift);
+    patch.warmup = tri(settings.warmup);
+    patch.checkTensors = settings.checkTensors === true || settings.checkTensors === "true";
+    patch.repack = tri(settings.repack);
+    patch.opOffload = tri(settings.opOffload);
+    patch.numa = settings.numa === "distribute" || settings.numa === "isolate" || settings.numa === "numactl"
+        ? settings.numa : null;
+    patch.noHost = settings.noHost === true || settings.noHost === "true";
+    const rpcServers = typeof settings.rpcServers === "string" ? settings.rpcServers.trim() : "";
+    patch.rpcServers = rpcServers !== "" ? rpcServers : null;
+    const kvUnifiedPerSlot = parseInt(settings.kvUnifiedPerSlot, 10);
+    patch.kvUnifiedPerSlot = isFinite(kvUnifiedPerSlot) && kvUnifiedPerSlot > 0 ? kvUnifiedPerSlot : null;
+    const ropeScaling = typeof settings.ropeScaling === "string" ? settings.ropeScaling.trim() : "";
+    patch.ropeScaling = ropeScaling === "none" || ropeScaling === "linear" || ropeScaling === "yarn"
+        ? ropeScaling : null;
+    const num = (raw) => {
+        if (typeof raw === "number") return isFinite(raw) ? raw : null;
+        if (typeof raw !== "string" || raw.trim() === "") return null;
+        const n = Number(raw);
+        return isFinite(n) ? n : null;
+    };
+    const posNum = (raw) => { const n = num(raw); return n !== null && n > 0 ? n : null; };
+    const posInt = (raw) => { const n = parseInt(raw, 10); return isFinite(n) && n > 0 ? n : null; };
+    patch.ropeScale = posNum(settings.ropeScale);
+    patch.ropeFreqBase = posNum(settings.ropeFreqBase);
+    patch.ropeFreqScale = posNum(settings.ropeFreqScale);
+    patch.yarnOrigCtx = posInt(settings.yarnOrigCtx);
+    patch.yarnExtFactor = num(settings.yarnExtFactor);
+    patch.yarnAttnFactor = num(settings.yarnAttnFactor);
+    patch.yarnBetaSlow = num(settings.yarnBetaSlow);
+    patch.yarnBetaFast = num(settings.yarnBetaFast);
 
     return {
         managerConfigPatch: patch,

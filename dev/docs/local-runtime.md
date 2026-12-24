@@ -132,3 +132,20 @@ the runtime. An incomplete pack is reported and the base runtime still starts.
 - On `auto`, a backend that cannot start on this machine — the pack is missing, no matching
   device, or a kernel failure the driver reports — is skipped in favour of the next one. A named
   backend is strict: the start fails and says what is missing.
+
+
+## Reasoning capability reporting and level mapping (v3.100)
+
+`lib/ReasoningCaps.js` reads the served model's own reasoning capabilities from its /props
+document: `chat_template_caps.supports_reasoning_effort`, the server-rendered
+`reasoning_effort_levels` / `reasoning_effort_rejected` lists, and - as the fallback for older
+builds - the levels parsed from the template's own effort validator (`parseEfforts`). These
+are reported per model on `/v1/models` (`reasoning_effort_levels`,
+`reasoning_effort_rejected`, `reasoning`) and survive unloads
+(`RuntimeManager._reasoningCapsLast`), because they are a property of the model file.
+
+A request that names an effort the template refuses is mapped onto the closest accepted level
+(`nearestEffort`, tier order minimal < low < medium < high < xhigh < max, ties resolve to the
+lower one) instead of being dropped; only a level with no tier information at all is dropped
+to the bounded retry. Refusals always win, and "no thinking" is additionally enforced by
+barring the template's thinking-start token (`ThinkingMarker`).
