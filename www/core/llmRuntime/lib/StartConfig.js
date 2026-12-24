@@ -223,7 +223,9 @@ function applyProfile(entry, profile) {
     // for a model that actually has experts: llama.cpp refuses the whole start on a dense model
     // ("MoE cache requires a MoE model", measured on b12110), so a stored value on a dense
     // model is dropped here rather than persisted into a server that cannot come up.
-    if (entry.expertCount > 0 && Number.isInteger(profile.moeCacheMib) && profile.moeCacheMib > 0) {
+    if (entry.expertCount > 0 &&
+        (profile.moeCacheMib === "auto" || (Number.isInteger(profile.moeCacheMib) && profile.moeCacheMib > 0))) {
+        // "auto" (b13656): the build sizes the cache from the free VRAM after the fit.
         out.moeCacheMib = profile.moeCacheMib;
     }
     // A draft probability threshold of 0 is meaningful (it is the flag's own default), so the key is
@@ -844,6 +846,9 @@ function buildStartConfig(opts) {
     patch.chatInputSpecial = tri(settings.chatInputSpecial);
     const serviceSock = typeof settings.serviceSock === "string" ? settings.serviceSock.trim() : "";
     patch.serviceSock = serviceSock !== "" ? serviceSock : null;
+    const kvOffloadDir = typeof settings.kvOffloadDir === "string" ? settings.kvOffloadDir.trim() : "";
+    patch.kvOffloadDir = kvOffloadDir !== "" ? kvOffloadDir : null;
+    patch.promptHints = tri(settings.promptHints);
 
     return {
         managerConfigPatch: patch,

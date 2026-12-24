@@ -12,7 +12,7 @@ function lib(name) { return require(nwPath.join(addonDir, "lib", name)); }
 // option can point the app at any OTHER installed tag (a ggml-org upstream cut beside this
 // one, say) without touching this pin: the pin is what ships, what a fresh install starts
 // on, and what the updater bumps.
-var RUNTIME_VERSION = "b13559-mix-79559e3";
+var RUNTIME_VERSION = "b13656-mix-d67e382";
 
 // Matches RuntimeManager.DEFAULT_CONFIG.port. Kept here so a blank option restores the shipped
 // default explicitly instead of leaving a previous start's port in place. The settings mapping
@@ -1262,6 +1262,8 @@ function startLocalInner(opts) {
         kvUnifiedPreempt: cfg.managerConfigPatch.kvUnifiedPreempt,
         chatInputSpecial: cfg.managerConfigPatch.chatInputSpecial,
         serviceSock: cfg.managerConfigPatch.serviceSock,
+        kvOffloadDir: cfg.managerConfigPatch.kvOffloadDir,
+        promptHints: cfg.managerConfigPatch.promptHints,
         // The server-level reasoning choice is recorded like every other server-level option, so
         // an auto-start replay (and the console launcher reading the same file) resolves the
         // user's Auto/On instead of StartConfig's "off" fallback. Without this the choice was

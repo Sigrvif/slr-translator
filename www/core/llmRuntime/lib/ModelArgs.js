@@ -179,7 +179,9 @@ function buildModelArgs(entry, globals, capabilities) {
     // kills a dense model's server before it listens) - the option is always visible in the
     // panel, so a dense model must silently ignore a stored value exactly like the MoE switches.
     // Upstream's default is 0 = disabled, so only a real positive size is ever sent.
-    if (model.expertCount > 0 && Number.isInteger(model.moeCacheMib) && model.moeCacheMib > 0) {
+    if (model.expertCount > 0 &&
+        (model.moeCacheMib === "auto" || (Number.isInteger(model.moeCacheMib) && model.moeCacheMib > 0))) {
+        // "auto" (b13656) sizes the cache from the free VRAM after the fit; a number is sent as-is.
         push(args, "--moe-cache-mib", model.moeCacheMib);
     }
     // The share of MoE-cache misses the CPU computes from its own experts instead of uploading
@@ -256,6 +258,11 @@ function buildModelArgs(entry, globals, capabilities) {
     if (g.chatInputSpecial === "on" && known("--chat-input-special")) args.push("--chat-input-special");
     if (g.chatInputSpecial === "off" && known("--chat-input-special")) args.push("--no-chat-input-special");
     push(args, "--service-sock", g.serviceSock);
+    // Sparse-attention KV paged to a host-mapped file (Linux/macOS only, errors on unsupported
+    // models) and the tool-choice prompt hints ([on|off], default on). Both b13656 additions,
+    // emitted only for a real value and dropped by the capability filter on older payloads.
+    push(args, "--kv-offload-dir", g.kvOffloadDir);
+    push(args, "--prompt-hints", g.promptHints);
     // The unified/plain KV pair and the offload pair are gated on the positive flag's name:
     // a build that knows neither member gets neither, so the argv never names an unknown flag.
     if (known("--kv-unified")) args.push(g.kvUnified === false ? "--no-kv-unified" : "--kv-unified");

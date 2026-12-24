@@ -99,6 +99,8 @@ const DEFAULT_CONFIG = {
     kvUnifiedPreempt: null,
     chatInputSpecial: null,
     serviceSock: null,
+    kvOffloadDir: null,
+    promptHints: null,
     slotSavePath: null,
     // Server-level arguments each model's own child receives. flash-attn is on in the shipped
     // settings; prompt caching and idle-slot caching are always requested; cacheReuseChunk is
@@ -619,7 +621,9 @@ class RuntimeManager {
             preemptRecompute: c.preemptRecompute === "on" || c.preemptRecompute === "off" ? c.preemptRecompute : null,
             kvUnifiedPreempt: c.kvUnifiedPreempt === "on" || c.kvUnifiedPreempt === "off" ? c.kvUnifiedPreempt : null,
             chatInputSpecial: c.chatInputSpecial === "on" || c.chatInputSpecial === "off" ? c.chatInputSpecial : null,
-            serviceSock: typeof c.serviceSock === "string" && c.serviceSock.trim() !== "" ? c.serviceSock.trim() : null
+            serviceSock: typeof c.serviceSock === "string" && c.serviceSock.trim() !== "" ? c.serviceSock.trim() : null,
+            kvOffloadDir: typeof c.kvOffloadDir === "string" && c.kvOffloadDir.trim() !== "" ? c.kvOffloadDir.trim() : null,
+            promptHints: c.promptHints === "on" || c.promptHints === "off" ? c.promptHints : null
         };
     }
 

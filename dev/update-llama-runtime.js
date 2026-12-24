@@ -366,7 +366,25 @@ function buildPackInto(staging, fetchScript, spec, ctx) {
     // the identical 12.4 companion of the previous build had worked. NVIDIA's own 12.8
     // redistribution of the same DLL is the fix: the archive is pinned by hash, the staged
     // companion DLL is replaced, and the descriptor's hash is re-pointed before anything is
-    // verified or archived. cublas/cublasLt stay from the companion and resolve.
+    // verified or archived.
+    //
+    // b13656: upstream stopped bundling the CUDA runtime in its CUDA archives (release notes:
+    // "CUDA archives other than windows-arm64 do not include the CUDA runtime"). The ggml-org
+    // Windows companion still carries cublas/cublasLt, but of the CUDA 12.4 generation while
+    // the backend is a CUDA 12.8 build - so those two are replaced from NVIDIA's own 12.8
+    // redistribution as well (pip wheels nvidia-cuda-runtime-cu12==12.8.90 and
+    // nvidia-cublas-cu12==12.8.4.1, extracted under <root>/bin/cu12-redist; SLR_CUBLAS_REDIST
+    // moves the folder), pinned by hash exactly like the cudart above. The Linux companion of
+    // the same release ships same-build libraries and needs none of this. The hashes are
+    // pinned here for this cut; the Linux pod formalizes them in PackPlan afterwards.
+    const NVIDIA_CUBLAS_REDIST = [
+        { dll: "cublas64_12.dll",
+          file: "cublas12/nvidia/cublas/bin/cublas64_12.dll",
+          sha256: "9513540e4ec4c51ee9e7304138c2cc255c29a8c181f9e80c38efa25738becd99" },
+        { dll: "cublasLt64_12.dll",
+          file: "cublas12/nvidia/cublas/bin/cublasLt64_12.dll",
+          sha256: "b199d1ff892a81b7fd3d57ba1781549609b41500b36008fef326038393ad46c7" }
+    ];
     if (spec.os === "win" && spec.backend === "cuda") {
         const redist = PackPlan.NVIDIA_CUDART_REDIST;
         const nvidiaArchive = path.join(staging, "nvidia-cudart.zip");
@@ -381,6 +399,24 @@ function buildPackInto(staging, fetchScript, spec, ctx) {
         }
         fs.copyFileSync(dll, path.join(stagingTagDir, spec.platform, redist.dll));
         descriptor.files[redist.dll] = redist.dllSha256;
+        const cublasDir = process.env.SLR_CUBLAS_REDIST ||
+            path.join(path.resolve(arg("root", path.join(__dirname, "..", ".."))), "bin", "cu12-redist");
+        for (const item of NVIDIA_CUBLAS_REDIST) {
+            const itemFile = path.join(cublasDir, item.file);
+            if (!fs.existsSync(itemFile)) {
+                throw new Error(`${archiveLabel(spec)}: NVIDIA's CUDA 12.8 redistribution for ${item.dll} was not found at ${itemFile}. ` +
+                    `b13656's CUDA archives ship no CUDA runtime and the ggml-org companion only has the 12.4 cublas, so this pack ` +
+                    `needs the 12.8 DLLs (pip download nvidia-cublas-cu12==12.8.4.1, extracted under bin/cu12-redist) to be usable. ` +
+                    `Set SLR_CUBLAS_REDIST to move the folder.`);
+            }
+            const itemGot = crypto.createHash("sha256").update(fs.readFileSync(itemFile)).digest("hex");
+            if (itemGot !== item.sha256) {
+                throw new Error(`${archiveLabel(spec)}: NVIDIA's ${item.dll} does not match the pinned hash\n  got:    ${itemGot}\n  wanted: ${item.sha256}`);
+            }
+            fs.copyFileSync(itemFile, path.join(stagingTagDir, spec.platform, item.dll));
+            descriptor.files[item.dll] = item.sha256;
+            log(archiveLabel(spec), `${item.dll} replaced with NVIDIA's CUDA 12.8 redistribution (${item.sha256.slice(0, 12)}…)`);
+        }
         fs.writeFileSync(path.join(stagingTagDir, "packs", descriptorFile), JSON.stringify(descriptor, null, 2));
         fs.rmSync(extracted, { recursive: true, force: true });
         fs.rmSync(nvidiaArchive, { force: true });

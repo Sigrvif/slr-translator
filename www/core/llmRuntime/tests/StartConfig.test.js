@@ -83,7 +83,9 @@ test("maps the recorded settings onto a manager config patch without touching an
         preemptRecompute: null,
         kvUnifiedPreempt: null,
         chatInputSpecial: null,
-        serviceSock: null
+        serviceSock: null,
+        kvOffloadDir: null,
+        promptHints: null
     });
     // The cache type and the expert override moved from the manager patch to the entry.
     assert.strictEqual("cacheTypeK" in cfg.managerConfigPatch, false);
@@ -1195,4 +1197,17 @@ test("an explicit path and size win over the disk cache defaults", () => {
     assert.strictEqual(p.cacheDisk, "/mnt/fastdrive/pc");
     assert.strictEqual(p.cacheDiskMaxSizeMiB, 8192);
     assert.strictEqual(p.cacheDiskMinTokens, 256);
+});
+
+// --- b13656 additions -----------------------------------------------------------------------
+test('the b13656 server options normalize onto the patch', () => {
+    const cfg = build({ opts: {
+        kvOffloadDir: ' /tmp/kvpage ', promptHints: 'off'
+    } });
+    const p = cfg.managerConfigPatch;
+    assert.strictEqual(p.kvOffloadDir, '/tmp/kvpage');
+    assert.strictEqual(p.promptHints, 'off');
+    const def = build({ opts: { kvOffloadDir: '', promptHints: 'maybe' } });
+    assert.strictEqual(def.managerConfigPatch.kvOffloadDir, null);
+    assert.strictEqual(def.managerConfigPatch.promptHints, null);
 });

@@ -153,8 +153,9 @@ function validate(profile, info) {
     if (!positiveIntOrEmpty(merged.draftUbatchSize)) errors.push("draft physical batch size must be a whole number above zero");
     if (!positiveIntOrEmpty(merged.kvResident)) errors.push("resident KV window must be a whole number above zero");
     // The MoE GPU cache is off at 0 upstream, so only a positive size is a usable override;
-    // empty (or a cleared field) keeps the flag unemitted.
-    if (!positiveIntOrEmpty(merged.moeCacheMib)) errors.push("MoE GPU cache must be a whole number above zero");
+    // empty (or a cleared field) keeps the flag unemitted. b13656 adds the "auto" value: the
+    // build then sizes the cache from the free VRAM after the fit.
+    if (merged.moeCacheMib !== "auto" && !positiveIntOrEmpty(merged.moeCacheMib)) errors.push("MoE GPU cache must be \"auto\" or a whole number above zero");
     const effectiveBatch = Number.isInteger(merged.batchSize) && merged.batchSize > 0 ? merged.batchSize : 2048;
     if (Number.isInteger(merged.ubatchSize) && merged.ubatchSize > effectiveBatch) {
         errors.push("physical batch size (" + merged.ubatchSize + ") is larger than the logical batch size (" + effectiveBatch + ")");

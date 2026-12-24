@@ -523,3 +523,23 @@ test("the b13559 on/off pairs follow the stored choice and are capability-gated 
     assert.ok(filtered.indexOf("--cache-disk") !== -1);
     assert.ok(filtered.indexOf("--moe-cache-fit") !== -1);
 });
+
+test('emits the b13656 additions only for real values', () => {
+    const args = ModelArgs.buildModelArgs({}, { kvOffloadDir: '/tmp/kv', promptHints: 'off' });
+    assert.ok(args.indexOf('--kv-offload-dir') !== -1 && args.indexOf('/tmp/kv') !== -1);
+    assert.ok(args.indexOf('--prompt-hints') !== -1 && args.indexOf('off') !== -1);
+    const resting = ModelArgs.buildModelArgs({}, { kvOffloadDir: '', promptHints: null });
+    assert.ok(resting.indexOf('--kv-offload-dir') === -1);
+    assert.ok(resting.indexOf('--prompt-hints') === -1);
+});
+
+test('moe-cache-mib accepts the b13656 auto value for expert models', () => {
+    const entry = { id: 'm', modelPath: '/m.gguf', expertCount: 8, moeCacheMib: 'auto' };
+    const args = ModelArgs.buildModelArgs(entry, { host: '127.0.0.1', port: 1 });
+    const at = args.indexOf('--moe-cache-mib');
+    assert.ok(at !== -1);
+    assert.strictEqual(args[at + 1], 'auto');
+    const dense = ModelArgs.buildModelArgs({ id: 'd', modelPath: '/d.gguf', expertCount: 0, moeCacheMib: 'auto' },
+        { host: '127.0.0.1', port: 1 });
+    assert.ok(dense.indexOf('--moe-cache-mib') === -1);
+});

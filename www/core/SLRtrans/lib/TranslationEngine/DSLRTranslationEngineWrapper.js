@@ -2131,6 +2131,7 @@ default: [
                 id === 'runtimeCacheDiskMinTokens' || id === 'runtimeMoeCacheFit' || id === 'runtimePreemptPolicy' ||
                 id === 'runtimePreemptRam' || id === 'runtimePreemptRecompute' || id === 'runtimeKvUnifiedPreempt' ||
                 id === 'runtimeChatInputSpecial' || id === 'runtimeServiceSock' ||
+                id === 'runtimeKvOffloadDir' || id === 'runtimePromptHints' ||
                 id === 'runtimeAutoStart') return { parent: 'localruntime', child: 'general' };
             // The Ask DSLR chat settings card: chat-specific, not translation
             // options, so it keeps its own section right after the runtime card.

@@ -283,6 +283,12 @@ function runtimeProfilePatch(field, raw) {
         return patch;
     }
     if (_EMPTY_INTEGER_PROFILE_FIELDS[key]) {
+        // The MoE GPU cache accepts the literal "auto" (runtime build b13656 sizes it from the
+        // free VRAM after the fit); keep it instead of folding it to a cleared field.
+        if (key === "moeCacheMib" && String(raw).trim() === "auto") {
+            patch[key] = "auto";
+            return patch;
+        }
         var en = _profileInteger(raw);
         // An explicit 0 (or a negative) is not a usable batch size: ModelProfiles.validate's
         // positiveIntOrEmpty only accepts "" or a positive integer, so normalise those to "" and
@@ -1966,6 +1972,27 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             formOptions: { titleMap: { '': 'Default (enabled)', 'on': 'On', 'off': 'Off' } }
         });
 
+        this.optionRuntimeKvOffloadDir = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimeKvOffloadDir',
+            default: '',
+            description: "Keep the K/V of sparse-attention layers in a FILE inside this directory, mapped to host memory (llama.cpp --kv-offload-dir), instead of in device memory: on models whose sparse-attention layers would otherwise claim device memory for cells that are rarely read, this frees that room at the cost of host-RAM accesses when those cells are needed.\n\nLeave empty (the default) to keep the K/V where the runtime puts it. Linux and macOS only - the build rejects the flag elsewhere (on Windows the option stays stored but is not sent, like any flag the active build does not accept). The build errors on models whose attention layers do not support it (Qwen4 QSA models do). The file is created by the runtime; keep the directory on a fast drive.",
+            name: 'Local runtime sparse-attention KV file directory',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS
+        });
+
+        this.optionRuntimePromptHints = new TranslationEngineOption_1.TranslationEngineOption({
+            wrapper: this,
+            id: 'runtimePromptHints',
+            default: '',
+            description: "Whether the build adds tool-choice hints to the chat prompts it assembles (llama.cpp --prompt-hints). The build's own default is ON; SLR Translator's chat requests never use tools, so the hints are dead tokens that still occupy context - set OFF to send prompts without them. Leave the field as-is to keep the build default. This is a server-level setting, applied to every model the runtime serves.",
+            name: 'Local runtime tool-choice prompt hints',
+            category: DSLRTranslationEngineWrapper_1.TranslationEngineOptionCategories.OPTIONS,
+            formType: 'select',
+            schemaOptions: { enum: ['', 'on', 'off'] },
+            formOptions: { titleMap: { '': "Default (on)", 'on': 'On', 'off': 'Off (recommended for SLR Translator)' } }
+        });
+
         this.optionRuntimeChatInputSpecial = new TranslationEngineOption_1.TranslationEngineOption({
             wrapper: this,
             id: 'runtimeChatInputSpecial',
@@ -2093,7 +2120,9 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
             runtimePreemptRecompute: '--preempt-recompute',
             runtimeKvUnifiedPreempt: '--kv-unified-preempt',
             runtimeChatInputSpecial: '--chat-input-special',
-            runtimeServiceSock: '--service-sock'
+            runtimeServiceSock: '--service-sock',
+            runtimeKvOffloadDir: '--kv-offload-dir',
+            runtimePromptHints: '--prompt-hints'
         };
         try {
             for (var flagOptionId in RUNTIME_FLAG_OPTIONS) {
@@ -2307,6 +2336,8 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                 var kvUnifiedPreempt = readOption(wrapper, 'optionRuntimeKvUnifiedPreempt', '');
                                 var chatInputSpecial = readOption(wrapper, 'optionRuntimeChatInputSpecial', '');
                                 var serviceSock = readOption(wrapper, 'optionRuntimeServiceSock', '');
+                                var kvOffloadDir = readOption(wrapper, 'optionRuntimeKvOffloadDir', '');
+                                var promptHints = readOption(wrapper, 'optionRuntimePromptHints', '');
                                 // Server-level KV cache limits, applied to every child. Passed raw:
                                 // StartConfig parses and range-checks them, and a cleared field
                                 // falls back to the runtime's shipped default.
@@ -2433,6 +2464,8 @@ class DSLREngine extends DSLRTranslationEngineWrapper_1.DSLRTranslationEngineWra
                                     kvUnifiedPreempt: kvUnifiedPreempt,
                                     chatInputSpecial: chatInputSpecial,
                                     serviceSock: serviceSock,
+                                    kvOffloadDir: kvOffloadDir,
+                                    promptHints: promptHints,
                                     // The runtime build to resolve ("Local runtime build"); empty
                                     // reads the shipped pin on the runtime side.
                                     runtimeTag: readOption(wrapper, 'optionRuntimeTag', ''),
@@ -5384,7 +5417,7 @@ Already known terms (do NOT re-extract or repeat these unless you need to make a
             { field: "cpuMoe", key: "rtProfile_cpuMoe", type: "checkbox", title: "All MoE experts on CPU", desc: "Keep every MoE expert weight in system RAM for this model. Unchecked, the automatic placement decides per start: everything in VRAM when the model fits the card, otherwise all experts in RAM with every layer on the GPU and the MoE GPU cache mirroring the hot ones.", value: profile.cpuMoe === true },
             { field: "cpuMoeLayers", key: "rtProfile_cpuMoeLayers", type: "number", title: "MoE layers on CPU", desc: "Keep the first N layers' experts in system RAM. Empty leaves the split to the automatic placement, which keeps either all experts on the CPU or none.", value: fieldValue(profile.cpuMoeLayers) },
             { field: "nCpuFfn", key: "rtProfile_nCpuFfn", type: "number", title: "Dense FFN layers on CPU", desc: "Keep the dense feed-forward weights of the first N layers in system RAM (llama.cpp -ncffn). The dense-model counterpart of \"MoE layers on CPU\": on a dense model too big for the card, raise this until the rest fits in VRAM. Empty keeps everything on the GPU as far as it fits.", value: fieldValue(profile.nCpuFfn) },
-            { field: "moeCacheMib", key: "rtProfile_moeCacheMib", type: "number", title: "MoE GPU cache (MiB)", desc: "A cache in VRAM for the MoE expert weights that are kept in system RAM (llama.cpp --moe-cache-mib). Experts that fire often are mirrored onto the GPU instead of being re-read from RAM for every token, which can win back much of the speed the CPU placement costs. It only does anything while experts are on the CPU (MoE layers on CPU, or all MoE experts on CPU) and is ignored otherwise. Empty leaves the size to the automatic placement, which reserves at least the card's \"MoE cache minimum\" and expands it to the room left whenever it keeps experts in RAM; a number you enter overrides that size (trimmed to what fits). With several GPUs the cache is split between them like the layers (Tensor split).", value: fieldValue(profile.moeCacheMib) },
+            { field: "moeCacheMib", key: "rtProfile_moeCacheMib", type: "text", title: "MoE GPU cache (MiB)", desc: "A cache in VRAM for the MoE expert weights that are kept in system RAM (llama.cpp --moe-cache-mib). Experts that fire often are mirrored onto the GPU instead of being re-read from RAM for every token, which can win back much of the speed the CPU placement costs. It only does anything while experts are on the CPU (MoE layers on CPU, or all MoE experts on CPU) and is ignored otherwise. Empty leaves the size to the automatic placement, which reserves at least the card's \"MoE cache minimum\" and expands it to the room left whenever it keeps experts in RAM; a number you enter overrides that size (trimmed to what fits). With several GPUs the cache is split between them like the layers (Tensor split). Enter \"auto\" (runtime build b13656 or newer) to let the build size the cache from the free VRAM after the fit; on older builds the value stays stored but is not sent.", value: fieldValue(profile.moeCacheMib) },
             { field: "loadMode", key: "rtProfile_loadMode", type: "select", title: "Load mode", desc: "How this model file is read from disk. auto switches to none whenever part of the model's weights is read from system RAM - experts kept on the CPU, or any partially offloaded load, dense or MoE.", options: selectOptionsFrom(this.optionRuntimeLoadMode), value: fieldValue(profile.loadMode) },
             { field: "swaFull", key: "rtProfile_swaFull", type: "checkbox", title: "Full-size SWA cache", desc: "Use a full-size attention cache for the sliding-window layers instead of the sliding window (llama.cpp --swa-full). Models with sliding-window attention (SWA) normally keep only a small window per layer, which is what makes huge context sizes affordable; the full cache restores every token for those layers at a large memory cost, which can help quality on very long contexts. Only read by models with sliding-window attention; ignored by everything else.", value: profile.swaFull === true },
             { field: "kvResident", key: "rtProfile_kvResident", type: "number", title: "Resident KV window (tokens)", desc: "Keep only this many of the most recently written KV cells per sequence in device memory for the sparse-attention layers of a Qwen4 QSA model, with the rest of the context in pinned host memory so freed device memory can hold MoE experts (llama.cpp --kv-resident). Empty or 0 keeps the whole cache in device memory (the default). Only applies to Qwen4 QSA sparse-attention models, CUDA on Linux, one GPU, with flash attention; other models and backends ignore it." + runtimeCapabilityNote('--kv-resident'), value: fieldValue(profile.kvResident) },

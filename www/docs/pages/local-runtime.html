@@ -335,6 +335,18 @@ a prompt-injection surface for a translator, so keep it off. <b>Local runtime se
 path</b> (<code>--service-sock</code>) exposes the server's service API on a UNIX domain socket
 for external administration tools; SLR Translator never uses it itself, and it is a Linux-only
 mechanism. Both are inert while left empty.</p>
+<p>Two more options arrived with the <b>b13656</b> runtime build. <b>Local runtime
+sparse-attention KV file directory</b> (<code>--kv-offload-dir</code>) keeps the K/V of
+sparse-attention layers (Qwen4 QSA models) in a host-mapped file in that directory instead of
+device memory, freeing card room at the cost of host-RAM accesses; Linux and macOS only, and
+the build refuses models whose attention does not support it. <b>Local runtime tool-choice
+prompt hints</b> (<code>--prompt-hints</code>, the build's default is on) adds tool-choice hint
+tokens to assembled chat prompts; SLR Translator never uses tools, so <b>off</b> keeps those
+dead tokens out of the context.</p>
+<p>The per-model <b>MoE GPU cache</b> field also accepts the value <b>auto</b>
+(<code>--moe-cache-mib auto</code>, b13656): the build then sizes the cache from the free VRAM
+after the fit instead of using the automatic placement's estimate. On older runtime builds the
+value stays stored but is not sent, like every option above.</p>
 <p><b>All of these are new with the b13559 runtime build.</b> If you switch the
 <a href="#runtime-build">runtime build</a> to an older one (or any payload that lacks a flag),
 the option stays in place but is not sent - its description then carries the

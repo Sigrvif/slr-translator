@@ -317,6 +317,21 @@ For the same reason the base and every pack must come from the **same build**: t
 sometimes touch ggml's CUDA and Vulkan kernels, so ggml-org's GPU packs must never be put on an
 Unsloth base.
 
+## CUDA runtime: no longer bundled by the CUDA archives (b13656+)
+
+From Unsloth mix release `b13656-mix-d67e382` onwards, the CUDA archives ship **no CUDA
+runtime**: `cudart`, `cublas` and `cublasLt` must sit beside the backend or llama.cpp finds no
+CUDA device and runs on CPU. The updater handles this for the Windows CUDA packs: after the
+cut, `cudart64_12.dll` (as before) and now also `cublas64_12.dll` / `cublasLt64_12.dll` are
+replaced from NVIDIA's own 12.8 redistribution, **pinned by hash** (see
+`NVIDIA_CUBLAS_REDIST` in `dev/update-llama-runtime.js`). The redistribution files live under
+`<workspace root>\bin\cu12-redist\` (pip wheels `nvidia-cuda-runtime-cu12==12.8.90` and
+`nvidia-cublas-cu12==12.8.4.1`, extracted; the wheels are ZIPs - unpack with 7-Zip, not
+`Expand-Archive`); `SLR_CUBLAS_REDIST` moves the folder. A missing or mismatched DLL FAILS the
+pack build - do not ship a pack whose DLLs are unverified. The Linux CUDA packs are
+self-contained: the Linux companion of the same release ships same-build
+`libcudart/libcublas/libcublasLt` and needs none of this.
+
 ## Switching between the llama.cpp lines
 
 SLR Translator runs its local runtime on either llama.cpp line:

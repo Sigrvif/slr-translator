@@ -74,7 +74,9 @@ const KNOWN_FLAGS = [
     "--preempt-recompute", "--no-preempt-recompute",
     "--kv-unified-preempt", "--no-kv-unified-preempt",
     "--chat-input-special", "--no-chat-input-special",
-    "--service-sock"
+    "--service-sock",
+    // b13656 additions (sparse-attention KV in a host-mapped file; tool-choice prompt hints).
+    "--kv-offload-dir", "--prompt-hints"
 ];
 
 // Which llama.cpp line a runtime tag belongs to. The Unsloth mix releases are named

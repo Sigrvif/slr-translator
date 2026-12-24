@@ -2281,3 +2281,24 @@ test("the disk prompt cache master switch gates path and size with app defaults"
     assert.ok(src.indexOf("data/llama/prompt-cache") !== -1, "the auto folder must be documented");
     assert.ok(src.indexOf("5120 MiB") !== -1, "the 5120 MiB size default must be documented");
 });
+
+test("the b13656 card options are declared, read on start, routed and capability-noted", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    const wsrc = fs.readFileSync(path.join(__dirname, "..", "DSLRTranslationEngineWrapper.js"), "utf8");
+    for (const id of ["runtimeKvOffloadDir", "runtimePromptHints"]) {
+        assert.ok(src.indexOf("id: '" + id + "',") !== -1, id + " must be a declared option");
+        assert.ok(src.indexOf("readOption(wrapper, 'option" + id.charAt(0).toUpperCase() + id.slice(1) + "'") !== -1,
+            id + " must be read in the start handler");
+        assert.ok(wsrc.indexOf("id === '" + id + "'") !== -1, id + " must be sectioned into the runtime card");
+    }
+    for (const flag of ["--kv-offload-dir", "--prompt-hints"]) {
+        assert.ok(src.indexOf("'" + flag + "'") !== -1, "capability note flag missing: " + flag);
+    }
+    // The auto value of the per-model MoE GPU cache: text field, "auto" survives the patch
+    // coercion, and the description names the build that introduced it.
+    assert.match(src, /field: "moeCacheMib", key: "rtProfile_moeCacheMib", type: "text"/);
+    assert.match(src, /key === "moeCacheMib" && String\(raw\).trim\(\) === "auto"/);
+    assert.ok(src.indexOf('Enter \\"auto\\" (runtime build b13656 or newer)') !== -1 ||
+              src.indexOf('Enter "auto" (runtime build b13656 or newer)') !== -1,
+        "the moe cache field must document the auto value");
+});
