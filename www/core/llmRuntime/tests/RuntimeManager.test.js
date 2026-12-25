@@ -2130,7 +2130,8 @@ test("a model whose props were never captured reports no effort support", () => 
         // The shipped default is "off", so it travels with the caps; with no "do not think" level
         // known, that default still adds nothing to a request.
         assert.deepStrictEqual(caps, { defaultOff: true, barThinking: false, supportsEffort: false, supportsPreserve: false,
-            efforts: null, rejected: null, off: false, thinkingMarker: null, thinkingToken: null },
+            efforts: null, rejected: null, off: false, enableThinking: false, canDisable: false,
+            thinkingMarker: null, thinkingToken: null },
             "capsFor(" + String(id) + ") must yield the safe default");
     }
 });

@@ -78,7 +78,7 @@ function buildModelsList(entries, loadedIds, reasoningByModel) {
         item.reasoning = {
             supports_reasoning_effort: rc ? rc.supportsEffort === true : false,
             effort_levels: (rc && Array.isArray(rc.efforts)) ? rc.efforts.slice() : null,
-            can_disable_thinking: rc ? rc.off === true || typeof rc.thinkingToken === "number" : false
+            can_disable_thinking: rc ? rc.canDisable === true || rc.off === true || typeof rc.thinkingToken === "number" : false
         };
     }
     return { object: "list", data: data };

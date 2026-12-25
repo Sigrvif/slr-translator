@@ -26,7 +26,8 @@ function createFrontDoor(opts) {
     // the caller does not supply, so a request still gets its intent through the chat-template
     // channel rather than a tier we guessed at.
     const capsFor = typeof o.capsFor === "function" ? o.capsFor : function () {
-        return { supportsEffort: false, supportsPreserve: false, efforts: null, rejected: null, off: false };
+        return { supportsEffort: false, supportsPreserve: false, efforts: null, rejected: null, off: false,
+            enableThinking: false, canDisable: false };
     };
     const sockets = new Set();
     // Per-model count of model-path requests currently being proxied to that model. The count

@@ -149,3 +149,14 @@ A request that names an effort the template refuses is mapped onto the closest a
 lower one) instead of being dropped; only a level with no tier information at all is dropped
 to the bounded retry. Refusals always win, and "no thinking" is additionally enforced by
 barring the template's thinking-start token (`ThinkingMarker`).
+
+
+## Qwen-style disable capability (v3.102)
+
+Templates that switch thinking with a `chat_template_kwargs.enable_thinking` variable
+(Qwen family) and carry no effort logic now set `enableThinking: true` / `canDisable: true`
+in the capability object (`fromProps` detects the variable in the template text), and
+`without()` drives `chat_template_kwargs.enable_thinking: false` on every refusal path -
+explicit `reasoning_effort: "none"`, the runtime's default-off for silent requests, and a
+zero thinking budget. `RuntimeInfo` reports `can_disable_thinking` from the unified
+`canDisable` field (template level, enable_thinking switch, or thinking-start token).

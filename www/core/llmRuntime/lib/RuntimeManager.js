@@ -1607,7 +1607,7 @@ class RuntimeManager {
     capsFor(id) {
         const caps = id ? this._reasoningCaps[id] : null;
         const known = caps || { supportsEffort: false, supportsPreserve: false, efforts: null, rejected: null, off: false,
-            thinkingMarker: null, thinkingToken: null };
+            enableThinking: false, canDisable: false, thinkingMarker: null, thinkingToken: null };
         // The "off" default, or an effort default of "none", which means the same thing to the front
         // door; and "no thinking at all" when the budget is 0.
         const defaultOff = this.config.reasoning === "off" || this.config.reasoningEffort === "none";

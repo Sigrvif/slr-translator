@@ -431,3 +431,71 @@ test("a refused effort level is mapped instead of dropped", () => {
     assert.strictEqual(out3.body.reasoning_effort, undefined);
     assert.strictEqual(out3.droppedEffort, true);
 });
+
+// --- Qwen-style enable_thinking templates ---------------------------------------------------
+// Qwen-family templates have no effort logic: they switch thinking with the
+// chat_template_kwargs.enable_thinking variable and their default rendering opens an empty
+// thinking block (no bar-able single start token was reported for them before). The runtime
+// now detects the switch from the template text, reports disable-capability, and DRIVES the
+// switch: a refusal (or the runtime's default-off) sends chat_template_kwargs.
+// enable_thinking: false, so "no thinking" holds on Qwen models too.
+const QWEN_PROPS = {
+    chat_template: "{%- if add_generation_prompt %}{%- set enable_thinking = enable_thinking | default(true) %}"
+        + "{%- if enable_thinking %}<think>\n\n</think>\n{%- endif %}{%- endif %}",
+    chat_template_caps: { supports_reasoning_effort: false }
+};
+
+test("a Qwen-style template reports disable-capability without effort levels", () => {
+    const caps = ReasoningCaps.fromProps(QWEN_PROPS);
+    assert.strictEqual(caps.supportsEffort, false);
+    assert.strictEqual(caps.efforts, null);
+    assert.strictEqual(caps.off, false);
+    assert.strictEqual(caps.enableThinking, true);
+    assert.strictEqual(caps.canDisable, true);
+});
+
+test("a refusal disables Qwen thinking via the enable_thinking switch", () => {
+    const caps = ReasoningCaps.fromProps(QWEN_PROPS);
+    const out = ReasoningCaps.normalizeReasoning({ messages: [], reasoning_effort: "none" }, caps);
+    assert.strictEqual(out.changed, true);
+    const kw = out.body.chat_template_kwargs;
+    assert.ok(kw && kw.enable_thinking === false, "the switch must be driven to false");
+    // A caller that refused via the switch itself gets the same shape, without a spurious
+    // change (the body is already in the right form).
+    const already = ReasoningCaps.normalizeReasoning(
+        { messages: [], chat_template_kwargs: { enable_thinking: false } }, caps);
+    assert.strictEqual(already.changed, false);
+});
+
+test("the runtime default-off drives the Qwen switch for a silent request", () => {
+    const caps = ReasoningCaps.fromProps(QWEN_PROPS);
+    const out = ReasoningCaps.normalizeReasoning({ messages: [] },
+        Object.assign({ defaultOff: true }, caps));
+    assert.strictEqual(out.changed, true);
+    assert.strictEqual(out.body.chat_template_kwargs.enable_thinking, false);
+});
+
+test("an explicit ask turns Qwen thinking on via the switch", () => {
+    const caps = ReasoningCaps.fromProps(QWEN_PROPS);
+    const out = ReasoningCaps.normalizeReasoning(
+        { messages: [], thinking: { type: "enabled", budget_tokens: 4096 } }, caps);
+    assert.strictEqual(out.changed, true);
+    assert.strictEqual(out.body.chat_template_kwargs.enable_thinking, true);
+    // No effort logic in the template, so the tier-mapped effort must NOT be invented here.
+    assert.strictEqual("reasoning_effort" in out.body, false);
+});
+
+test("an effort-AND-switch template (Spark style) keeps both channels consistent", () => {
+    const caps = ReasoningCaps.fromProps({
+        chat_template: "{%- set enable_thinking = enable_thinking | default(true) %}"
+            + "{%- if resolved_reasoning_effort not in ('high', 'low') %}{{ raise_exception('nope') }}{%- endif %}",
+        chat_template_caps: { supports_reasoning_effort: true,
+            reasoning_effort_levels: ["low", "high"], reasoning_effort_rejected: ["minimal", "medium"] }
+    });
+    assert.strictEqual(caps.enableThinking, true);
+    assert.strictEqual(caps.canDisable, true);
+    // Refusal: the none level cannot exist here, so the switch is the enforcement channel.
+    const out = ReasoningCaps.normalizeReasoning({ messages: [], reasoning_effort: "none" }, caps);
+    assert.strictEqual(out.body.chat_template_kwargs.enable_thinking, false);
+    assert.strictEqual(out.body.reasoning_effort, "none");
+});

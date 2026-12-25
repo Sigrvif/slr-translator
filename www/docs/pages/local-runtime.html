@@ -380,7 +380,13 @@ model that has never been loaded reports <code>null</code> levels until its firs
 <code>low</code>/<code>high</code> receives the nearest supported level (ties resolve to the
 lower one) instead of a dropped value or the model's unasked default. A refusal
 (<code>reasoning_effort: "none"</code> or a thinking-object off) still always wins, and the
-model's thinking-start token is barred so "no thinking" holds whatever the template does.</p>
+model's thinking-start token is barred so "no thinking" holds whatever the template does.
+Qwen-family templates that have no effort logic but switch thinking with the
+<code>enable_thinking</code> variable are covered too: the runtime detects that switch from
+the template, reports the model as disable-capable, and drives the switch to
+<code>enable_thinking: false</code> whenever a request refuses reasoning (or while the
+runtime's own default is off) - so <code>can_disable_thinking</code> is reported correctly
+for Qwen-style models as well.</p>
 <p><b>Per-model additions</b> (per-model panel): <b>Projector device</b>
 (<code>--mmproj-device</code>) and <b>vision encode batch</b>
 (<code>--mtmd-batch-max-tokens</code>) for vision models, <b>control vectors</b>

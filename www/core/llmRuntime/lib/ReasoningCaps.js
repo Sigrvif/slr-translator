@@ -70,6 +70,13 @@ function fromProps(props) {
     const levels = supportsEffort ? stringList(caps.reasoning_effort_levels) : null;
     const rejected = supportsEffort ? stringList(caps.reasoning_effort_rejected) : null;
     const efforts = supportsEffort ? (levels || parseEfforts(p.chat_template)) : null;
+    // Qwen-style templates have no effort logic at all: they switch thinking with a
+    // chat_template_kwargs.enable_thinking variable instead. A template that reads that
+    // variable has a disable switch the runtime can drive - independently of any effort
+    // levels. (Measured: a request carrying chat_template_kwargs.enable_thinking flips
+    // these templates even under --reasoning off.)
+    const enableThinking = typeof p.chat_template === "string" &&
+        p.chat_template.indexOf("enable_thinking") !== -1;
     return {
         supportsEffort: supportsEffort,
         supportsPreserve: caps.supports_preserve_reasoning === true,
@@ -80,8 +87,13 @@ function fromProps(props) {
         // ignore the plain on/off switch altogether, and then this level is the only way to ask it
         // to stop thinking.
         off: efforts !== null && efforts.indexOf("none") !== -1,
+        // Whether the runtime can make "no thinking" hold for this model by a channel it
+        // drives: the template's own "none" level, the Qwen-style enable_thinking switch,
+        // or (added later, withThinkingToken) barring its thinking-start token.
+        canDisable: (efforts !== null && efforts.indexOf("none") !== -1) || enableThinking,
         // The token that opens a thinking block in this model (ThinkingMarker), once it is known;
         // barring it is what makes "no thinking" hold whatever the model makes of the level.
+        enableThinking: enableThinking,
         thinkingMarker: null,
         thinkingToken: null
     };
@@ -90,7 +102,8 @@ function fromProps(props) {
 // The same capabilities with the model's thinking-start token.
 function withThinkingToken(caps, found) {
     if (!caps || !found || typeof found.token !== "number") return caps;
-    return Object.assign({}, caps, { thinkingMarker: found.marker || null, thinkingToken: found.token });
+    return Object.assign({}, caps, { thinkingMarker: found.marker || null, thinkingToken: found.token,
+        canDisable: true });
 }
 
 // Whether a thinking block can be barred outright for this model.
@@ -215,6 +228,18 @@ function normalizeReasoning(body, caps) {
         if (c.off === true && next.reasoning_effort !== "none") {
             next.reasoning_effort = "none";
             changed = true;
+        }
+        // The Qwen-style switch: the template's own enable_thinking variable, driven to
+        // false. Only set when it is not already false - a caller that refused with
+        // chat_template_kwargs has done this itself, and rewriting it would count as a
+        // change and replace a body that is already in the right shape.
+        if (c.enableThinking === true) {
+            const kwargs = Object.assign({}, next.chat_template_kwargs || {});
+            if (kwargs.enable_thinking !== false) {
+                kwargs.enable_thinking = false;
+                next.chat_template_kwargs = kwargs;
+                changed = true;
+            }
         }
         if (canBar(c)) {
             barThinking(next, c);

@@ -90,7 +90,10 @@ test("the models list reports reasoning levels per model, kept after unload", ()
     ];
     const reasoning = {
         "a.gguf": { supportsEffort: true, efforts: ["low", "high"], rejected: ["minimal", "medium"],
-            off: false, thinkingToken: 78001 }
+            off: false, thinkingToken: 78001, canDisable: true },
+        // A Qwen-style template: no effort levels, but disable-capable via the switch.
+        "b.gguf": { supportsEffort: false, efforts: null, rejected: null, off: false,
+            enableThinking: true, canDisable: true }
     };
     const list = RuntimeInfo.buildModelsList(entries, [], reasoning);
     const a = list.data[0];
@@ -98,11 +101,11 @@ test("the models list reports reasoning levels per model, kept after unload", ()
     assert.deepStrictEqual(a.reasoning_effort_rejected, ["minimal", "medium"]);
     assert.strictEqual(a.reasoning.supports_reasoning_effort, true);
     assert.strictEqual(a.reasoning.can_disable_thinking, true);
-    // Never loaded: the fields exist and say "unknown", not "none".
+    // The Qwen-style model: no effort levels, but disable-capable via the switch.
     const b = list.data[1];
     assert.strictEqual(b.reasoning_effort_levels, null);
     assert.strictEqual(b.reasoning.supports_reasoning_effort, false);
-    assert.strictEqual(b.reasoning.can_disable_thinking, false);
+    assert.strictEqual(b.reasoning.can_disable_thinking, true);
     // No reasoning map at all: the fields still exist (additive by construction).
     const bareList = RuntimeInfo.buildModelsList(entries, []);
     const bare = bareList.data[0];
