@@ -37,7 +37,7 @@ function lib(name) { return require(nodePath.join(libDir, name)); }
 
 // Pinned deliberately - must match RUNTIME_VERSION in www/core/llmRuntime/llmRuntime.js.
 // Updating the runtime means shipping a new llama/<version>/ dir and bumping both.
-const RUNTIME_VERSION = "b13656-mix-d67e382";
+const RUNTIME_VERSION = "b13656-mix-852f67f";
 
 // Matches RuntimeManager.DEFAULT_CONFIG.port: a blank recorded port means the shipped
 // default, never "pick one".
