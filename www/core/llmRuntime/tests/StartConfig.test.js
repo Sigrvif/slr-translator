@@ -1284,3 +1284,79 @@ test("junk in the context, load and placement options folds to the build default
     assert.strictEqual(p.yarnOrigCtx, null);
     assert.strictEqual(p.yarnExtFactor, null);
 });
+
+// --- per-model default sampling (third-party clients) ---------------------------------------
+// Stored in the model profile and mapped onto that model's entry. Blank/absent fields leave
+// the key out, so ModelArgs emits no flag and llama-server keeps its own default. Zero and -1
+// are real values.
+test("per-model sampling defaults map from the profile onto the tuned entry", () => {
+    const cfg = build({ entries: [entry("a.gguf")], profiles: { "a.gguf": {
+        samplingSamplers: "penalties;top_p;temperature", samplingSeed: -1,
+        samplingIgnoreEos: true, samplingTemperature: 0.7, samplingTopK: 0, samplingTopP: 0.9,
+        samplingMinP: 0.03, samplingTopNSigma: 1.5, samplingXtcProbability: 0.5,
+        samplingXtcThreshold: 0.2, samplingTypicalP: 0.8, samplingRepeatLastN: 32,
+        samplingRepeatPenalty: 1.1, samplingPresencePenalty: 0.2, samplingFrequencyPenalty: 0.1,
+        samplingPenalizePrompt: "off", samplingDryMultiplier: 0.8, samplingDryBase: 1.5,
+        samplingDryAllowedLength: 3, samplingDryPenaltyLastN: 40,
+        samplingDrySequenceBreaker: "none", samplingAdaptiveTarget: 0.5,
+        samplingAdaptiveDecay: 0.85, samplingDynatempRange: 0.2, samplingDynatempExp: 0.9,
+        samplingMirostat: 2, samplingMirostatLr: 0.2, samplingMirostatEnt: 4.5
+    } } });
+    const t = cfg.tunedTarget;
+    assert.strictEqual(t.samplingSamplers, "penalties;top_p;temperature");
+    assert.strictEqual(t.samplingSeed, -1);
+    assert.strictEqual(t.samplingIgnoreEos, true);
+    assert.strictEqual(t.samplingTemperature, 0.7);
+    assert.strictEqual(t.samplingTopK, 0);
+    assert.strictEqual(t.samplingTopP, 0.9);
+    assert.strictEqual(t.samplingMinP, 0.03);
+    assert.strictEqual(t.samplingTopNSigma, 1.5);
+    assert.strictEqual(t.samplingXtcProbability, 0.5);
+    assert.strictEqual(t.samplingXtcThreshold, 0.2);
+    assert.strictEqual(t.samplingTypicalP, 0.8);
+    assert.strictEqual(t.samplingRepeatLastN, 32);
+    assert.strictEqual(t.samplingRepeatPenalty, 1.1);
+    assert.strictEqual(t.samplingPresencePenalty, 0.2);
+    assert.strictEqual(t.samplingFrequencyPenalty, 0.1);
+    assert.strictEqual(t.samplingPenalizePrompt, "off");
+    assert.strictEqual(t.samplingDryMultiplier, 0.8);
+    assert.strictEqual(t.samplingDryBase, 1.5);
+    assert.strictEqual(t.samplingDryAllowedLength, 3);
+    assert.strictEqual(t.samplingDryPenaltyLastN, 40);
+    assert.strictEqual(t.samplingDrySequenceBreaker, "none");
+    assert.strictEqual(t.samplingAdaptiveTarget, 0.5);
+    assert.strictEqual(t.samplingAdaptiveDecay, 0.85);
+    assert.strictEqual(t.samplingDynatempRange, 0.2);
+    assert.strictEqual(t.samplingDynatempExp, 0.9);
+    assert.strictEqual(t.samplingMirostat, 2);
+    assert.strictEqual(t.samplingMirostatLr, 0.2);
+    assert.strictEqual(t.samplingMirostatEnt, 4.5);
+});
+
+test("junk in per-model sampling fields is dropped at the entry boundary", () => {
+    const cfg = build({ entries: [entry("a.gguf")], profiles: { "a.gguf": {
+        samplingSamplers: "   ", samplingSeed: "abc", samplingIgnoreEos: "no",
+        samplingTemperature: "warm", samplingTopK: 1.5, samplingTopP: null,
+        samplingMinP: "", samplingTopNSigma: "x", samplingXtcProbability: "",
+        samplingXtcThreshold: "", samplingTypicalP: "", samplingRepeatLastN: 2.5,
+        samplingRepeatPenalty: "", samplingPresencePenalty: "", samplingFrequencyPenalty: "",
+        samplingPenalizePrompt: "maybe", samplingDryMultiplier: "", samplingDryBase: "",
+        samplingDryAllowedLength: "4", samplingDryPenaltyLastN: 0,
+        samplingDrySequenceBreaker: "  ", samplingAdaptiveTarget: "", samplingAdaptiveDecay: "",
+        samplingDynatempRange: "", samplingDynatempExp: "", samplingMirostat: 1.2,
+        samplingMirostatLr: "", samplingMirostatEnt: ""
+    } } });
+    const t = cfg.tunedTarget;
+    const absent = ["samplingSamplers", "samplingSeed", "samplingIgnoreEos",
+        "samplingTemperature", "samplingTopK", "samplingTopP", "samplingMinP",
+        "samplingTopNSigma", "samplingXtcProbability", "samplingXtcThreshold",
+        "samplingTypicalP", "samplingRepeatLastN", "samplingRepeatPenalty",
+        "samplingPresencePenalty", "samplingFrequencyPenalty", "samplingPenalizePrompt",
+        "samplingDryMultiplier", "samplingDryBase", "samplingDryAllowedLength",
+        "samplingDrySequenceBreaker", "samplingAdaptiveTarget", "samplingAdaptiveDecay",
+        "samplingDynatempRange", "samplingDynatempExp", "samplingMirostat",
+        "samplingMirostatLr", "samplingMirostatEnt"];
+    for (const k of absent) assert.strictEqual(k in t, false, k + " must be absent from the entry");
+    // 0 is a real value and survives (dry penalty last n = 0 disables it).
+    assert.strictEqual(t.samplingDryPenaltyLastN, 0);
+});

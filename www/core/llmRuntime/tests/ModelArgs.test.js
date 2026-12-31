@@ -602,3 +602,74 @@ test("emits the b13656 per-model additions with their gates", () => {
     assert.ok(noDraft.indexOf("--spec-draft-prio") === -1);
     assert.ok(noDraft.indexOf("--spec-draft-poll") === -1);
 });
+
+// --- per-model default sampling (third-party clients) ------------------------------------------
+// These become llama-server's default_generation_settings for THIS model's requests that omit
+// their own sampling fields. Emitted only for real values (0 and -1 are real); resting values
+// emit nothing. Capability filtering drops them on a build that does not know a flag.
+test("emits per-model sampling defaults for real values", () => {
+    const entry = {
+        id: "m.gguf", modelPath: "/m.gguf",
+        samplingSamplers: "penalties;top_k;top_p;temperature", samplingSeed: -1,
+        samplingIgnoreEos: true, samplingTemperature: 0.7, samplingTopK: 0, samplingTopP: 0.9,
+        samplingMinP: 0.03, samplingTopNSigma: 1.5, samplingXtcProbability: 0.5,
+        samplingXtcThreshold: 0.2, samplingTypicalP: 0.8, samplingRepeatLastN: 32,
+        samplingRepeatPenalty: 1.1, samplingPresencePenalty: 0.2, samplingFrequencyPenalty: 0.1,
+        samplingPenalizePrompt: "off", samplingDryMultiplier: 0.8, samplingDryBase: 1.5,
+        samplingDryAllowedLength: 3, samplingDryPenaltyLastN: 40,
+        samplingDrySequenceBreaker: "none", samplingAdaptiveTarget: 0.5,
+        samplingAdaptiveDecay: 0.85, samplingDynatempRange: 0.2, samplingDynatempExp: 0.9,
+        samplingMirostat: 2, samplingMirostatLr: 0.2, samplingMirostatEnt: 4.5
+    };
+    const args = ModelArgs.buildModelArgs(entry, { host: "127.0.0.1", port: 1 });
+    const pairs = [
+        ["--samplers", "penalties;top_k;top_p;temperature"], ["--seed", "-1"],
+        ["--temp", "0.7"], ["--top-k", "0"], ["--top-p", "0.9"], ["--min-p", "0.03"],
+        ["--top-nsigma", "1.5"], ["--xtc-probability", "0.5"], ["--xtc-threshold", "0.2"],
+        ["--typical-p", "0.8"], ["--repeat-last-n", "32"], ["--repeat-penalty", "1.1"],
+        ["--presence-penalty", "0.2"], ["--frequency-penalty", "0.1"],
+        ["--dry-multiplier", "0.8"], ["--dry-base", "1.5"], ["--dry-allowed-length", "3"],
+        ["--dry-penalty-last-n", "40"], ["--dry-sequence-breaker", "none"],
+        ["--adaptive-target", "0.5"], ["--adaptive-decay", "0.85"],
+        ["--dynatemp-range", "0.2"], ["--dynatemp-exp", "0.9"],
+        ["--mirostat", "2"], ["--mirostat-lr", "0.2"], ["--mirostat-ent", "4.5"]
+    ];
+    for (const [flag, value] of pairs) {
+        const at = args.indexOf(flag);
+        assert.ok(at !== -1, "expected " + flag);
+        assert.strictEqual(args[at + 1], value, "wrong value after " + flag);
+    }
+    assert.ok(args.indexOf("--ignore-eos") !== -1);
+    assert.ok(args.indexOf("--no-penalize-prompt") !== -1);
+    assert.ok(args.indexOf("--penalize-prompt") === -1);
+    const on = ModelArgs.buildModelArgs({ id: "m", modelPath: "/m", samplingPenalizePrompt: "on" },
+        { host: "127.0.0.1", port: 1 });
+    assert.ok(on.indexOf("--penalize-prompt") !== -1);
+    assert.ok(on.indexOf("--no-penalize-prompt") === -1);
+});
+
+test("resting per-model sampling defaults emit nothing", () => {
+    const args = ModelArgs.buildModelArgs({ id: "m", modelPath: "/m" }, { host: "127.0.0.1", port: 1 });
+    for (const f of ["--samplers", "--seed", "--ignore-eos", "--temp", "--top-k", "--top-p",
+        "--min-p", "--top-nsigma", "--xtc-probability", "--xtc-threshold", "--typical-p",
+        "--repeat-last-n", "--repeat-penalty", "--presence-penalty", "--frequency-penalty",
+        "--penalize-prompt", "--no-penalize-prompt", "--dry-multiplier", "--dry-base",
+        "--dry-allowed-length", "--dry-penalty-last-n", "--dry-sequence-breaker",
+        "--adaptive-target", "--adaptive-decay", "--dynatemp-range", "--dynatemp-exp",
+        "--mirostat", "--mirostat-lr", "--mirostat-ent"]) {
+        assert.ok(args.indexOf(f) === -1, "resting must not emit " + f);
+    }
+});
+
+test("per-model sampling defaults are capability-filtered like every other flag", () => {
+    const caps = { flags: ["-m", "--temp", "--top-p"] };
+    const args = ModelArgs.buildModelArgs({
+        id: "m", modelPath: "/m", samplingTemperature: 0.5, samplingTopP: 0.8,
+        samplingTopK: 40, samplingSeed: 7, samplingIgnoreEos: true, samplingPenalizePrompt: "off"
+    }, { host: "127.0.0.1", port: 1 }, caps);
+    assert.ok(args.indexOf("--temp") !== -1);
+    assert.ok(args.indexOf("--top-p") !== -1);
+    for (const f of ["--top-k", "--seed", "--ignore-eos", "--no-penalize-prompt"]) {
+        assert.ok(args.indexOf(f) === -1, "unsupported flag survived: " + f);
+    }
+});

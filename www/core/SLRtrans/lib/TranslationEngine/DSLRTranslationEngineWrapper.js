@@ -2121,7 +2121,8 @@ default: [
                 id === 'runtimePort' || id === 'runtimeModelProfiles' ||
                 id === 'runtimeKvUnified' || id === 'runtimeKvOffload' ||
                 id === 'runtimeCacheRam' || id === 'runtimeCacheRamAuto' || id === 'runtimeCtxCheckpoints' ||
-                id === 'runtimeCacheReuse' ||
+                id === 'runtimeCacheReuse' || id === 'runtimeMoeCacheMin' || id === 'runtimeMoeSqueezedKv' ||
+                id === 'runtimeLazyMode' || id === 'runtimeCacheDiskEnable' ||
                 id === 'runtimeFlashAttn' || id === 'runtimeMoeCacheCpuShare' ||
                 id === 'runtimeFitCtxMin' || id === 'runtimeFitUbatch' ||
                 id === 'runtimeCpuHostBuffer' || id === 'runtimeCpuMask' || id === 'runtimeCpuRange' ||

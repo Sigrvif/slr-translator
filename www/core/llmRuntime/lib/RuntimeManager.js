@@ -665,7 +665,7 @@ class RuntimeManager {
             yarnExtFactor: typeof c.yarnExtFactor === "number" && isFinite(c.yarnExtFactor) ? c.yarnExtFactor : null,
             yarnAttnFactor: typeof c.yarnAttnFactor === "number" && isFinite(c.yarnAttnFactor) ? c.yarnAttnFactor : null,
             yarnBetaSlow: typeof c.yarnBetaSlow === "number" && isFinite(c.yarnBetaSlow) ? c.yarnBetaSlow : null,
-            yarnBetaFast: typeof c.yarnBetaFast === "number" && isFinite(c.yarnBetaFast) ? c.yarnBetaFast : null
+            yarnBetaFast: typeof c.yarnBetaFast === "number" && isFinite(c.yarnBetaFast) ? c.yarnBetaFast : null,
         };
     }
 

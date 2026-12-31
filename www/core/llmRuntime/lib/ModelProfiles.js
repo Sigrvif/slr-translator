@@ -33,7 +33,18 @@ const DEFAULTS = {
     specTypeOverride: null,
     ngramSizeM: "", ngramSizeN: "", ngramMinHits: "",
     ngramModMin: "", ngramModMax: "", ngramModMatch: "",
-    ngramLookupStatic: "", ngramLookupDynamic: ""
+    ngramLookupStatic: "", ngramLookupDynamic: "",
+    // Per-model default sampling for requests that omit their own sampling fields (third-party
+    // OpenAI-compatible clients). Blank/false = llama-server's own default (no flag).
+    samplingSamplers: "", samplingSeed: "", samplingIgnoreEos: false,
+    samplingTemperature: "", samplingTopK: "", samplingTopP: "", samplingMinP: "",
+    samplingTopNSigma: "", samplingXtcProbability: "", samplingXtcThreshold: "",
+    samplingTypicalP: "", samplingRepeatLastN: "", samplingRepeatPenalty: "",
+    samplingPresencePenalty: "", samplingFrequencyPenalty: "", samplingPenalizePrompt: "",
+    samplingDryMultiplier: "", samplingDryBase: "", samplingDryAllowedLength: "",
+    samplingDryPenaltyLastN: "", samplingDrySequenceBreaker: "",
+    samplingAdaptiveTarget: "", samplingAdaptiveDecay: "", samplingDynatempRange: "",
+    samplingDynatempExp: "", samplingMirostat: "", samplingMirostatLr: "", samplingMirostatEnt: ""
 };
 
 // The speculative-decoding types the runtime can force without a draft model: the fork's

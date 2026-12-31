@@ -160,3 +160,16 @@ in the capability object (`fromProps` detects the variable in the template text)
 explicit `reasoning_effort: "none"`, the runtime's default-off for silent requests, and a
 zero thinking budget. `RuntimeInfo` reports `can_disable_thinking` from the unified
 `canDisable` field (template level, enable_thinking switch, or thinking-start token).
+
+
+## Per-model sampling defaults (v3.103)
+
+The per-model panel exposes llama-server's default sampling flags (temperature, top-k/p,
+min-p, top-n-sigma, typical-p, XTC, repeat/presence/frequency penalties, DRY, adaptive-p,
+dynamic temperature, mirostat, seed, samplers order, ignore-eos, penalize-prompt) as per-model
+fields in `ModelProfiles` (`sampling*`). `StartConfig.applyProfile` copies them onto the
+model entry and `ModelArgs` emits them on that model's child server; a request's own sampling
+fields override them per request. SLR Translator's own translation requests carry their own
+sampling values, so these defaults exist for third-party OpenAI-compatible clients (harnesses)
+that omit fields. Empty/off means no flag and the llama-server default. They persist in the
+profile map (recorded in `laststart.json` for replay).

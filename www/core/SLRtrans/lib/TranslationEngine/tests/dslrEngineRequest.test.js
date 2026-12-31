@@ -2102,7 +2102,7 @@ test("the per-model panel carries the fork's fields and coerces them correctly",
         assert.ok(src.indexOf('"' + field + '"') !== -1 && src.indexOf("_PANEL_PROFILE_FIELDS") !== -1);
     }
     // The field classes: booleans, positive integers with "" cleared, and the string fields.
-    assert.match(src, /var _BOOLEAN_PROFILE_FIELDS = \{ cpuMoe: true, draftCpuMoe: true, swaFull: true, mmprojOffload: true, specDraftAdaptive: true \}/);
+    assert.match(src, /var _BOOLEAN_PROFILE_FIELDS = \{ cpuMoe: true, draftCpuMoe: true, swaFull: true, mmprojOffload: true, specDraftAdaptive: true, samplingIgnoreEos: true \}/);
     assert.match(src, /nCpuFfn: true, imageMinTokens: true, imageMaxTokens: true,/);
     assert.match(src, /extraShards: true, lora: true, overrideKv: true,/);
     // The coercion itself: a boolean reaches the profile as a real boolean, a cleared integer
@@ -2330,4 +2330,57 @@ test("the context, load, placement and RoPE options are declared, read, routed a
             field + " must have a panel entry");
     }
     assert.match(src, /key === "specDraftPrio" \|\| key === "specDraftPoll"/);
+});
+
+
+test("the per-model sampling defaults are panel fields with per-model coercion", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLREngine.js"), "utf8");
+    const fields = ["samplingSamplers", "samplingSeed", "samplingIgnoreEos", "samplingTemperature",
+        "samplingTopK", "samplingTopP", "samplingMinP", "samplingTopNSigma",
+        "samplingXtcProbability", "samplingXtcThreshold", "samplingTypicalP",
+        "samplingRepeatLastN", "samplingRepeatPenalty", "samplingPresencePenalty",
+        "samplingFrequencyPenalty", "samplingPenalizePrompt", "samplingDryMultiplier",
+        "samplingDryBase", "samplingDryAllowedLength", "samplingDryPenaltyLastN",
+        "samplingDrySequenceBreaker", "samplingAdaptiveTarget", "samplingAdaptiveDecay",
+        "samplingDynatempRange", "samplingDynatempExp", "samplingMirostat",
+        "samplingMirostatLr", "samplingMirostatEnt"];
+    for (const f of fields) {
+        assert.ok(src.indexOf('field: "' + f + '"') !== -1, f + " must be a panel field");
+        assert.ok(src.indexOf('"' + f + '"') !== -1, f + " must be in _PANEL_PROFILE_FIELDS");
+        assert.ok(src.indexOf('field: "' + f + '"') !== -1, f + " panel entry missing");
+    }
+    // Every sampling panel description must explain that it is a per-model default only.
+    assert.ok((src.split("Per-model default only:").length - 1) >= 28,
+        "each sampling field must explain when it applies");
+    // Capability note wiring on the panel fields.
+    for (const flag of ["--samplers", "--seed", "--ignore-eos", "--temp", "--top-k", "--top-p",
+        "--min-p", "--top-nsigma", "--xtc-probability", "--xtc-threshold", "--typical-p",
+        "--repeat-last-n", "--repeat-penalty", "--presence-penalty", "--frequency-penalty",
+        "--penalize-prompt", "--dry-multiplier", "--dry-base", "--dry-allowed-length",
+        "--dry-penalty-last-n", "--dry-sequence-breaker", "--adaptive-target", "--adaptive-decay",
+        "--dynatemp-range", "--dynatemp-exp", "--mirostat", "--mirostat-lr", "--mirostat-ent"]) {
+        assert.ok(src.indexOf("runtimeCapabilityNote(\"" + flag + "\")") !== -1,
+            "capability note missing on panel field for " + flag);
+    }
+    // Coercion: numbers stay numeric (0 and -1 included), cleared fields are "", checkbox is boolean.
+    const m = require("../DSLREngine.js");
+    assert.deepStrictEqual(m.runtimeProfilePatch("samplingTemperature", "0.7"), { samplingTemperature: 0.7 });
+    assert.deepStrictEqual(m.runtimeProfilePatch("samplingTopK", "0"), { samplingTopK: 0 });
+    assert.deepStrictEqual(m.runtimeProfilePatch("samplingSeed", "-1"), { samplingSeed: -1 });
+    assert.deepStrictEqual(m.runtimeProfilePatch("samplingTopK", ""), { samplingTopK: "" });
+    assert.deepStrictEqual(m.runtimeProfilePatch("samplingIgnoreEos", true), { samplingIgnoreEos: true });
+    assert.deepStrictEqual(m.runtimeProfilePatch("samplingPenalizePrompt", "off"), { samplingPenalizePrompt: "off" });
+    assert.deepStrictEqual(m.runtimeProfilePatch("samplingSamplers", " penalties;top_p;temperature "),
+        { samplingSamplers: "penalties;top_p;temperature" });
+    // The global sampling options from the previous pass are gone.
+    for (const id of ["runtimeDefaultTemperature", "runtimeDefaultTopK", "runtimeDefaultSeed"]) {
+        assert.ok(src.indexOf("id: '" + id + "'") === -1, id + " must no longer be a global option");
+    }
+});
+
+test("previously misplaced runtime options are routed into the Bundled Local Runtime card", () => {
+    const src = fs.readFileSync(path.join(__dirname, "..", "DSLRTranslationEngineWrapper.js"), "utf8");
+    for (const id of ["runtimeMoeCacheMin", "runtimeMoeSqueezedKv", "runtimeLazyMode", "runtimeCacheDiskEnable"]) {
+        assert.ok(src.indexOf("id === '" + id + "'") !== -1, id + " must be routed into the runtime card");
+    }
 });

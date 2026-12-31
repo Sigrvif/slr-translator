@@ -1022,3 +1022,46 @@ test("the b13171 server and per-model options round-trip through laststart.json 
         assert.strictEqual(replay.tunedTarget.kvResident, 2048);
     });
 });
+
+test("per-model sampling defaults round-trip through laststart.json into a replay", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "llmrt-sampling-"));
+    writeTinyGguf(path.join(root, "data", "llama", "models", "tiny.gguf"), "qwen35", null, null);
+    await withEntry({ fullPath: MODULE_DIR, rootDir: root }, async (api) => {
+        await attemptStart(api, {
+            modelId: "tiny.gguf",
+            profiles: { "tiny.gguf": {
+                samplingSamplers: "penalties;top_k;top_p;temperature",
+                samplingTemperature: 0.4, samplingTopK: 0, samplingMinP: 0.02,
+                samplingPenalizePrompt: "off", samplingIgnoreEos: true, samplingSeed: 7
+            } }
+        });
+        const recorded = api.readStartState().settings;
+        const prof = recorded.profiles["tiny.gguf"];
+        assert.strictEqual(prof.samplingTemperature, 0.4);
+        assert.strictEqual(prof.samplingTopK, 0);
+        assert.strictEqual(prof.samplingMinP, 0.02);
+        assert.strictEqual(prof.samplingPenalizePrompt, "off");
+        assert.strictEqual(prof.samplingIgnoreEos, true);
+        assert.strictEqual(prof.samplingSeed, 7);
+        assert.strictEqual(prof.samplingSamplers, "penalties;top_k;top_p;temperature");
+        const raw = JSON.parse(fs.readFileSync(path.join(root, "data", "llama", "laststart.json"), "utf8"));
+        assert.strictEqual(raw.settings.profiles["tiny.gguf"].samplingTemperature, 0.4);
+        assert.strictEqual(raw.settings.profiles["tiny.gguf"].samplingTopK, 0);
+        const StartConfig = require(path.join(MODULE_DIR, "lib", "StartConfig.js"));
+        const replay = StartConfig.buildStartConfig({
+            opts: recorded,
+            entries: api.targetModels(),
+            modelsDir: path.join(root, "data", "llama", "models"),
+            fs: fs,
+            profiles: recorded.profiles,
+            associations: null
+        });
+        assert.strictEqual(replay.tunedTarget.samplingTemperature, 0.4);
+        assert.strictEqual(replay.tunedTarget.samplingTopK, 0);
+        assert.strictEqual(replay.tunedTarget.samplingMinP, 0.02);
+        assert.strictEqual(replay.tunedTarget.samplingPenalizePrompt, "off");
+        assert.strictEqual(replay.tunedTarget.samplingIgnoreEos, true);
+        assert.strictEqual(replay.tunedTarget.samplingSeed, 7);
+        assert.strictEqual(replay.tunedTarget.samplingSamplers, "penalties;top_k;top_p;temperature");
+    });
+});

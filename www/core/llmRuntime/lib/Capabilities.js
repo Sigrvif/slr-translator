@@ -88,7 +88,17 @@ const KNOWN_FLAGS = [
     // Vision projector placement and batch; draft thread tuning; per-model grammar.
     "--mmproj-device", "--mtmd-batch-max-tokens",
     "--spec-draft-prio", "--spec-draft-poll",
-    "--control-vector", "--grammar-file"
+    "--control-vector", "--grammar-file",
+    // Server-level sampling defaults (applied to requests that omit their own sampling fields).
+    "--samplers", "--seed", "--ignore-eos", "--temp",
+    "--top-k", "--top-p", "--min-p", "--top-nsigma",
+    "--xtc-probability", "--xtc-threshold", "--typical-p",
+    "--repeat-last-n", "--repeat-penalty", "--presence-penalty", "--frequency-penalty",
+    "--penalize-prompt", "--no-penalize-prompt",
+    "--dry-multiplier", "--dry-base", "--dry-allowed-length", "--dry-penalty-last-n",
+    "--dry-sequence-breaker", "--adaptive-target", "--adaptive-decay",
+    "--dynatemp-range", "--dynatemp-exp",
+    "--mirostat", "--mirostat-lr", "--mirostat-ent"
 ];
 
 // Which llama.cpp line a runtime tag belongs to. The Unsloth mix releases are named

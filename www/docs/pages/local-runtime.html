@@ -418,6 +418,52 @@ the total column includes that fixed buffer:</p>
 262k would need roughly 5.3 GiB of KV cache alone - which is why the context length is the first
 thing to lower on a card that cannot hold it.</p>
 
+<h2 id="sampling-defaults">Per-model default sampling parameters (for third-party clients)</h2>
+<p>The bundled llama-server takes sampling parameters as <b>defaults for each request field it is
+not given</b>: a request that carries its own <code>temperature</code>, <code>top_p</code>,
+<code>max_tokens</code> or any other sampling field overrides the default for that request only.
+<b>SLR Translator's own translation requests always send their own sampling values</b>, so these
+defaults never change DSLR translations. They exist for <b>third-party OpenAI-compatible
+clients</b> - a harness such as DSLRH, a script, or another app pointed at the local runtime -
+because a client that does not send a field (or does not expose an option for it) otherwise gets
+llama-server's compiled-in default forever.</p>
+<p>These settings live in the <b>per-model panel</b> (Bundled Local Runtime → per-model settings),
+as a group of <b>Default sampling: ...</b> fields, so each GGUF model can have its own defaults.
+They are written to that model's profile and sent to its llama-server process as server-level
+sampling flags. Leave a field empty (or the select on <i>Default</i>) to send no flag and keep
+llama-server's own default; the description of each field states what the shipped build's
+default is. Values survive starts and restarts with the model profile, and on a runtime build
+that does not know a flag the value is kept but not sent (its description then carries the
+<i>Not supported by the active runtime build</i> note).</p>
+<table>
+	<tr><th>Per-model field</th><th>llama.cpp flag</th><th>Shipped build's default</th></tr>
+	<tr><td>Default sampling: samplers order</td><td><code>--samplers</code></td><td><code>penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature</code></td></tr>
+	<tr><td>Default sampling: seed</td><td><code>--seed</code></td><td>-1 (random per generation)</td></tr>
+	<tr><td>Default sampling: ignore end-of-stream</td><td><code>--ignore-eos</code></td><td>off (turn on only with care: generations no longer stop at EOS)</td></tr>
+	<tr><td>Default sampling: temperature</td><td><code>--temp</code></td><td>0.80 (0 = greedy)</td></tr>
+	<tr><td>Default sampling: top-k</td><td><code>--top-k</code></td><td>disabled (-1; <code>--help</code> still prints 40; 0 disables)</td></tr>
+	<tr><td>Default sampling: top-p</td><td><code>--top-p</code></td><td>0.95 (1.0 disables)</td></tr>
+	<tr><td>Default sampling: min-p</td><td><code>--min-p</code></td><td>0.05 (0.0 disables)</td></tr>
+	<tr><td>Default sampling: top-n-sigma</td><td><code>--top-nsigma</code></td><td>-1.0 (disabled)</td></tr>
+	<tr><td>Default sampling: XTC probability / threshold</td><td><code>--xtc-probability</code>, <code>--xtc-threshold</code></td><td>0.00 (disabled) / 0.10</td></tr>
+	<tr><td>Default sampling: typical-p</td><td><code>--typical-p</code></td><td>1.00 (disabled)</td></tr>
+	<tr><td>Default sampling: repeat last n / repeat penalty</td><td><code>--repeat-last-n</code>, <code>--repeat-penalty</code></td><td>64 / 1.00 (penalty disabled)</td></tr>
+	<tr><td>Default sampling: presence / frequency penalty</td><td><code>--presence-penalty</code>, <code>--frequency-penalty</code></td><td>0.00 / 0.00 (disabled)</td></tr>
+	<tr><td>Default sampling: penalize prompt tokens</td><td><code>--penalize-prompt</code> / <code>--no-penalize-prompt</code></td><td>on</td></tr>
+	<tr><td>Default sampling: DRY multiplier / base / allowed length / last n</td><td><code>--dry-multiplier</code>, <code>--dry-base</code>, <code>--dry-allowed-length</code>, <code>--dry-penalty-last-n</code></td><td>0.00 (disabled) / 1.75 / 2 / 64</td></tr>
+	<tr><td>Default sampling: DRY sequence breaker</td><td><code>--dry-sequence-breaker</code></td><td>newline, colon, double quote, asterisk (<code>none</code> removes them)</td></tr>
+	<tr><td>Default sampling: adaptive-p target / decay</td><td><code>--adaptive-target</code>, <code>--adaptive-decay</code></td><td>-1.00 (disabled) / 0.90</td></tr>
+	<tr><td>Default sampling: dynamic temperature range / exponent</td><td><code>--dynatemp-range</code>, <code>--dynatemp-exp</code></td><td>0.00 (disabled) / 1.00</td></tr>
+	<tr><td>Default sampling: mirostat mode / learning rate / target entropy</td><td><code>--mirostat</code>, <code>--mirostat-lr</code>, <code>--mirostat-ent</code></td><td>0 (disabled) / 0.10 / 5.00</td></tr>
+</table>
+<p>Example: a harness sends <code>{"temperature": 0.2}</code> to model A and nothing else. That
+request gets 0.2 for temperature; its top-p, min-p, repeat settings and so on come from model
+A's per-model defaults (or llama-server's built-in defaults where those fields are empty). A
+request carrying no sampling fields at all gets all of model A's defaults, and a request that
+sends its own <code>top_p</code> overrides just that field. Model B has its own separate
+<b>Default sampling</b> fields, so a chat harness and a translation setup never compromise each
+other's sampling.</p>
+
 <h2 id="backends">GPU backends and drop-in packs</h2>
 <p>The bundled engine is built from <b>Unsloth's llama.cpp releases</b> (the "mix" builds): the
 upstream engine plus that release's published improvements - the DSpark speculative drafters,

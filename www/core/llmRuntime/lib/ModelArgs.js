@@ -308,6 +308,39 @@ function buildModelArgs(entry, globals, capabilities) {
     push(args, "--yarn-attn-factor", g.yarnAttnFactor);
     push(args, "--yarn-beta-slow", g.yarnBetaSlow);
     push(args, "--yarn-beta-fast", g.yarnBetaFast);
+    // Per-model default sampling. These become llama-server's defaults for THIS model's
+    // requests that do NOT carry their own sampling field; a request's own field overrides
+    // them. Every flag is emitted only for a real value (0 and -1 are real values), and the
+    // capability filter drops flags the active build does not know.
+    push(args, "--samplers", model.samplingSamplers);
+    push(args, "--seed", model.samplingSeed);
+    if (model.samplingIgnoreEos === true && known("--ignore-eos")) args.push("--ignore-eos");
+    push(args, "--temp", model.samplingTemperature);
+    push(args, "--top-k", model.samplingTopK);
+    push(args, "--top-p", model.samplingTopP);
+    push(args, "--min-p", model.samplingMinP);
+    push(args, "--top-nsigma", model.samplingTopNSigma);
+    push(args, "--xtc-probability", model.samplingXtcProbability);
+    push(args, "--xtc-threshold", model.samplingXtcThreshold);
+    push(args, "--typical-p", model.samplingTypicalP);
+    push(args, "--repeat-last-n", model.samplingRepeatLastN);
+    push(args, "--repeat-penalty", model.samplingRepeatPenalty);
+    push(args, "--presence-penalty", model.samplingPresencePenalty);
+    push(args, "--frequency-penalty", model.samplingFrequencyPenalty);
+    if (model.samplingPenalizePrompt === "on" && known("--penalize-prompt")) args.push("--penalize-prompt");
+    if (model.samplingPenalizePrompt === "off" && known("--penalize-prompt")) args.push("--no-penalize-prompt");
+    push(args, "--dry-multiplier", model.samplingDryMultiplier);
+    push(args, "--dry-base", model.samplingDryBase);
+    push(args, "--dry-allowed-length", model.samplingDryAllowedLength);
+    push(args, "--dry-penalty-last-n", model.samplingDryPenaltyLastN);
+    push(args, "--dry-sequence-breaker", model.samplingDrySequenceBreaker);
+    push(args, "--adaptive-target", model.samplingAdaptiveTarget);
+    push(args, "--adaptive-decay", model.samplingAdaptiveDecay);
+    push(args, "--dynatemp-range", model.samplingDynatempRange);
+    push(args, "--dynatemp-exp", model.samplingDynatempExp);
+    push(args, "--mirostat", model.samplingMirostat);
+    push(args, "--mirostat-lr", model.samplingMirostatLr);
+    push(args, "--mirostat-ent", model.samplingMirostatEnt);
     // The unified/plain KV pair and the offload pair are gated on the positive flag's name:
     // a build that knows neither member gets neither, so the argv never names an unknown flag.
     if (known("--kv-unified")) args.push(g.kvUnified === false ? "--no-kv-unified" : "--kv-unified");

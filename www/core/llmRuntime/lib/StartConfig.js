@@ -286,8 +286,28 @@ function applyProfile(entry, profile) {
     for (const key of ["ngramSizeM", "ngramSizeN", "ngramMinHits", "ngramModMin", "ngramModMax", "ngramModMatch"]) {
         if (Number.isInteger(profile[key]) && profile[key] > 0) out[key] = profile[key];
     }
-    for (const key of ["ngramLookupStatic", "ngramLookupDynamic"]) {
+    // Per-model default sampling for requests that omit their own sampling fields (e.g. a
+    // third-party harness). Copied only when the stored value is the right type (finite float /
+    // integer / boolean / non-empty string); anything else leaves the key absent, so ModelArgs
+    // emits no flag and llama-server keeps its own default.
+    for (const key of ["samplingTemperature", "samplingTopP", "samplingMinP", "samplingTopNSigma",
+        "samplingXtcProbability", "samplingXtcThreshold", "samplingTypicalP",
+        "samplingRepeatPenalty", "samplingPresencePenalty", "samplingFrequencyPenalty",
+        "samplingDryMultiplier", "samplingDryBase", "samplingAdaptiveTarget",
+        "samplingAdaptiveDecay", "samplingDynatempRange", "samplingDynatempExp",
+        "samplingMirostatLr", "samplingMirostatEnt"]) {
+        if (typeof profile[key] === "number" && isFinite(profile[key])) out[key] = profile[key];
+    }
+    for (const key of ["samplingSeed", "samplingTopK", "samplingRepeatLastN",
+        "samplingDryAllowedLength", "samplingDryPenaltyLastN", "samplingMirostat"]) {
+        if (Number.isInteger(profile[key])) out[key] = profile[key];
+    }
+    if (profile.samplingIgnoreEos === true) out.samplingIgnoreEos = true;
+    for (const key of ["samplingSamplers", "samplingDrySequenceBreaker"]) {
         if (typeof profile[key] === "string" && profile[key].trim() !== "") out[key] = profile[key].trim();
+    }
+    if (profile.samplingPenalizePrompt === "on" || profile.samplingPenalizePrompt === "off") {
+        out.samplingPenalizePrompt = profile.samplingPenalizePrompt;
     }
     out = Offload.applyOffloadTuning(out, {
         gpuLayers: profile.gpuLayers,
